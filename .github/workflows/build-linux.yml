@@ -135,6 +135,26 @@ jobs:
           ldid -S "$APP/iOS6AIChat" 2>/dev/null || true
           # v261025-31: patch Mach-O LC_VERSION_MIN_MACOSX→IPHONEOS
           python3 scripts/patch_macho.py "$APP/iOS6AIChat" 2>/dev/null || echo "patch skipped"
+          # v261129-UI: 确保 IPA 声明 Universal (iPhone+iPad)。Theos 的默认
+          # plist 处理可能丢弃源 plist 的 UIDeviceFamily，导致 iPad 上以
+          # iPhone 兼容模式(2x 放大)运行 —— 这里在打包前强制注入 [1,2]。
+          python3 - "$APP/Info.plist" <<'PYEOF'
+          import sys, plistlib
+          p = sys.argv[1]
+          try:
+              with open(p, 'rb') as f:
+                  d = plistlib.load(f)
+              fam = d.get('UIDeviceFamily')
+              if not isinstance(fam, list) or 2 not in fam:
+                  d['UIDeviceFamily'] = [1, 2]
+                  with open(p, 'wb') as f:
+                      plistlib.dump(d, f)
+                  print('Injected UIDeviceFamily [1,2] for iPad')
+              else:
+                  print('UIDeviceFamily already present:', fam)
+          except Exception as e:
+              print('UIDeviceFamily injection skipped:', e)
+          PYEOF
           zip -r -X iOS6AIChat-unsigned.ipa Payload >/dev/null
       - uses: actions/upload-artifact@v4
         with:

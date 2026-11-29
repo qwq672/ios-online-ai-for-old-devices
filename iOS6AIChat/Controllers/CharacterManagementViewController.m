@@ -622,10 +622,13 @@ accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)indexPath
 // v261103-13: UITextFieldDelegate — save name/bio on end editing.
 - (void)textFieldDidEndEditing:(UITextField *)textField
 {
+    // v261129-fix: 输入框清空后 text 可能为 nil —— setObject:nil 会抛
+    // NSInvalidArgumentException 崩溃（ProviderEdit 同类问题已修，此处补齐）。
+    NSString *safeText = textField.text ?: @"";
     if (textField.tag == 310) {
-        [[NSUserDefaults standardUserDefaults] setObject:textField.text forKey:SettingsKeyMyInfoName];
+        [[NSUserDefaults standardUserDefaults] setObject:safeText forKey:SettingsKeyMyInfoName];
     } else if (textField.tag == 311) {
-        [[NSUserDefaults standardUserDefaults] setObject:textField.text forKey:SettingsKeyMyInfoBio];
+        [[NSUserDefaults standardUserDefaults] setObject:safeText forKey:SettingsKeyMyInfoBio];
     }
     [[NSUserDefaults standardUserDefaults] synchronize];
 }

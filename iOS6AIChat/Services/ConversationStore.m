@@ -78,6 +78,10 @@ static NSString * const kConvFileExtension     = @"conv";
     if (!conversation) return;
     NSString *path = [_conversationsDir stringByAppendingPathComponent:
                       [conversation.conversationID stringByAppendingPathExtension:kConvFileExtension]];
+    // v261129-fix: path 是 autoreleased，MRC 下 block 捕获不会 retain；
+    // dispatch_async 到后台时 path 可能已被释放 → 野指针崩溃。copy 后在
+    // block 末尾 release 配平。
+    NSString *capturedPath = [path copy];
 
     // v261116-3: 异步落盘 — 旧实现 [NSKeyedArchiver archiveRootObject:toFile:] 同步
     // 在主线程执行，长对话（>200 条消息）落盘 200-500ms 卡 UI
@@ -90,7 +94,7 @@ static NSString * const kConvFileExtension     = @"conv";
     // 绝不会留下半截文件。这正是"卡死后重进黑屏闪退"的根因修复。
     Conversation *convCopy = [conversation copy];
     dispatch_async(self.saveQueue, ^{
-        NSString *tmpPath = [path stringByAppendingString:@".tmp"];
+        NSString *tmpPath = [capturedPath stringByAppendingString:@".tmp"];
         BOOL wrote = NO;
         @try {
             wrote = [NSKeyedArchiver archiveRootObject:convCopy toFile:tmpPath];
@@ -99,12 +103,13 @@ static NSString * const kConvFileExtension     = @"conv";
         }
         if (wrote) {
             if (rename([tmpPath fileSystemRepresentation],
-                       [path fileSystemRepresentation]) != 0) {
+                       [capturedPath fileSystemRepresentation]) != 0) {
                 NSLog(@"ConversationStore rename failed, keeping old file");
                 [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:NULL];
             }
         }
-        [convCopy release];  // 配平上面的 copy —— 修掉每次保存泄漏一份会话
+        [convCopy release];     // 配平上面的 copy —— 修掉每次保存泄漏一份会话
+        [capturedPath release]; // 配平 block 外 copy，避免野指针
     });
 
     // Refresh in-memory copy.

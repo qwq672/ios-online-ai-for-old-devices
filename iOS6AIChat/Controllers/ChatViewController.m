@@ -1027,14 +1027,13 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            // USER-CANCELLED (stop button) → discard the result entirely.
-            // SUPERSEDED (user switched conversations / new chat while the
-            // request was in flight) → still WRITE the result into the
-            // message + save its owning conversation, just don't touch the
-            // active UI. The user finds the image when they switch back
-            // (the "正在生成图片…" placeholder becomes the image on reload)
-            // instead of a forever-loading bubble.
-            if (self->_imageGenCancelled) {
+            // v261129-fix: 统一的 captured* 释放 + 进度复位块。所有早退
+            // 路径（取消 / 非法格式 / 正常完成）都必须走这里，避免泄漏或
+            // 卡在"正在生成图片…"永久转圈。用 __block bool 防重复执行。
+            __block BOOL cleanedUp = NO;
+            void (^cleanup)(void) = ^{
+                if (cleanedUp) return;
+                cleanedUp = YES;
                 [capturedPrompt release];
                 [capturedModel release];
                 [capturedProvider release];
@@ -1044,6 +1043,16 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                 [capturedMsg release];
                 self->_imageGenInProgress = NO;
                 self->_composer.isStreaming = NO;
+            };
+            // USER-CANCELLED (stop button) → discard the result entirely.
+            // SUPERSEDED (user switched conversations / new chat while the
+            // request was in flight) → still WRITE the result into the
+            // message + save its owning conversation, just don't touch the
+            // active UI. The user finds the image when they switch back
+            // (the "正在生成图片…" placeholder becomes the image on reload)
+            // instead of a forever-loading bubble.
+            if (self->_imageGenCancelled) {
+                cleanup();
                 self->_imageGenCancelled = NO;
                 return;
             }
@@ -1082,7 +1091,17 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                     [[Logger sharedLogger] warn:[NSString stringWithFormat:
                         @"imggen ✗ not image data (%luB, hex: %@, webp=%d bmp=%d)",
                         (unsigned long)pl, hexStr, (int)validWebP, (int)validBMP]];
-                    [capturedMsg release];
+                    // v261129-fix: 早退前保存所属会话 + 刷新 UI + 统一清理，
+                    // 否则气泡永久停在"正在生成图片…"且 6 个 captured* 泄漏。
+                    ConversationStore *errStore = [ConversationStore sharedStore];
+                    for (Conversation *ec in [errStore conversations]) {
+                        if ([ec.messages containsObject:capturedMsg]) { [errStore saveConversation:ec]; break; }
+                    }
+                    [ChatMessageCell invalidateHeightCache];
+                    [self->_tableView reloadData];
+                    [self _scrollToBottomAnimated:YES];
+                    self.imageGenAssistantMessage = nil;
+                    cleanup();
                     return;
                 }
                 // Write the PNG under Documents/genimg/<uuid>.png.
@@ -1154,23 +1173,11 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                 [ChatMessageCell invalidateHeightCache];
                 [self->_tableView reloadData];
                 [self _scrollToBottomAnimated:YES];
-                self->_imageGenInProgress = NO;
-                self->_composer.isStreaming = NO;
                 self.imageGenAssistantMessage = nil;
             } else {
-                // The _teardownActiveStream already reset the composer when
-                // the conversation switched; only reset the progress flag.
-                self->_imageGenInProgress = NO;
                 [[Logger sharedLogger] info:@"imggen ✓ result saved to background conversation (superseded)"];
             }
-
-            [capturedPrompt release];
-            [capturedModel release];
-            [capturedProvider release];
-            [capturedBaseURL release];
-            [capturedAPIKey release];
-            [capturedTransitURL release];
-            [capturedMsg release];
+            cleanup();
         });
     });
 }
@@ -1674,10 +1681,13 @@ didFailForConversationID:(NSString *)conversationID
                 for (NSInteger j = [_conversation.messages count] - 1; j >= 0; j--) {
                     Message *userMsg = [_conversation.messages objectAtIndex:j];
                     if ([userMsg isUser]) {
-                        // Remove the failed assistant placeholder
+                        // v261129-fix: 先 copy 内容再 removeLastMessage ——
+                        // 若 userMsg 恰是被移除的最后一条，之后访问其 content
+                        // 就是 use-after-free。
+                        NSString *retryText = [userMsg.content copy] ?: @"";
                         [_conversation removeLastMessage];
-                        // Re-send
-                        [self _sendUserMessage:userMsg.content];
+                        [self _sendUserMessage:retryText];
+                        [retryText release];
                         return;
                     }
                 }

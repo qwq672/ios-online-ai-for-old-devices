@@ -55,7 +55,7 @@ static NSString * const kHexLightTabbarTop      = @"#FFFFFF";
 static NSString * const kHexLightTabbarBottom   = @"#D0D0D0";
 static NSString * const kHexLightPinstripe      = @"#F7F7F7";  // near-white  // muted   // very pale cool
 static NSString * const kHexLightPinstripeBG    = @"#EFEFEF";  // light grey bg  // muted cool grey   // soft cool grey
-static NSString * const kHexLightBubbleUser     = @"#E5E5EA";  // v261103-32: 浅灰（用户要求从绿色改）
+static NSString * const kHexLightBubbleUser     = @"#8CBBAC";  // v261129-UI: 青瓷绿（was 浅灰）
 static NSString * const kHexLightBubbleUserB    = @"#C8C8CE";  // 灰色 border
 static NSString * const kHexLightBubbleAI       = @"#FFFFFF";  // white
 static NSString * const kHexLightBubbleAIB      = @"#D0D0D0";  // grey border
@@ -77,7 +77,7 @@ static NSString * const kHexDarkTabbarTop        = @"#1C1C1E";  // v261103-39（
 static NSString * const kHexDarkTabbarBottom     = @"#1A1A1C";  // v261103-39（was #000000）
 static NSString * const kHexDarkPinstripe        = @"#2C2C2E";  // v261103-39（was #151515）
 static NSString * const kHexDarkPinstripeBG     = @"#1C1C1E";  // v261103-39: 主背景深灰（was #070707 近黑）
-static NSString * const kHexDarkBubbleUser      = @"#3A3A3C";  // v261103-32: 深灰（能看出区别）
+static NSString * const kHexDarkBubbleUser      = @"#315349";  // v261129-UI: 青瓷绿深色（was 深灰）
 static NSString * const kHexDarkBubbleUserB     = @"#4A4A4C";  // 深灰 border
 static NSString * const kHexDarkBubbleAI        = @"#2C2C2E";  // v261103-39: 比背景亮一点区分气泡（was #1A1A1E）
 static NSString * const kHexDarkBubbleAIB       = @"#3A3A3C";  // v261103-39（was #2A2A2E）
@@ -259,9 +259,14 @@ static NSString * const kHexDarkThinkingBorder   = @"#3A3A3C";   // v261103-39�
     // iOS 7+: flat grey bubble one step darker than the chat backdrop,
     // so it reads without the iOS 6 gradient/gloss/border.
     if (IsIOS7OrLater()) return [self _colorLight:@"#D1D1D6" dark:@"#3A3A3C"];
-    return [self _colorLight:kHexLightBubbleUser dark:kHexDarkBubbleUser];
+    // v261129-UI: iOS6 青瓷绿（与 stretchableBubbleImageForUser 一致）
+    return [self _colorLight:@"#8CBBAC" dark:@"#315349"];
 }
-+ (UIColor *)bubbleUserBorderColor { return [self _colorLight:kHexLightBubbleUserB    dark:kHexDarkBubbleUserB]; }
++ (UIColor *)bubbleUserBorderColor
+{
+    if (IsIOS7OrLater()) return [self _colorLight:kHexLightBubbleUserB dark:kHexDarkBubbleUserB];
+    return [self _colorLight:@"#618E7F" dark:@"#497266"];
+}
 + (UIColor *)bubbleAssistantColor  { return [self _colorLight:kHexLightBubbleAI       dark:kHexDarkBubbleAI]; }
 + (UIColor *)bubbleAssistantBorderColor
 {
@@ -975,7 +980,9 @@ static const uint8_t kNoiseCells[24] = {
 
     CGFloat scale = [UIScreen mainScreen].scale;
     if (scale < 1) scale = 1;
-    const CGFloat W = 64.0f, H = 72.0f;
+    // v261129-UI: H 72→78 —— 11pt 尾巴需要更多底部空间（body bottom y=64
+    // + tailH 11 = 75，需 H≥77）。topCap 仍 40，尾巴落在底部固定区不拉伸。
+    const CGFloat W = 64.0f, H = 78.0f;
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(W, H), NO, scale);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) {
@@ -984,18 +991,16 @@ static const uint8_t kNoiseCells[24] = {
     }
     BOOL dark = [self isDarkMode];
 
-    // v261103-45: 用户气泡改成灰色（和 bubbleUserColor 一致）
-    // v261112-3: AI 气泡改成淡色 panel（GPT+DS 建议"AI 回答不裸奔"）
-    //   AI panel：浅色模式 #F5F5F8→#E8E8EC（比背景稍亮，panel 感）
-    //             深色模式 #2C2C2E→#242426（比背景稍暗，凹陷感）
-    // v261129-5 (晶莹感): 三色渐变 —— 顶亮 / 中段提亮 / 底稍暗，
-    // 中段比线性插值更亮，模拟玻璃"鼓起"的通透高光，摆脱纯 2 色的塑料平铺感。
+    // v261129-UI: 用户气泡改「青瓷绿」(方案 B) —— 低饱和偏蓝调的玻璃绿，
+    // 避开被 pass 掉的高饱和信息绿。AI 保持白/灰 panel 以区分角色。
+    // 三色渐变（顶亮 / 中段提亮 / 底稍暗）模拟玻璃"鼓起"的通透感。
     NSString *topHex, *midHex, *botHex, *borderHex;
     if (isUser) {
-        topHex    = dark ? @"#454548" : @"#F0F0F4";
-        midHex    = dark ? @"#3A3A3D" : @"#E2E2E8";
-        botHex    = dark ? @"#29292B" : @"#C6C6CD";
-        borderHex = dark ? @"#4A4A4C" : @"#A8A8AE";
+        // 青瓷绿：浅 #A6CFC3→#70A292，深 #3C6258→#27433B
+        topHex    = dark ? @"#3C6258" : @"#A6CFC3";
+        midHex    = dark ? @"#315349" : @"#8CBBAC";
+        botHex    = dark ? @"#27433B" : @"#70A292";
+        borderHex = dark ? @"#497266" : @"#618E7F";
     } else {
         topHex    = dark ? @"#343437" : @"#FAFAFC";
         midHex    = dark ? @"#2D2D30" : @"#F1F1F5";
@@ -1004,9 +1009,10 @@ static const uint8_t kNoiseCells[24] = {
     }
 
     // Build body+tail path (same construction as the legacy drawRect).
-    CGFloat r = 14.0f;
+    // v261129-UI: r 14→20 (更圆润), tailH 6→11 且收成尖角（用户草图）。
+    CGFloat r = 20.0f;
     CGRect body = CGRectMake(2.0f, 2.0f, 60.0f, 62.0f);
-    CGFloat tailH = 6.0f;
+    CGFloat tailH = 11.0f;
     UIBezierPath *path = [UIBezierPath bezierPath];
     [path moveToPoint:CGPointMake(body.origin.x + r, body.origin.y)];
     [path addLineToPoint:CGPointMake(body.origin.x + body.size.width - r,
@@ -1020,21 +1026,20 @@ static const uint8_t kNoiseCells[24] = {
                                        body.origin.y + body.size.height - r)
                      radius:r startAngle:0 endAngle:M_PI_2 clockwise:YES];
     if (isUser) {
-        // Tail bottom-right: base 38..52, tip x 58.
-        [path addLineToPoint:CGPointMake(body.origin.x + body.size.width - 10.0f,
+        // v261129-UI: 用户尾巴底部偏右，收成更尖长的三角（base 38..54, tip x 60）。
+        [path addLineToPoint:CGPointMake(body.origin.x + body.size.width - 8.0f,
                                          body.origin.y + body.size.height)];
         [path addLineToPoint:CGPointMake(body.origin.x + body.size.width - 2.0f,
                                          body.origin.y + body.size.height + tailH)];
-        [path addLineToPoint:CGPointMake(body.origin.x + body.size.width - 22.0f,
+        [path addLineToPoint:CGPointMake(body.origin.x + body.size.width - 24.0f,
                                          body.origin.y + body.size.height)];
     } else {
-        // Tail bottom-left: base 6..22, tip x 2 — MIRRORED direction so
-        // it reads as "coming from the left speaker".
-        [path addLineToPoint:CGPointMake(body.origin.x + 22.0f,
+        // v261129-UI: AI 尾巴镜像到底部偏左，同样尖长（base 10..26, tip x 4）。
+        [path addLineToPoint:CGPointMake(body.origin.x + 26.0f,
                                          body.origin.y + body.size.height)];
-        [path addLineToPoint:CGPointMake(body.origin.x + 2.0f,
+        [path addLineToPoint:CGPointMake(body.origin.x + 4.0f,
                                          body.origin.y + body.size.height + tailH)];
-        [path addLineToPoint:CGPointMake(body.origin.x + 10.0f,
+        [path addLineToPoint:CGPointMake(body.origin.x + 8.0f,
                                          body.origin.y + body.size.height)];
     }
     [path addLineToPoint:CGPointMake(body.origin.x + r,
@@ -1089,6 +1094,67 @@ static const uint8_t kNoiseCells[24] = {
             if (c0) CGColorRelease(c0);
             CGColorSpaceRelease(space);
         }
+
+        // === v261129-UI 晶莹C：三层玻璃光学效果（都在 clip 内）===
+        // 这三层只在气泡图烘焙时绘制一次（缓存后滚动零成本），iPhone4s 可承受。
+        // (a) 斜向高光 sheen：从左上到右下的对角白渐变，打破水平白条的呆板。
+        {
+            CGColorSpaceRef ss = CGColorSpaceCreateDeviceRGB();
+            if (ss) {
+                CGFloat a0 = dark ? 0.20f : 0.32f;
+                CGColorRef s0 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:a0].CGColor);
+                CGColorRef s1 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:0.0f].CGColor);
+                const void *sv[] = { s0, s1 };
+                CFArrayRef sc = CFArrayCreate(kCFAllocatorDefault, sv, 2, &kCFTypeArrayCallBacks);
+                if (sc) {
+                    CGFloat sl[] = { 0.0f, 1.0f };
+                    CGGradientRef sg = CGGradientCreateWithColors(ss, sc, sl);
+                    if (sg) {
+                        CGContextDrawLinearGradient(ctx, sg,
+                            CGPointMake(0, 0), CGPointMake(W, H * 0.45f), 0);
+                        CGGradientRelease(sg);
+                    }
+                    CFRelease(sc);
+                }
+                if (s1) CGColorRelease(s1);
+                if (s0) CGColorRelease(s0);
+                CGColorSpaceRelease(ss);
+            }
+        }
+        // (b) 左上柔光斑 spot：radial 渐变，模拟光源打在玻璃上的亮点。
+        {
+            CGColorSpaceRef ps = CGColorSpaceCreateDeviceRGB();
+            if (ps) {
+                CGFloat pa = dark ? 0.14f : 0.28f;
+                CGColorRef p0 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:pa].CGColor);
+                CGColorRef p1 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:0.0f].CGColor);
+                const void *pv[] = { p0, p1 };
+                CFArrayRef pc = CFArrayCreate(kCFAllocatorDefault, pv, 2, &kCFTypeArrayCallBacks);
+                if (pc) {
+                    CGFloat pl[] = { 0.0f, 1.0f };
+                    CGGradientRef pg = CGGradientCreateWithColors(ps, pc, pl);
+                    if (pg) {
+                        CGContextDrawRadialGradient(ctx, pg,
+                            CGPointMake(W * 0.28f, 14.0f), 1.0f,
+                            CGPointMake(W * 0.28f, 14.0f), W * 0.62f,
+                            kCGGradientDrawsAfterEndLocation);
+                        CGGradientRelease(pg);
+                    }
+                    CFRelease(pc);
+                }
+                if (p1) CGColorRelease(p1);
+                if (p0) CGColorRelease(p0);
+                CGColorSpaceRelease(ps);
+            }
+        }
+        // (c) 内边缘光环 rim：白色粗描边被 clip 裁成内侧一圈，做出玻璃厚度。
+        {
+            CGFloat rimA = dark ? 0.22f : 0.30f;
+            CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0f alpha:rimA].CGColor);
+            CGContextSetLineWidth(ctx, 5.0f);
+            CGContextAddPath(ctx, path.CGPath);
+            CGContextStrokePath(ctx);
+        }
         // 2) Fixed-height gloss band (y 2..20 — inside the top cap so it
         //    never stretches): white → 0.
         //    v261129-5 (晶莹感): 浅色 gloss 0.62→0.40 并收窄，减少"塑料白条"，
@@ -1131,11 +1197,13 @@ static const uint8_t kNoiseCells[24] = {
         CGContextAddLineToPoint(ctx, body.origin.x + body.size.width - 5.0f,
                                  body.origin.y + 1.5f);
         CGContextStrokePath(ctx);
-        // v261129-5 (晶莹感): 底部次级冷色反光 —— 极淡，给下缘一点回光，
-        // 模拟玻璃背面透光；浅色 0.10 / 深色 0.07，避免变成明显白条。
-        CGFloat footA = dark ? 0.07f : 0.10f;
-        CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0f
-            alpha:footA].CGColor);
+        // v261129-UI (晶莹C): 底部冷色回光 —— 淡青蓝，给下缘一点冷反光，
+        // 模拟玻璃背面透光。用户气泡用冷青色系，AI 保持中性白。
+        CGFloat footA = dark ? 0.16f : 0.45f;
+        UIColor *footCol = isUser
+            ? [UIColor colorWithRed:0.75f green:0.90f blue:0.96f alpha:footA]
+            : [UIColor colorWithWhite:1.0f alpha:footA];
+        CGContextSetStrokeColorWithColor(ctx, footCol.CGColor);
         CGContextSetLineWidth(ctx, 1.5f);
         CGContextMoveToPoint(ctx, body.origin.x + 8.0f, body.origin.y + body.size.height - 2.0f);
         CGContextAddLineToPoint(ctx, body.origin.x + body.size.width - 8.0f,

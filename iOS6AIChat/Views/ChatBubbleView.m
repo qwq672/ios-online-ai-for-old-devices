@@ -22,8 +22,9 @@
 {
     if (self = [super initWithFrame:frame]) {
         self.backgroundColor = [UIColor clearColor];
-        _cornerRadius = 14.0f;
-        _tailSize = CGSizeMake(12.0f, 6.0f);
+        // v261129-UI: 与 iOS6Theme 气泡模板几何一致（r20 / 尾巴 11pt）
+        _cornerRadius = 20.0f;
+        _tailSize = CGSizeMake(14.0f, 11.0f);
         _role = BubbleRoleUser;
         _drawBackground = YES; // default: draw bubble background
         _documentPanel = NO;
@@ -98,13 +99,23 @@
     [self setNeedsDisplay];
 }
 
-// v261114: AI document panel. Deliberately does NOT share the bubble path:
-// solid fill, no gradient/gloss/drop shadow/outline. iOS 6 uses a paper
-// surface (1px top inner shadow); iOS 7+ uses a flat surface with a subtle
-// left rail so the block reads as "content", not "a bubble without a tail".
+// v261114: AI document panel.
+// v261129-UI: iOS6 下 AI 也用「气泡」——复用 stretchableBubbleImageForUser:NO
+// 的白色玻璃模板（渐变 + 晶莹 + 尖尾）。AI 消息高度计算含 safety=30 缓冲，
+// 尾巴落在缓冲里不会盖字，因此完全不用改布局/宽度/思考卡片逻辑。iOS7+ 仍
+// 走扁平纯色 panel（下面 flat 分支）。
 - (void)_drawDocumentPanelInRect:(CGRect)rect
 {
     if (CGRectGetWidth(rect) < 12.0f || CGRectGetHeight(rect) < 12.0f) return;
+
+    BOOL flatForPanel = [iOS6Theme isFlatUI];
+    if (!flatForPanel) {
+        UIImage *aiBubble = [iOS6Theme stretchableBubbleImageForUser:NO];
+        if (aiBubble) {
+            [aiBubble drawInRect:rect];
+            return;
+        }
+    }
 
     CGRect body = CGRectInset(rect, 1.0f, 1.0f);
     CGFloat r = _cornerRadius;

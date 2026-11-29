@@ -745,7 +745,10 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
         return;
     }
 
-    NSString *text = [_textView.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // v261129-fix: _textView.text 可能为 nil，trim 结果也是 nil；纯图片发送时
+    // 会把 nil 传给 delegate。用空串兜底。
+    NSString *rawText = _textView.text ?: @"";
+    NSString *text = [rawText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (text.length == 0 && [_pendingImages count] == 0) return;
     [_textView resignFirstResponder];
 

@@ -180,25 +180,42 @@ static NSMutableSet *gStreamingMessageIDs = nil;
 // identically. It models the real iOS 6 text container: bubble inner
 // frame inset 4pt per side, textContainerInset 10pt per side, plus
 // lineFragmentPadding 5pt per side (NOT settable pre-iOS 7).
+// v261129-UI: 屏宽自适应内容宽度上限。
+//   iPhone：不额外限制（沿用原有窄气泡 / 通栏 AI 逻辑）
+//   iPad：整块内容限制在 600pt 内居中，气泡不再被拉成超宽长条
++ (CGFloat)contentMaxWidthForOuterWidth:(CGFloat)outerWidth
+{
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+        return MIN(outerWidth, 600.0f);
+    }
+    return outerWidth;
+}
+
+// 用户气泡宽度上限：iPhone 280pt，iPad 放宽到 480pt（仍窄于 AI 通栏）
++ (CGFloat)userBubbleMaxWidthForOuterWidth:(CGFloat)outerWidth
+{
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+        return MIN(outerWidth - 16.0f, 480.0f);
+    }
+    return 280.0f;
+}
+
 + (CGFloat)unifiedTextWidthForOuterWidth:(CGFloat)outerWidth
 {
-    // v261025-32: user messages keep bubble padding; AI messages get
-    // wider text area (no bubble). This is called for BOTH user + AI,
-    // so we return the USER width here (the conservative/narrower one).
-    // AI width is calculated inline in _layoutInternal + heightForMessage.
+    // user messages keep bubble padding. iPad 放宽气泡上限。
     CGFloat pad = 8.0f;
     CGFloat maxBubbleWidth = outerWidth - 2 * pad;
-    maxBubbleWidth = MIN(maxBubbleWidth, 280.0f);
+    maxBubbleWidth = MIN(maxBubbleWidth, [self userBubbleMaxWidthForOuterWidth:outerWidth]);
     CGFloat w = maxBubbleWidth - 2 * 4 - 2 * 10 - 2 * 5;  // = maxBubbleWidth - 38
     if (w < 60) w = 60;
     return w;
 }
 
-// v261025-32: AI text width — no bubble, wider area.
-// 2pt accent + 6pt gap + 4pt right margin + 2*4 textContainerInset + 2*5 lineFragment
+// AI 文字宽度 —— iPad 上限 600 居中，iPhone 通栏
 + (CGFloat)aiTextWidthForOuterWidth:(CGFloat)outerWidth
 {
-    CGFloat w = outerWidth - 2 - 6 - 4 - 8 - 10;  // = outerWidth - 30
+    CGFloat contentW = [self contentMaxWidthForOuterWidth:outerWidth];
+    CGFloat w = contentW - 2 - 6 - 4 - 8 - 10;  // = contentW - 30
     if (w < 60) w = 60;
     return w;
 }
@@ -1361,18 +1378,32 @@ static NSMutableSet *gStreamingMessageIDs = nil;
 
             // Cache key per message + image index.
             NSString *cacheKey = [NSString stringWithFormat:@"%@_%d", message.messageID, (int)i];
+            // v261129-fix: block 异步回调捕获的 iv 在 cell 复用后可能已归
+            // 另一条消息所有或被释放。__block 显式 retain 保证生命周期，
+            // 回调时校验 messageID + tag 双重匹配，过期直接丢弃。
+            __block UIImageView *capturedIV = [iv retain];
+            NSInteger expectedTag = iv.tag;
+            // MRC: __block 保证 block copy 到堆时不额外 retain，由我们手动配平；
+            // 若用普通局部变量，block copy 会自动 retain，回调里再 release 就过度释放。
+            __block NSString *capturedMsgID = [message.messageID copy];
             [ChatMessageCell decodeImageWithDataURL:dataUrl
                                                  key:cacheKey
                                               callback:^(UIImage *img) {
-                // Stale callback check.
                 NSString *currentKey = self->_currentMessageKey;
-                if (![currentKey isEqualToString:message.messageID]) return;
-                if (img) {
-                    iv.image = img;
-                } else {
-                    // Show broken-image placeholder.
-                    iv.backgroundColor = [iOS6Theme secondaryTextColor];
+                BOOL stale = ![currentKey isEqualToString:capturedMsgID]
+                          || capturedIV.tag != expectedTag;
+                if (stale) {
+                    [capturedIV release];
+                    [capturedMsgID release];
+                    return;
                 }
+                if (img) {
+                    capturedIV.image = img;
+                } else {
+                    capturedIV.backgroundColor = [iOS6Theme secondaryTextColor];
+                }
+                [capturedIV release];
+                [capturedMsgID release];
                 [self setNeedsLayout];
             }];
         }
@@ -1410,7 +1441,18 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     CGFloat verticalPad = 3.0f;
     CGFloat maxBubbleWidth = useBubble ? (self.bounds.size.width - 2 * pad)
                                        : self.bounds.size.width;
-    if (useBubble) maxBubbleWidth = MIN(maxBubbleWidth, 280.0f);
+    // v261129-UI: 气泡上限按屏宽自适应（iPad 用户 480 / AI 600 居中）
+    if (useBubble) {
+        maxBubbleWidth = MIN(maxBubbleWidth,
+            [ChatMessageCell userBubbleMaxWidthForOuterWidth:self.bounds.size.width]);
+    } else {
+        maxBubbleWidth = MIN(maxBubbleWidth,
+            [ChatMessageCell contentMaxWidthForOuterWidth:self.bounds.size.width]);
+    }
+    // iPad 内容区居中偏移（用户靠右/AI 靠左都基于这个内容框）
+    CGFloat contentOriginX = (self.bounds.size.width -
+        [ChatMessageCell contentMaxWidthForOuterWidth:self.bounds.size.width]) / 2.0f;
+    if (contentOriginX < 0) contentOriginX = 0;
 
     CGFloat availTextWidth = useBubble
         ? [ChatMessageCell unifiedTextWidthForOuterWidth:self.bounds.size.width]
@@ -1511,7 +1553,9 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     }
 
     BOOL thinkingLive = [ChatMessageCell _isThinkingLive:_message];
-    CGFloat tailHeight = useBubble ? 6.0f : 0;  // v261025-33: no tail for non-bubble AI
+    // v261129-UI: 尾巴 6→11pt，与 iOS6Theme 模板 + _coreBubbleHeight 同步。
+    // error bubble 虽 useBubble=YES 但 tailSize=(0,0) 无尾，不算尾巴高度。
+    CGFloat tailHeight = (useBubble && !isErrorBubble) ? 11.0f : 0;
     // v261102-1: AI safety 8→24. boundingRectWithSize regularly UNDERESTIMATES
     // the real UITextView layout by one line (~17pt for a 15pt font). The old
     // 8pt slack was entirely consumed by the (4,4,4,4) textContainerInset
@@ -1588,19 +1632,18 @@ static NSMutableSet *gStreamingMessageIDs = nil;
 
     CGFloat bubbleX;
     if (!useBubble) {
-        bubbleX = 0;  // v261025-33: AI full width
+        // v261129-UI: AI 气泡基于居中内容区（iPad 600 居中 / iPhone 0）
+        bubbleX = contentOriginX;
     } else if (_message.isUser) {
-        bubbleX = self.bounds.size.width - bubbleWidth - pad;
+        // 靠右基于内容区右边界
+        CGFloat contentRight = contentOriginX +
+            [ChatMessageCell contentMaxWidthForOuterWidth:self.bounds.size.width];
+        bubbleX = contentRight - bubbleWidth - pad;
     } else if (isErrorBubble) {
-        // v261103-1: error bubble — center horizontally (was left-aligned
-        // like a normal AI message). Centered reads as "system notice"
-        // rather than "AI reply", and visually distinguishes errors from
-        // regular chat content. Cap at the bubble max width so very long
-        // errors don't overflow.
         bubbleX = (self.bounds.size.width - bubbleWidth) / 2.0f;
         if (bubbleX < pad) bubbleX = pad;
     } else {
-        bubbleX = pad;  // error bubble fallback (shouldn't reach)
+        bubbleX = contentOriginX + pad;
     }
     CGFloat bubbleY = verticalPad;
     CGRect bubbleRect = CGRectMake(bubbleX, bubbleY, bubbleWidth, bubbleHeight);
@@ -1785,7 +1828,8 @@ static NSMutableSet *gStreamingMessageIDs = nil;
                                  useBubble:(BOOL)useBubble
 {
     CGFloat insetV = hidden ? 0 : (useBubble ? 14 : 8);
-    CGFloat tailH = useBubble ? 6 : 0;
+    // v261129-UI: tailH 6→11 —— 与渲染模板 + _layoutInternal 同步，防尾巴裁切
+    CGFloat tailH = useBubble ? 11 : 0;
     CGFloat vPad = useBubble ? 5 : 4;
     CGFloat safety = hidden ? 0 : (useBubble ? 26 : 30);
     return textHeight + insetV + 2 * vPad + tailH + safety;
@@ -2027,7 +2071,9 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     // v261112-4: 用共享核心计算（和 _layoutInternal 一致，消除 12pt 差异）
     if ([message isImageGenResult]) {
         CGFloat maxBubbleW = width - 2 * pad;
-        maxBubbleW = MIN(maxBubbleW, 280.0f);
+        // v261129-UI: 与 _layoutInternal 的 maxBubbleWidth 一致（自适应）
+        maxBubbleW = MIN(maxBubbleW,
+            [ChatMessageCell userBubbleMaxWidthForOuterWidth:width]);
         CGFloat gimgW = maxBubbleW - 8;
         CGFloat genImgH = gimgW;   // square estimate
         CGFloat captionH = textRect.size.height;

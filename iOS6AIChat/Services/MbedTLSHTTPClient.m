@@ -552,6 +552,12 @@ cleanup:
                 _chunkRemaining = 0;
                 break;
             }
+            // v261129-fix: 畸形/超大 chunk size 强转 NSInteger 会变负数，
+            // 导致解码状态错乱甚至越界。钳制到合理上限（64MB）。
+            if (chunkSize == 0 || chunkSize > (unsigned long long)(64 * 1024 * 1024)) {
+                _chunkRemaining = 0;
+                break;  // 非法 size：当作流结束，避免负数状态
+            }
             _chunkRemaining = (NSInteger)chunkSize;
             continue;
         }
