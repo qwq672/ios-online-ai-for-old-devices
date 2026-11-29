@@ -988,14 +988,18 @@ static const uint8_t kNoiseCells[24] = {
     // v261112-3: AI 气泡改成淡色 panel（GPT+DS 建议"AI 回答不裸奔"）
     //   AI panel：浅色模式 #F5F5F8→#E8E8EC（比背景稍亮，panel 感）
     //             深色模式 #2C2C2E→#242426（比背景稍暗，凹陷感）
-    NSString *topHex, *botHex, *borderHex;
+    // v261129-5 (晶莹感): 三色渐变 —— 顶亮 / 中段提亮 / 底稍暗，
+    // 中段比线性插值更亮，模拟玻璃"鼓起"的通透高光，摆脱纯 2 色的塑料平铺感。
+    NSString *topHex, *midHex, *botHex, *borderHex;
     if (isUser) {
-        topHex    = dark ? @"#3A3A3C" : @"#E5E5EA";
-        botHex    = dark ? @"#2A2A2C" : @"#C8C8CE";
+        topHex    = dark ? @"#454548" : @"#F0F0F4";
+        midHex    = dark ? @"#3A3A3D" : @"#E2E2E8";
+        botHex    = dark ? @"#29292B" : @"#C6C6CD";
         borderHex = dark ? @"#4A4A4C" : @"#A8A8AE";
     } else {
-        topHex    = dark ? @"#2C2C2E" : @"#F5F5F8";
-        botHex    = dark ? @"#242426" : @"#E8E8EC";
+        topHex    = dark ? @"#343437" : @"#FAFAFC";
+        midHex    = dark ? @"#2D2D30" : @"#F1F1F5";
+        botHex    = dark ? @"#232325" : @"#E6E6EB";
         borderHex = dark ? @"#3A3A3C" : @"#D8D8DC";
     }
 
@@ -1061,13 +1065,15 @@ static const uint8_t kNoiseCells[24] = {
         CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
         if (space) {
             CGColorRef c0 = CGColorRetain([self colorWithHex:topHex].CGColor);
-            CGColorRef c1 = CGColorRetain([self colorWithHex:botHex].CGColor);
-            if (c0 && c1) {
-                const void *vals[] = { c0, c1 };
-                CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 2,
+            CGColorRef c1 = CGColorRetain([self colorWithHex:midHex].CGColor);
+            CGColorRef c2 = CGColorRetain([self colorWithHex:botHex].CGColor);
+            if (c0 && c1 && c2) {
+                const void *vals[] = { c0, c1, c2 };
+                CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 3,
                                                   &kCFTypeArrayCallBacks);
                 if (colors) {
-                    CGFloat locs[] = { 0.0f, 1.0f };
+                    // 中段锚点放在 0.42 —— 高光区偏上，下半部平缓过渡
+                    CGFloat locs[] = { 0.0f, 0.42f, 1.0f };
                     CGGradientRef grad = CGGradientCreateWithColors(space, colors, locs);
                     if (grad) {
                         CGContextDrawLinearGradient(ctx, grad,
@@ -1078,18 +1084,16 @@ static const uint8_t kNoiseCells[24] = {
                     CFRelease(colors);
                 }
             }
+            if (c2) CGColorRelease(c2);
             if (c1) CGColorRelease(c1);
             if (c0) CGColorRelease(c0);
             CGColorSpaceRelease(space);
         }
-        // 2) Fixed-height gloss band (y 2..26 — inside the top cap so it
-        //    never stretches): white 0.62 → 0.
-        //    v261025-11: DARK MODE tuned — 0.62 white over the dark
-        //    charcoal/green bubbles read as a glaring white band (user
-        //    report "深色模式下的聊天气泡高光看着奇怪"). Dark uses a much
-        //    softer 0.22 (user) / 0.16 (assistant) gloss; light keeps
-        //    the classic 0.62.
-        CGFloat glossA = dark ? (isUser ? 0.22f : 0.16f) : 0.62f;
+        // 2) Fixed-height gloss band (y 2..20 — inside the top cap so it
+        //    never stretches): white → 0.
+        //    v261129-5 (晶莹感): 浅色 gloss 0.62→0.40 并收窄，减少"塑料白条"，
+        //    配合三色中段高光形成更自然的玻璃通透感。深色维持柔和值。
+        CGFloat glossA = dark ? (isUser ? 0.20f : 0.15f) : 0.40f;
         CGColorSpaceRef gs = CGColorSpaceCreateDeviceRGB();
         if (gs) {
             CGColorRef g0 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:glossA].CGColor);
@@ -1104,7 +1108,7 @@ static const uint8_t kNoiseCells[24] = {
                     if (grad) {
                         CGContextDrawLinearGradient(ctx, grad,
                             CGPointMake(W / 2.0f, 2.0f),
-                            CGPointMake(W / 2.0f, 26.0f), 0);
+                            CGPointMake(W / 2.0f, 20.0f), 0);
                         CGGradientRelease(grad);
                     }
                     CFRelease(colors);
@@ -1126,6 +1130,16 @@ static const uint8_t kNoiseCells[24] = {
         CGContextMoveToPoint(ctx, body.origin.x + 5.0f, body.origin.y + 1.5f);
         CGContextAddLineToPoint(ctx, body.origin.x + body.size.width - 5.0f,
                                  body.origin.y + 1.5f);
+        CGContextStrokePath(ctx);
+        // v261129-5 (晶莹感): 底部次级冷色反光 —— 极淡，给下缘一点回光，
+        // 模拟玻璃背面透光；浅色 0.10 / 深色 0.07，避免变成明显白条。
+        CGFloat footA = dark ? 0.07f : 0.10f;
+        CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0f
+            alpha:footA].CGColor);
+        CGContextSetLineWidth(ctx, 1.5f);
+        CGContextMoveToPoint(ctx, body.origin.x + 8.0f, body.origin.y + body.size.height - 2.0f);
+        CGContextAddLineToPoint(ctx, body.origin.x + body.size.width - 8.0f,
+                                 body.origin.y + body.size.height - 2.0f);
         CGContextStrokePath(ctx);
     }
     CGContextRestoreGState(ctx);

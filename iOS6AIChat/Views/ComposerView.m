@@ -26,8 +26,15 @@ static NSString * const kUDKeySegmentedReasoning = @"composer.segmentedReasoning
 static NSString * const kUDKeyWebSearch   = @"composer.webSearch";
 static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
 
+// v261129-7: 待发送图片缩略图条高度（layoutSubviews/textViewDidChange 都会用到）
+#define kThumbStripH 52.0f
+
 @interface ComposerView () {
     NSMutableArray *_pendingImages;
+    // v261129-7: 待发送图片缩略图预览条（与 _pendingImages 同 index）
+    UIScrollView *_thumbStrip;
+    NSMutableArray *_pendingThumbs;
+    NSUInteger _imageLoadToken;  // v261129-7: 防止在途压缩回调产生"幽灵图"
     UIColor *_fieldBorderUIColor;
     // v261025-10: image-gen-mode background tint (light blue). Retained
     // for the same reason as the border color ivar — bare UIColor* from
@@ -55,6 +62,15 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
         self.clipsToBounds = YES;
 
         _pendingImages = [[NSMutableArray alloc] init];
+
+        // v261129-7: 待发送图片缩略图条 — 默认隐藏，有图时显示在输入框上方
+        _pendingThumbs = [[NSMutableArray alloc] init];
+        _thumbStrip = [[UIScrollView alloc] initWithFrame:CGRectZero];
+        _thumbStrip.showsHorizontalScrollIndicator = NO;
+        _thumbStrip.scrollsToTop = NO;
+        _thumbStrip.hidden = YES;
+        _thumbStrip.backgroundColor = [UIColor clearColor];
+        [self addSubview:_thumbStrip];
 
         // Text view (main input) — inset glass field, darker than its bar.
         _textView = [[UITextView alloc] initWithFrame:CGRectZero];
@@ -306,13 +322,30 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     // below the input field that was visible on both iOS 6 and iOS 7.
     CGFloat pad = 4.0f, gap = 4.0f;
     CGFloat btnW = 34.0f, sendW = 40.0f, btnH = 30.0f;
-    CGFloat btnY = (h - btnH) / 2.0f;
+    // v261129-7: 有图时缩略图条占顶部，原控件在其下方区域居中
+    CGFloat topInset = _thumbStrip.hidden ? 0.0f : kThumbStripH;
+    if (!_thumbStrip.hidden) {
+        _thumbStrip.frame = CGRectMake(0, 0, w, kThumbStripH);
+    }
+    CGFloat contentH = h - topInset;
+    CGFloat btnY = topInset + (contentH - btnH) / 2.0f;
     CGFloat x = pad;
 
     // Plus button (leftmost).
     _plusButton.frame = CGRectMake(x, btnY, btnW, btnH);
-    // v261103-51: 胶囊形态（iOS 6 经典按钮风格，两端半圆）
-    _plusButton.layer.cornerRadius = btnH / 2.0f;
+    // v261129-4: 修正"边框与形状不符"。
+    // iOS6: 形状由烘焙的背景图定义（glassButtonImageOfSize 圆角 R5 + 外阴影）。
+    // 之前这里强设 cornerRadius=btnH/2(15) 并 masksToBounds，把图的 R5 圆角
+    // 和阴影裁掉 → 四角出现透明缺口、边框对不上。改为关闭 layer 裁剪，
+    // 完全交给背景图；R5 与图一致。
+    // iOS7: 无背景图（扁平），用 cornerRadius=5 + masksToBounds 保持小圆角。
+    if (IsIOS7OrLater()) {
+        _plusButton.layer.cornerRadius = 5.0f;
+        _plusButton.layer.masksToBounds = YES;
+    } else {
+        _plusButton.layer.cornerRadius = 0.0f;
+        _plusButton.layer.masksToBounds = NO;
+    }
     // Badge sits at the top-right corner of the plus button.
     _plusBadge.frame = CGRectMake(x + btnW - 10, btnY - 4, 16, 16);
     x += btnW + gap;
@@ -320,8 +353,14 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     // Send button (right).
     CGFloat sendX = w - sendW - pad;
     _sendButton.frame = CGRectMake(sendX, btnY, sendW, btnH);
-    // v261103-51: 胶囊形态（iOS 6 Send 按钮经典风格）
-    _sendButton.layer.cornerRadius = btnH / 2.0f;
+    // v261129-4: 同 plus button — iOS6 交给背景图，iOS7 用 R5 裁剪。
+    if (IsIOS7OrLater()) {
+        _sendButton.layer.cornerRadius = 5.0f;
+        _sendButton.layer.masksToBounds = YES;
+    } else {
+        _sendButton.layer.cornerRadius = 0.0f;
+        _sendButton.layer.masksToBounds = NO;
+    }
 
     // Text view (middle, fills remaining space).
     // v261025-10: with only 2 buttons ([+] and [▶]) the text view now
@@ -329,7 +368,7 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     CGFloat tvX = x + gap;
     CGFloat tvW = sendX - gap - tvX;
     if (tvW < 60) tvW = 60;
-    CGFloat tvH = h - 2 * pad;
+    CGFloat tvH = contentH - 2 * pad;
     if (tvH < 30) tvH = 30;
     // v261025-33: use sizeThatFits to get actual content height, then
     // center vertically — eliminates the empty space below single-line text.
@@ -348,7 +387,7 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     // v261103-4: minimum height = button height, so the input field
     // doesn't look smaller than the buttons next to it.
     if (tvH < btnH) tvH = btnH;
-    CGFloat tvY = (h - tvH) / 2.0f;
+    CGFloat tvY = topInset + (contentH - tvH) / 2.0f;
     _textView.frame = CGRectMake(tvX, tvY, tvW, tvH);
     // v261126-2: 单行保持胶囊（两端半圆，经典 iMessage 风格）；
     // 多行时改为固定圆角的圆角矩形 —— 若继续用 tvH/2，输入框长高后
@@ -410,7 +449,9 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
 // toggle change fired via ComposerPlusMenuView.
 - (void)refreshPlusButtonVisuals
 {
-    NSInteger count = [[self class] activeToggleCount];
+    // v261129-7: 有待发送图片时 badge 优先显示图片数（与缩略图条一致）
+    NSInteger imgCount = (NSInteger)[_pendingImages count];
+    NSInteger count = imgCount > 0 ? imgCount : [[self class] activeToggleCount];
     if (count > 0) {
         _plusBadge.hidden = NO;
         _plusBadge.text = [NSString stringWithFormat:@"%d", (int)count];
@@ -542,6 +583,9 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
         }
     }
     UIImage *capturedImage = [image retain];
+    // v261129-7: 捕获 token —— 若在压缩期间 clearText/发送，token 会变化，
+    // 回主线程时据此丢弃这次在途结果，避免"幽灵图"混进下一次发送。
+    NSUInteger capturedToken = _imageLoadToken;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @autoreleasepool {
             UIImage *workImg = [capturedImage retain];
@@ -628,14 +672,49 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
             [jpegData release];
             [base64 release];
             NSString *capturedDataUrl = [finalDataUrl retain];
+            // v261129-7: 生成 44pt 缩略图（后台线程），供发送前预览/删除。
+            UIImage *capturedThumb = nil;
+            if (capturedImage) {
+                CGFloat tw = 44.0f, th = 44.0f;
+                CGFloat iw = capturedImage.size.width, ih = capturedImage.size.height;
+                if (iw > 0 && ih > 0) {
+                    CGFloat sc = MIN(tw / iw, th / ih);
+                    CGSize ts = CGSizeMake((NSInteger)(iw * sc), (NSInteger)(ih * sc));
+                    if (ts.width < 1) ts.width = 1;
+                    if (ts.height < 1) ts.height = 1;
+                    UIGraphicsBeginImageContextWithOptions(ts, NO, 0.0);
+                    [capturedImage drawInRect:CGRectMake(0, 0, ts.width, ts.height)];
+                    UIImage *t = UIGraphicsGetImageFromCurrentImageContext();
+                    UIGraphicsEndImageContext();
+                    capturedThumb = [t retain];
+                }
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 [capturedImage release];
+                // v261129-7: token 变化 = 用户已发送/清空，丢弃在途结果防幽灵图
+                if (capturedToken != _imageLoadToken) {
+                    [capturedDataUrl release];
+                    [capturedThumb release];
+                    return;
+                }
                 if (!capturedDataUrl || capturedDataUrl.length == 0) {
                     [capturedDataUrl release];
+                    [capturedThumb release];
                     return;
                 }
                 [_pendingImages addObject:capturedDataUrl];
                 [capturedDataUrl release];
+                // v261129-7: 缩略图与 dataURL 同 index
+                if (capturedThumb) {
+                    [_pendingThumbs addObject:capturedThumb];
+                } else {
+                    [_pendingThumbs addObject:[NSNull null]];
+                }
+                [capturedThumb release];
+                [self _rebuildThumbStrip];
+                // v261129-7: 缩略图条改变了所需高度，必须触发高度重算，
+                // 否则 composer 仍按无图高度(44)布局 → contentH 为负、控件越界。
+                [self textViewDidChange:_textView];
                 // Refresh badge count on the plus button (image-upload
                 // is one of the things the badge tracks; we now show
                 // pending image count as a temporary override).
@@ -682,10 +761,82 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     [self clearText];
 }
 
+#pragma mark - Pending-image thumbnail strip (v261129-7)
+
+- (void)_rebuildThumbStrip
+{
+    // 清旧视图 —— v261129-7: 必须遍历副本，边枚举边 remove 会跳过元素，
+    // 导致旧 cell 残留、其删除按钮 tag 是旧索引 → 点按删错图。
+    NSArray *oldSubviews = [[_thumbStrip subviews] copy];
+    for (UIView *v in oldSubviews) [v removeFromSuperview];
+    [oldSubviews release];
+    NSUInteger count = [_pendingThumbs count];
+    _thumbStrip.hidden = (count == 0);
+    if (count == 0) return;
+
+    CGFloat y = 4.0f, side = 44.0f, gap = 8.0f, x = 4.0f;
+    for (NSUInteger i = 0; i < count; i++) {
+        id obj = [_pendingThumbs objectAtIndex:i];
+        UIView *cell = [[[UIView alloc] initWithFrame:CGRectMake(x, y, side, side)] autorelease];
+        cell.backgroundColor = [UIColor clearColor];
+        if ([obj isKindOfClass:[UIImage class]]) {
+            UIImageView *iv = [[[UIImageView alloc] initWithImage:(UIImage *)obj] autorelease];
+            iv.frame = CGRectMake(0, 0, side, side);
+            iv.contentMode = UIViewContentModeScaleAspectFill;
+            iv.clipsToBounds = YES;
+            iv.layer.cornerRadius = 5.0f;
+            [cell addSubview:iv];
+        } else {
+            cell.backgroundColor = [UIColor darkGrayColor];
+            cell.layer.cornerRadius = 5.0f;
+        }
+        // 删除按钮（右上角 X）
+        UIButton *del = [UIButton buttonWithType:UIButtonTypeCustom];
+        del.frame = CGRectMake(side - 18, -2, 20, 20);
+        del.tag = (NSInteger)i;
+        [del setTitle:@"✕" forState:UIControlStateNormal];
+        del.titleLabel.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
+        [del setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        del.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.65f];
+        del.layer.cornerRadius = 10.0f;
+        del.layer.masksToBounds = YES;
+        [del addTarget:self action:@selector(_removeThumbTapped:)
+              forControlEvents:UIControlEventTouchUpInside];
+        [cell addSubview:del];
+        [_thumbStrip addSubview:cell];
+        x += side + gap;
+    }
+    [_thumbStrip setContentSize:CGSizeMake(x, kThumbStripH)];
+    [self setNeedsLayout];
+}
+
+- (void)_removeThumbTapped:(UIButton *)sender
+{
+    NSUInteger idx = (NSUInteger)sender.tag;
+    if (idx >= [_pendingImages count]) return;
+    [_pendingImages removeObjectAtIndex:idx];
+    if (idx < [_pendingThumbs count]) [_pendingThumbs removeObjectAtIndex:idx];
+    [self _rebuildThumbStrip];
+    // 徽标数字同步
+    NSInteger imgCount = (NSInteger)[_pendingImages count];
+    if (imgCount > 0) {
+        _plusBadge.hidden = NO;
+        _plusBadge.text = [NSString stringWithFormat:@"%d", (int)imgCount];
+    } else {
+        _plusBadge.hidden = YES;
+    }
+    // 高度可能变化（最后一张图删除）→ 触发高度重算
+    [self textViewDidChange:_textView];
+}
+
 - (void)clearText
 {
+    // v261129-7: 递增 token，使所有在途压缩回调失效（防幽灵图）
+    _imageLoadToken++;
     _textView.text = @"";
     [_pendingImages removeAllObjects];
+    [_pendingThumbs removeAllObjects];
+    [self _rebuildThumbStrip];
     [self refreshPlusButtonVisuals];
     [self textViewDidChange:_textView];
 }
@@ -707,6 +858,8 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     CGFloat needed = measured.height + 12;
     if (needed < 38) needed = 38;  // min: single line + padding
     if (needed > 120) needed = 120; // max: ~5 lines
+    // v261129-7: 有图时给缩略图条额外空间
+    if (!_thumbStrip.hidden) needed += kThumbStripH;
     if ((NSInteger)needed != (NSInteger)self.bounds.size.height) {
         CGRect f = self.frame;
         f.size.height = needed;
@@ -736,6 +889,8 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     [_plusButton release];
     [_plusBadge release];
     [_pendingImages release];
+    [_pendingThumbs release];
+    [_thumbStrip release];
     [_fieldBorderUIColor release];
     _fieldBorderUIColor = nil;
     [_imageGenBgUIColor release];

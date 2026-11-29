@@ -394,6 +394,12 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         [self.class _initializeCaches];
         self.selectionStyle = UITableViewCellSelectionStyleNone;
         self.contentView.backgroundColor = [UIColor clearColor];
+        // v261129-9: iOS7 深色模式下消息气泡/面板背后出现白色块。
+        // 根因：只设了 contentView 透明，cell 自身（plain tableView 默认白色
+        // backgroundView）和 cell.backgroundView 仍是白色，透过 contentView
+        // 显示在气泡后面。把 cell 本身与 backgroundView 一并设为透明/清空。
+        self.backgroundColor = [UIColor clearColor];
+        self.backgroundView = nil;
 
         _bubble = [[ChatBubbleView alloc] initWithFrame:CGRectZero];
         [self.contentView addSubview:_bubble];
@@ -718,7 +724,7 @@ static NSMutableSet *gStreamingMessageIDs = nil;
 // v261103-33: 解析 \x00THINK\x00 标记，创建穿插可折叠卡片
 // 标记格式: \x00THINK\x00标题\x01内容\x00END\x00
 // 解析后 _textView 只显示非标记文字，思考卡片在 sectionsContainer 里
-- (void)_parseInlineThinkingSections:(NSString *)content message:(Message *)message
+- (void)_parseInlineThinkingSections:(NSString *)content message:(Message *)message rendered:(NSAttributedString *)rendered
 {
     // 清理旧 sections
     // v261103-42: 修复文字上下重叠 — 原来只 remove "view" key（思考卡片 cardView），
@@ -751,23 +757,34 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     NSString *sep = @"\x01";
 
     // helper: 创建文字段 UILabel 加入 _inlineSections
-    void (^addTextSection)(NSString *) = ^(NSString *textSeg) {
-        if (!textSeg || textSeg.length == 0) return;
+    // v261129-1: 直接按 range 从渲染好的 attributed string 切片，保留
+    // MarkdownParser 已设好的属性 —— 关键：工具旁白的灰色斜体不再因
+    // "取纯文本再重解析"而丢失（用户反馈工具调用和回答同色分不清）。
+    void (^addTextSection)(NSRange) = ^(NSRange segRange) {
+        if (segRange.location == NSNotFound || segRange.length == 0) return;
+        if (NSMaxRange(segRange) > [content length]) return;
+        NSString *textSeg = [content substringWithRange:segRange];
         UILabel *textLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         textLabel.numberOfLines = 0;
         textLabel.font = baseFont;
         textLabel.textColor = [iOS6Theme textColor];
         textLabel.backgroundColor = [UIColor clearColor];
-        // v261103-44: 流式时用 plain text（快速），完成后用 MarkdownParser
-        NSAttributedString *renderedText;
-        if (fast) {
-            renderedText = [[[NSAttributedString alloc] initWithString:textSeg
-                attributes:@{NSFontAttributeName: baseFont,
-                             NSForegroundColorAttributeName: [iOS6Theme textColor]}] autorelease];
-        } else {
-            renderedText = [MarkdownParser attributedStringFromMarkdown:textSeg
-                                                               baseFont:baseFont
-                                                                  width:textWidth];
+        NSAttributedString *renderedText = nil;
+        if (rendered && NSMaxRange(segRange) <= [rendered length]) {
+            // 保留原属性（工具旁白灰色斜体 + 正文富文本），且不重复解析
+            renderedText = [rendered attributedSubstringFromRange:segRange];
+        }
+        if (!renderedText || [renderedText length] == 0) {
+            // fallback：流式用 plain text（快速），完成态用 MarkdownParser
+            if (fast) {
+                renderedText = [[[NSAttributedString alloc] initWithString:textSeg
+                    attributes:@{NSFontAttributeName: baseFont,
+                                 NSForegroundColorAttributeName: [iOS6Theme textColor]}] autorelease];
+            } else {
+                renderedText = [MarkdownParser attributedStringFromMarkdown:textSeg
+                                                                   baseFont:baseFont
+                                                                      width:textWidth];
+            }
         }
         textLabel.attributedText = renderedText;
         textLabel.lineBreakMode = NSLineBreakByWordWrapping;
@@ -787,15 +804,13 @@ static NSMutableSet *gStreamingMessageIDs = nil;
                                               range:NSMakeRange(searchStart, [content length] - searchStart)];
         if (thinkRange.location == NSNotFound) {
             // 剩余都是普通文字 — 创建 UILabel 加入 sections
-            NSString *remaining = [content substringFromIndex:searchStart];
-            addTextSection(remaining);
+            addTextSection(NSMakeRange(searchStart, [content length] - searchStart));
             break;
         }
 
         // thinkRange.location 之前的文字是普通段 — 创建 UILabel
         if (thinkRange.location > searchStart) {
-            NSString *textBefore = [content substringWithRange:NSMakeRange(searchStart, thinkRange.location - searchStart)];
-            addTextSection(textBefore);
+            addTextSection(NSMakeRange(searchStart, thinkRange.location - searchStart));
         }
 
         // 找 \x00END\x00
@@ -803,7 +818,13 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         NSRange endRange = [content rangeOfString:endTag
                                           options:0
                                             range:NSMakeRange(endSearchStart, [content length] - endSearchStart)];
-        if (endRange.location == NSNotFound) break;
+        if (endRange.location == NSNotFound) {
+            // v261129-2: 未闭合的 THINK 块 —— 标记前的正文已在 :813 输出；
+            // 这里从 THINK 标记之后(endSearchStart)输出剩余（思考正文），
+            // 既不重复前文、也不把 \x00THINK\x00 标记本身当正文显示。
+            addTextSection(NSMakeRange(endSearchStart, [content length] - endSearchStart));
+            break;
+        }
 
         // 提取 title + content（用 \x01 分隔）
         NSString *thinkContent = [content substringWithRange:NSMakeRange(endSearchStart, endRange.location - endSearchStart)];
@@ -1096,14 +1117,35 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     // （标记由 MarkdownParser._appendToolStatus 插入，不在原始 content 里）
     NSString *renderedString = _renderedAttr ? [_renderedAttr string] : @"";
     BOOL hasInlineThinking = [renderedString rangeOfString:@"\x00THINK\x00"].location != NSNotFound;
-    // v261103-47: 流式时不创建穿插布局（省掉重建 UILabel 的 30-80ms）
-    // 流式时用 _textView 显示 _renderedAttr（标记是 clearColor 不可见）
-    // 完成后才创建穿插布局（一次性渲染）
     BOOL isStreaming = [ChatMessageCell isMessageStreaming:message.messageID];
+    // v261129-2: 卡片门控不再依赖 isStreaming。
+    // 根因：agent 工具调用多轮期间消息恒为 streaming，旧的 !isStreaming 门控
+    // 让思考卡片永远建不出来，退化成 :1134 的 "[思考]" 纯文本 —— 用户所见
+    // "开始工具调用时思考卡片又变纯文本"。改为：只要 THINK/END 标记完整闭合
+    // 就建卡片（工具调用时思考是完整插入的，必然闭合）；未闭合（思考还在生成）
+    // 仍走纯文本路径，避免中间态卡片闪烁。
+    // 按标记出现次数配对判断，避免"多个块中某个未闭合"时误判
+    NSUInteger thinkTagCount = 0, endTagCount = 0;
+    NSRange scan = NSMakeRange(0, [renderedString length]);
+    NSRange f = [renderedString rangeOfString:@"\x00THINK\x00" options:0 range:scan];
+    while (f.location != NSNotFound) {
+        thinkTagCount++;
+        scan = NSMakeRange(f.location + f.length, [renderedString length] - f.location - f.length);
+        f = [renderedString rangeOfString:@"\x00THINK\x00" options:0 range:scan];
+    }
+    scan = NSMakeRange(0, [renderedString length]);
+    NSRange e = [renderedString rangeOfString:@"\x00END\x00" options:0 range:scan];
+    while (e.location != NSNotFound) {
+        endTagCount++;
+        scan = NSMakeRange(e.location + e.length, [renderedString length] - e.location - e.length);
+        e = [renderedString rangeOfString:@"\x00END\x00" options:0 range:scan];
+    }
+    BOOL hasClosedThinking = hasInlineThinking && thinkTagCount > 0 &&
+        thinkTagCount == endTagCount;
 
-    if (hasInlineThinking && !message.isUser && !isStreaming) {
-        // 完成（非流式）— 创建穿插卡片
-        [self _parseInlineThinkingSections:renderedString message:message];
+    if (hasClosedThinking && !message.isUser) {
+        // 思考标记完整闭合 — 创建穿插卡片，传 rendered 保留工具旁白灰色属性
+        [self _parseInlineThinkingSections:renderedString message:message rendered:_renderedAttr];
         _thinkingBlock.hidden = YES;
         _sectionsContainer.hidden = NO;
     } else {
@@ -1292,7 +1334,9 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         // Append "X images" indicator below the text.
         // v261025-4: translucent white on the green user bubble.
         NSMutableAttributedString *withImages = [NSMutableAttributedString new];
-        [withImages appendAttributedString:_renderedAttr];
+        // v261129-2: nil 防御 —— 有思考卡片时 renderedAttr 可能已被置 nil，
+        // appendAttributedString:nil 会抛 NSInvalidArgumentException。
+        if (_renderedAttr) [withImages appendAttributedString:_renderedAttr];
         UIColor *imgNoteColor = message.isUser
             ? [UIColor colorWithWhite:1.0f alpha:0.82f]
             : [iOS6Theme secondaryTextColor];

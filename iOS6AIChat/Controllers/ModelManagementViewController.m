@@ -1263,9 +1263,18 @@ enum {
         [testBtn setTitle:NSLocalizedString(@"测试", nil) forState:UIControlStateNormal];
         [testBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         testBtn.titleLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:13]];
-        testBtn.backgroundColor = [iOS6Theme secondaryTextColor];
-        testBtn.layer.cornerRadius = 6.0f;
-        testBtn.layer.masksToBounds = YES;
+        // v261129-6: iOS6 用现成玻璃拟物背景图（函数内 iOS7 返回 nil → 自动扁平）。
+        UIImage *testGlass = [iOS6Theme glassButtonImageOfSize:CGSizeMake(60, 28) accent:NO];
+        if (testGlass) {
+            [testBtn setBackgroundImage:testGlass forState:UIControlStateNormal];
+            testBtn.backgroundColor = [UIColor clearColor];
+            testBtn.layer.cornerRadius = 0.0f;
+            testBtn.layer.masksToBounds = NO;
+        } else {
+            testBtn.backgroundColor = [iOS6Theme secondaryTextColor];
+            testBtn.layer.cornerRadius = 6.0f;
+            testBtn.layer.masksToBounds = YES;
+        }
         testBtn.tag = 8888;
         CGRect f = cell.contentView.bounds;
         testBtn.frame = CGRectMake(f.size.width - 76 - 12 - 64 - 4, (44 - 28) / 2, 60, 28);
@@ -1278,9 +1287,18 @@ enum {
         [btn setTitle:NSLocalizedString(@"搜索", nil) forState:UIControlStateNormal];
         [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:13]];
-        btn.backgroundColor = [iOS6Theme tintColor];
-        btn.layer.cornerRadius = 6.0f;
-        btn.layer.masksToBounds = YES;
+        // v261129-6: iOS6 蓝色玻璃拟物；iOS7 图 nil → 纯色扁平。
+        UIImage *searchGlass = [iOS6Theme glassButtonImageOfSize:CGSizeMake(76, 28) accent:YES];
+        if (searchGlass) {
+            [btn setBackgroundImage:searchGlass forState:UIControlStateNormal];
+            btn.backgroundColor = [UIColor clearColor];
+            btn.layer.cornerRadius = 0.0f;
+            btn.layer.masksToBounds = NO;
+        } else {
+            btn.backgroundColor = [iOS6Theme tintColor];
+            btn.layer.cornerRadius = 6.0f;
+            btn.layer.masksToBounds = YES;
+        }
         btn.tag = 8889;
         CGRect f2 = cell.contentView.bounds;
         btn.frame = CGRectMake(f2.size.width - 76 - 12, (44 - 28) / 2, 76, 28);

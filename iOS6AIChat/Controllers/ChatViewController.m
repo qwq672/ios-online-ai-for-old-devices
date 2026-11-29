@@ -1261,7 +1261,10 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     Message *assistantMsg = [Message messageWithRole:MessageRoleAssistant
                                               content:@"…"];
     [_conversation appendMessage:assistantMsg];
-    [[ConversationStore sharedStore] saveConversation:_conversation];
+    // v261129-8: 持久化推迟到网络请求发出之后 —— saveConversation 内部在主线程
+    // 深拷贝整会话 + 排序（长对话 200+ 条时 30-80ms），放在发请求前会直接叠加
+    // 到首字延迟。移到 _launchAIStream 里 streamChat 调用之后，让深拷贝与网络
+    // 往返重叠，降低用户感知的首字延迟。消息仍在发送当刻就进入数组，不丢。
 
     [_tableView reloadData];
     [self _scrollToBottomAnimated:YES];
@@ -1474,9 +1477,11 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                                       temperature:temperature
                                          messages:messages
                                    conversationID:conversationID
-                             enableWebSearchTools:YES
+                                   enableWebSearchTools:YES
                                        tavilyKey:tavilyKey
                                  tavilyMaxResults:tavilyMaxResults];
+        // v261129-8: 请求已发出，此刻再做主线程深拷贝持久化（与网络往返重叠）
+        [[ConversationStore sharedStore] saveConversation:_conversation];
     } else {
         [_networkService streamChatWithUseTransit:useTransit
                                         transitURL:transitURL
@@ -1487,6 +1492,8 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                                       temperature:temperature
                                          messages:messages
                                    conversationID:conversationID];
+        // v261129-8: 同上 —— 请求发出后再持久化，降低首字延迟
+        [[ConversationStore sharedStore] saveConversation:_conversation];
     }
 }
 
