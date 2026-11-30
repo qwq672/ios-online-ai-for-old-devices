@@ -114,7 +114,18 @@ iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fobjc-exceptions \
         -IiOS6AIChat/Views -IiOS6AIChat/Controllers -IiOS6AIChat/Resources \
         -Ishared -IIOS5Compat \
         -Imbedtls/include -Imbedtls/include/mbedtls -Imbedtls/src
-iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CFNetwork -framework Security
+# === iOS5 entry-point fix (v261130) ========================================
+# ROOT CAUSE of "launch-immediate crash" on iOS 5:
+#   ld64 emits LC_MAIN (0x80000028, carries LC_REQ_DYLD) when minos >= 6.0.
+#   iOS 5's dyld does NOT understand LC_MAIN and ABORTS LOADING the binary —
+#   no app code runs at all (the compat polyfills never get a chance).
+#   iOS 5 only understands LC_UNIXTHREAD, which ld64 emits when minos < 6.0.
+# FIX: keep COMPILATION at deployment 6.0 (so SDK headers keep dispatch_queue_t
+#   as an ObjC object -> no `retain` compile error) but force the LINKER's minos
+#   to 5.0 via LDFLAGS, so ld64 emits LC_UNIXTHREAD + LC_VERSION_MIN 5.0.
+#   clang takes the LAST -miphoneos-version-min; LDFLAGS come after TARGET flags.
+iOS6AIChat_LDFLAGS = -miphoneos-version-min=5.0 -Wl,-iphoneos_version_min,5.0 \
+        -framework UIKit -framework Foundation -framework CoreGraphics -framework CFNetwork -framework Security
 
 # === Packaging ===========================================================
 # Theos package scheme — modern Theos master supports 'rootless' for

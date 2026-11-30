@@ -144,6 +144,43 @@ jobs:
           # Compilation itself stays at deployment 6.0 (SDK header compatibility
           # + iOS7 flat UI preserved); only the version field is patched.
           python3 scripts/patch_macho_ios5.py "$APP/iOS6AIChat"
+          # === v261130 HARD GATE: iOS5 cannot load LC_MAIN ==================
+          # iOS 5's dyld only understands LC_UNIXTHREAD. If the linker emitted
+          # LC_MAIN (0x80000028, carries LC_REQ_DYLD), iOS5 aborts at load =
+          # instant launch crash. Fail the build loudly if it is still there.
+          python3 - "$APP/iOS6AIChat" <<'PYEOF'
+          import sys, struct
+          d = open(sys.argv[1], 'rb').read()
+          def slices():
+              if struct.unpack_from('>I', d, 0)[0] == 0xCAFEBABE:
+                  n = struct.unpack_from('>I', d, 4)[0]
+                  for i in range(n):
+                      yield struct.unpack_from('>iiIII', d, 8 + i * 20)[2]
+              else:
+                  yield 0
+          LC_MAIN = 0x80000028
+          LC_UNIXTHREAD = 0x5
+          bad = False
+          for off in slices():
+              hdr = 32 if struct.unpack_from('<I', d, off)[0] == 0xFEEDFACF else 28
+              ncmds = struct.unpack_from('<I', d, off + 16)[0]
+              cur = off + hdr
+              cmds = []
+              for _ in range(ncmds):
+                  cmd, sz = struct.unpack_from('<II', d, cur)
+                  cmds.append(cmd)
+                  cur += sz
+              has_main = LC_MAIN in cmds
+              has_unixthread = LC_UNIXTHREAD in cmds
+              print(f"slice@{off}: LC_MAIN={has_main} LC_UNIXTHREAD={has_unixthread}")
+              if has_main or not has_unixthread:
+                  bad = True
+          if bad:
+              print("FATAL: binary is NOT iOS5-loadable (LC_MAIN present or LC_UNIXTHREAD missing).")
+              print("The linker ignored the 5.0 minos override — refusing to pack a crashing IPA.")
+              sys.exit(1)
+          print("OK: every slice has LC_UNIXTHREAD and no LC_MAIN — iOS5 dyld can load it.")
+          PYEOF
           # v261129-UI: 确保 IPA 声明 Universal (iPhone+iPad)。Theos 的默认
           # plist 处理可能丢弃源 plist 的 UIDeviceFamily，导致 iPad 上以
           # iPhone 兼容模式(2x 放大)运行 —— 这里在打包前强制注入 [1,2]。
