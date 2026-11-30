@@ -219,8 +219,14 @@ static NSString * const kConvFileExtension     = @"conv";
 {
     [_mutableConversations release];
     [_conversationsDir release];
+    // v261130-ios5: iOS5 下 saveQueue 是 assign 的 C 类型，需显式 dispatch_release；
+    // deployment>=6.0 走原 retain 语义，字节不变。
+#if __IPHONE_OS_VERSION_MIN_REQUIRED < 60000
+    if (_saveQueue) dispatch_release(_saveQueue);
+#else
     // v261116-3: 释放 saveQueue（MRC retain property）
     [_saveQueue release];
+#endif
     [super dealloc];
 }
 

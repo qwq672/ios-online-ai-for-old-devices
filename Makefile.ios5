@@ -30,14 +30,15 @@
 
 # === Build target =========================================================
 # Theos syntax: iphone:<toolchain>:<deployment>:<sdk-version>
-# iOS5 validation variant: compile with the SAME TARGET as the main build
-# (SDK 7.1 / deployment 6.0) so the SDK headers stay in iOS6+ object mode
-# (dispatch_queue_t etc. remain ObjC objects -> zero compile errors) and the
-# iOS 7+ flat UI is preserved bit-for-bit. The Mach-O deployment version is
-# lowered to 5.0 AT PACK TIME by scripts/patch_macho_ios5.py, which is what
-# lets iOS 5's dyld load the binary. IOS5Compat.m supplies the missing
-# hard symbols + selector polyfills for runtime.
-TARGET := iphone:clang:7.1:6.0
+# iOS5 validation variant: SDK 7.1 (preserves iOS7+ flat UI) but deployment
+# 5.0. This makes ld64 emit LC_UNIXTHREAD (the ONLY entry-point command iOS5's
+# dyld understands) plus a proper crt `start` symbol — poking only the version
+# field at pack time was NOT enough: iOS5 aborted at load on LC_MAIN and never
+# ran any app/compat code (the "launch-immediate crash").
+# The single SDK-7.1-header casualty (`dispatch_queue_t retain` in
+# ConversationStore) is isolated behind __IPHONE_OS_VERSION_MIN_REQUIRED
+# guards; the >=6.0 branch is byte-identical to production.
+TARGET := iphone:clang:7.1:5.0
 # Fallback: if only newer SDK is installed locally, override at call time:
 #   make TARGET=iphone:clang:6.0:9.0  → still deploys to iOS 6, but uses
 #   iPhoneOS9.0.sdk at build time (binary may use iOS 9+ APIs if any leak in).
@@ -114,18 +115,10 @@ iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fobjc-exceptions \
         -IiOS6AIChat/Views -IiOS6AIChat/Controllers -IiOS6AIChat/Resources \
         -Ishared -IIOS5Compat \
         -Imbedtls/include -Imbedtls/include/mbedtls -Imbedtls/src
-# === iOS5 entry-point fix (v261130) ========================================
-# ROOT CAUSE of "launch-immediate crash" on iOS 5:
-#   ld64 emits LC_MAIN (0x80000028, carries LC_REQ_DYLD) when minos >= 6.0.
-#   iOS 5's dyld does NOT understand LC_MAIN and ABORTS LOADING the binary —
-#   no app code runs at all (the compat polyfills never get a chance).
-#   iOS 5 only understands LC_UNIXTHREAD, which ld64 emits when minos < 6.0.
-# FIX: keep COMPILATION at deployment 6.0 (so SDK headers keep dispatch_queue_t
-#   as an ObjC object -> no `retain` compile error) but force the LINKER's minos
-#   to 5.0 via LDFLAGS, so ld64 emits LC_UNIXTHREAD + LC_VERSION_MIN 5.0.
-#   clang takes the LAST -miphoneos-version-min; LDFLAGS come after TARGET flags.
-iOS6AIChat_LDFLAGS = -miphoneos-version-min=5.0 -Wl,-iphoneos_version_min,5.0 \
-        -framework UIKit -framework Foundation -framework CoreGraphics -framework CFNetwork -framework Security
+# TARGET deployment 5.0 (above) drives ld64 to emit LC_UNIXTHREAD + crt `start`
+# directly. No LDFLAGS minos override: an override that disagrees with -target
+# makes clang link without crt -> "Undefined symbols: start".
+iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CFNetwork -framework Security
 
 # === Packaging ===========================================================
 # Theos package scheme — modern Theos master supports 'rootless' for
