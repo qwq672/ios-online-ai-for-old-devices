@@ -61,11 +61,10 @@ NSString * const NSLinkAttributeName               = @"NSLink";
     if ([fontObj isKindOfClass:[UIFont class]]) font = (UIFont *)fontObj;
     if (!font) font = [UIFont systemFontOfSize:17.0f];
 
-    // NSStringDrawingOptions and NSLineBreakMode are DIFFERENT enums with
-    // overlapping-looking names; do NOT bitwise-AND one with the other
-    // (NSLineBreakByWordWrapping == 0, so it would never match). Chat body
-    // text is always word-wrapped, so use that mode directly.
-    UILineBreakMode lbm = UILineBreakModeWordWrap;
+    // sizeWithFont:...lineBreakMode: takes NSLineBreakMode in SDK 7.1.
+    // NSLineBreakByWordWrapping == 0 (same value as legacy UILineBreakModeWordWrap).
+    // Chat body text is always word-wrapped.
+    NSLineBreakMode lbm = NSLineBreakByWordWrapping;
 
     CGSize fitted = CGSizeZero;
     if (size.width <= 0 || size.height <= 0) {
@@ -110,7 +109,7 @@ NSString * const NSLinkAttributeName               = @"NSLink";
     if ([fontObj isKindOfClass:[UIFont class]]) font = (UIFont *)fontObj;
     if (!font) font = [UIFont systemFontOfSize:17.0f];
 
-    UILineBreakMode lbm = UILineBreakModeWordWrap;
+    NSLineBreakMode lbm = NSLineBreakByWordWrapping;
 
     CGFloat w = size.width > 0 ? size.width : 10000.0f;
     CGFloat h = size.height > 0 ? size.height : 10000.0f;
