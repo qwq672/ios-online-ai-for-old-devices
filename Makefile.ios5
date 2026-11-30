@@ -30,10 +30,14 @@
 
 # === Build target =========================================================
 # Theos syntax: iphone:<toolchain>:<deployment>:<sdk-version>
-# iOS5 validation variant: KEEP SDK 7.1 so iOS 7+ flat UI is preserved
-# bit-for-bit; lower ONLY the deployment target to 5.0 so iOS 5 can load
-# the binary. IOS5Compat.m supplies the missing symbols/selectors.
-TARGET := iphone:clang:7.1:5.0
+# iOS5 validation variant: compile with the SAME TARGET as the main build
+# (SDK 7.1 / deployment 6.0) so the SDK headers stay in iOS6+ object mode
+# (dispatch_queue_t etc. remain ObjC objects -> zero compile errors) and the
+# iOS 7+ flat UI is preserved bit-for-bit. The Mach-O deployment version is
+# lowered to 5.0 AT PACK TIME by scripts/patch_macho_ios5.py, which is what
+# lets iOS 5's dyld load the binary. IOS5Compat.m supplies the missing
+# hard symbols + selector polyfills for runtime.
+TARGET := iphone:clang:7.1:6.0
 # Fallback: if only newer SDK is installed locally, override at call time:
 #   make TARGET=iphone:clang:6.0:9.0  → still deploys to iOS 6, but uses
 #   iPhoneOS9.0.sdk at build time (binary may use iOS 9+ APIs if any leak in).
@@ -105,7 +109,6 @@ iOS6AIChat_OBJC_FILES = iOS6AIChat/Services/MbedTLSHTTPClient.m iOS5Compat/IOS5C
 iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fobjc-exceptions \
         -Wno-deprecated -Wno-error=implicit-function-declaration \
         -Wno-error=unused-variable -Wno-unused-variable \
-        -DOS_OBJECT_USE_OBJC=1 \
         -std=gnu99 \
         -IiOS6AIChat -IiOS6AIChat/Models -IiOS6AIChat/Services \
         -IiOS6AIChat/Views -IiOS6AIChat/Controllers -IiOS6AIChat/Resources \

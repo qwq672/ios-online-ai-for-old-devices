@@ -116,10 +116,11 @@ jobs:
           # mode → system controls render flat on iOS 7.
           # iOS 6 (jailbroken): app installs (jailbreak bypasses version
           # check). IsIOS7OrLater() guards prevent iOS 7+ API calls on iOS 6.
-          # iOS5 validation variant: Makefile.ios5 sets TARGET=iphone:clang:7.1:5.0
-          # (SDK 7.1 kept for iOS7+ flat UI; deployment 5.0 for iOS5 loading)
-          # and compiles IOS5Compat.m. Do NOT pass TARGET here — it would
-          # override the 5.0 deployment target back to 6.0.
+          # iOS5 validation variant: Makefile.ios5 compiles with TARGET=iphone:clang:7.1:6.0
+          # (SDK 7.1 + deployment 6.0, SAME as main build — preserves iOS7 flat UI
+          # and avoids SDK-header iOS5 downgrade chains). It compiles IOS5Compat.m;
+          # the deployment version is lowered to 5.0 at pack time by
+          # scripts/patch_macho_ios5.py. Do NOT pass TARGET here.
           echo "Building iOS5 variant with Makefile.ios5"
           make -f Makefile.ios5 clean || true
           make -f Makefile.ios5 package 2>&1 | tail -80 || true
@@ -139,6 +140,10 @@ jobs:
           ldid -S "$APP/iOS6AIChat" 2>/dev/null || true
           # v261025-31: patch Mach-O LC_VERSION_MIN_MACOSX→IPHONEOS
           python3 scripts/patch_macho.py "$APP/iOS6AIChat" 2>/dev/null || echo "patch skipped"
+          # iOS5: lower LC_VERSION_MIN version 6.0 -> 5.0 so iOS5 dyld loads it.
+          # Compilation itself stays at deployment 6.0 (SDK header compatibility
+          # + iOS7 flat UI preserved); only the version field is patched.
+          python3 scripts/patch_macho_ios5.py "$APP/iOS6AIChat"
           # v261129-UI: 确保 IPA 声明 Universal (iPhone+iPad)。Theos 的默认
           # plist 处理可能丢弃源 plist 的 UIDeviceFamily，导致 iPad 上以
           # iPhone 兼容模式(2x 放大)运行 —— 这里在打包前强制注入 [1,2]。
