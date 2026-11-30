@@ -105,6 +105,7 @@ iOS6AIChat_OBJC_FILES = iOS6AIChat/Services/MbedTLSHTTPClient.m iOS5Compat/IOS5C
 iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fobjc-exceptions \
         -Wno-deprecated -Wno-error=implicit-function-declaration \
         -Wno-error=unused-variable -Wno-unused-variable \
+        -DOS_OBJECT_USE_OBJC=1 \
         -std=gnu99 \
         -IiOS6AIChat -IiOS6AIChat/Models -IiOS6AIChat/Services \
         -IiOS6AIChat/Views -IiOS6AIChat/Controllers -IiOS6AIChat/Resources \
