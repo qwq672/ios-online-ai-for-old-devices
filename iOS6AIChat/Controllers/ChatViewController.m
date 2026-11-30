@@ -602,7 +602,10 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     static NSArray *presets = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        presets = @[
+        // v261130 P0: MRC 下 @[...] 是 autoreleased，dispatch_once 只执行一次，
+        // 出了 @autoreleasepool 后 presets 变野指针 → 点击时 [presets count]
+        // 落到已释放对象（日志：-[__NSCFString count]）。必须 retain。
+        presets = [@[
             @"最近发生了什么事？",
             @"目前哪家 AI 综合能力最强？",
             @"写一首关于春天的诗",
@@ -617,7 +620,7 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
             @"介绍一下你自己",
             @"翻译：Hello, World!",
             @"现在几点了？"
-        ];
+        ] retain];
     });
     return presets;
 }
@@ -1463,9 +1466,35 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     if (preSearchResults.length > 0) {
         [messages addObject:[Message messageWithRole:MessageRoleSystem content:preSearchResults]];
     }
+    // v261130: 历史图片瘦身 —— 多轮 tool-call 会把 messages 反复重发，
+    // 历史图片 base64 若原样保留，body 会累积到 12MB，iOS6 的 mbedTLS
+    // write -80 直接失败（旧日志 body=12496129B）。之前"移除瘦身"只考虑了
+    // CFNetwork/NSURLSession 无 body 限制，漏了 mbedTLS 路径。
+    // 策略：只保留最近一条带图的用户消息原样（当前轮视觉理解需要它），
+    // 更早的历史图片替换为轻量占位文本；AI 回复文本一字不截。用 copy 出
+    // 的临时对象改，绝不修改 _conversation.messages 本体。
+    NSUInteger totalUserImages = 0;
     for (Message *m in _conversation.messages) {
         if (m == assistantMsg) continue;
-        [messages addObject:m];
+        if (m.isUser && m.images && [m.images count] > 0) totalUserImages++;
+    }
+    NSUInteger seenUserImages = 0;
+    for (Message *m in _conversation.messages) {
+        if (m == assistantMsg) continue;
+        BOOL isMostRecentImage = NO;
+        if (m.isUser && m.images && [m.images count] > 0) {
+            seenUserImages++;
+            isMostRecentImage = (seenUserImages == totalUserImages);
+        }
+        if (m.isUser && m.images && [m.images count] > 0 && !isMostRecentImage) {
+            Message *slim = [m copy];
+            slim.images = nil;
+            slim.content = [NSString stringWithFormat:@"[图片] %@", slim.content ?: @""];
+            [messages addObject:slim];
+            [slim release];
+        } else {
+            [messages addObject:m];
+        }
     }
     // Tie the `thinking` parameter to BOTH:
     // 1. Deep thinking button ON (user wants reasoning)

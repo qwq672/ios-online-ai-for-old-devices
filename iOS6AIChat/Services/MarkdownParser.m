@@ -719,7 +719,7 @@ static void AppendAttrString(NSMutableAttributedString *out,
                 }
                 AppendAttrString(out, content, mono,
                                  [iOS6Theme secondaryTextColor],
-                                 [iOS6Theme codeBackgroundColor], 0, 0);
+                                 [iOS6Theme inlineCodeBackgroundColor], 0, 0);
                 i = close.location + 1;
                 continue;
             }
@@ -738,7 +738,7 @@ static void AppendAttrString(NSMutableAttributedString *out,
                 }
                 AppendAttrString(out, content, mono,
                                  [iOS6Theme textColor],
-                                 [iOS6Theme codeBackgroundColor], 0, 0);
+                                 [iOS6Theme inlineCodeBackgroundColor], 0, 0);
                 i = close.location + 1;
                 continue;
             }
@@ -983,16 +983,18 @@ static void AppendAttrString(NSMutableAttributedString *out,
     UIColor *codeBG = [iOS6Theme codeBackgroundColor];
     UIColor *codeFG = [iOS6Theme textColor];
 
-    // v261025-13: clean code block — no ASCII art borders, no │ prefix.
-    // The old │ per-line prefix polluted the code (copy-paste included
-    // the │ character). Now just background-colored mono lines with
-    // blank-line separators. Code text is copy-clean.
-    AppendAttrString(out, @"\n", mono, codeFG, nil, 0, 0);
+    // v261130: 代码块「内嵌凹槽面板」—— 冷青灰底 + 上下各一行 padding，
+    // 让代码区读起来像嵌在玻璃气泡里的凹槽，而不是一条条淡塑料灰带。
+    // 仍保持 copy-clean（无 │ 前缀、无 ASCII 边框），只是多了两行带底色的
+    // 空格 padding，复制出来无副作用。
+    AppendAttrString(out, @"\n", mono, codeFG, nil, 0, 0);        // 面板上方分隔
+    AppendAttrString(out, @" \n", mono, codeFG, codeBG, 0, 0);    // 顶部内边距
     for (NSString *line in lines) {
         AppendAttrString(out, line.length > 0 ? line : @" ", mono, codeFG, codeBG, 0, 0);
         AppendAttrString(out, @"\n", mono, codeFG, codeBG, 0, 0);
     }
-    AppendAttrString(out, @"\n", mono, codeFG, nil, 0, 0);
+    AppendAttrString(out, @" \n", mono, codeFG, codeBG, 0, 0);    // 底部内边距
+    AppendAttrString(out, @"\n", mono, codeFG, nil, 0, 0);        // 面板下方分隔
 }
 
 + (void)_appendMathBlock:(NSArray *)lines

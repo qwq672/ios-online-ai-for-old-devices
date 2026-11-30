@@ -107,57 +107,120 @@
 - (void)_drawDocumentPanelInRect:(CGRect)rect
 {
     if (CGRectGetWidth(rect) < 12.0f || CGRectGetHeight(rect) < 12.0f) return;
-
-    BOOL flatForPanel = [iOS6Theme isFlatUI];
-    if (!flatForPanel) {
-        UIImage *aiBubble = [iOS6Theme stretchableBubbleImageForUser:NO];
-        if (aiBubble) {
-            [aiBubble drawInRect:rect];
-            return;
-        }
-    }
-
-    CGRect body = CGRectInset(rect, 1.0f, 1.0f);
-    CGFloat r = _cornerRadius;
-    CGFloat maxR = MIN(body.size.width, body.size.height) / 2.0f;
-    if (r > maxR) r = maxR;
-    if (r < 0) r = 0;
-
-    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:body
-                                                       cornerRadius:r];
-    [_fillColor setFill];
-    [path fill];
-
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
 
-    BOOL flatUI = [iOS6Theme isFlatUI];
-    if (!flatUI) {
-        // Paper: a single 1px dark line just inside the top edge. No
-        // gradient, no white gloss, no outer border, no drop shadow.
-        CGContextSaveGState(ctx);
-        [path addClip];
-        CGFloat alpha = [iOS6Theme isDarkMode] ? 0.22f : 0.10f;
-        [[UIColor colorWithWhite:0.0f alpha:alpha] setFill];
-        CGContextFillRect(ctx, CGRectMake(CGRectGetMinX(body) + 1.0f,
-                                          CGRectGetMinY(body) + 1.0f,
-                                          body.size.width - 2.0f,
-                                          1.0f));
-        CGContextRestoreGState(ctx);
-    } else {
-        // Flat: 2px neutral rail at the document's left edge. Neutral grey,
-        // not tint — tint stays reserved for interactive elements.
+    CGRect body = CGRectInset(rect, 1.0f, 1.0f);
+    CGFloat r = _cornerRadius;
+    CGFloat maxR = MIN(CGRectGetWidth(body), CGRectGetHeight(body)) / 2.0f;
+    if (r > maxR) r = maxR;
+    if (r < 0) r = 0;
+    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:body
+                                                       cornerRadius:r];
+
+    if ([iOS6Theme isFlatUI]) {
+        // iOS 7+: 扁平纯色卡片 + 左侧中性 rail（tint 只留给交互元素）
+        [_fillColor setFill];
+        [path fill];
         CGContextSaveGState(ctx);
         [path addClip];
         UIColor *rail = [[iOS6Theme secondaryTextColor] colorWithAlphaComponent:0.22f];
         [rail setFill];
         CGFloat railX = CGRectGetMinX(body) + 3.0f;
         CGFloat railY = CGRectGetMinY(body) + r + 2.0f;
-        CGFloat railH = body.size.height - 2.0f * (r + 2.0f);
-        if (railH > 0) {
-            CGContextFillRect(ctx, CGRectMake(railX, railY, 2.0f, railH));
-        }
+        CGFloat railH = CGRectGetHeight(body) - 2.0f * (r + 2.0f);
+        if (railH > 0) CGContextFillRect(ctx, CGRectMake(railX, railY, 2.0f, railH));
         CGContextRestoreGState(ctx);
+        return;
+    }
+
+    // v261130 P0: 不再把 stretchableBubbleImageForUser:NO blit 到本面板。
+    // AI 文档面板高度随正文增长可达数千 pt，带 cap 的 stretchable image
+    // 画到这种超高 rect 会在 CGContextDrawImage 里 SIGSEGV（见用户崩溃栈）。
+    // 改为纯 vector 玻璃白卡：渐变/gloss/rim/hairline 对任意高度稳定，
+    // 且面板无尖尾 —— 更像「装裱内容的卡片」而非放大的聊天气泡。
+    UIColor *topC = _fillColor;
+    UIColor *midC = [iOS6Theme darkerColor:topC by:0.03f];
+    UIColor *botC = [iOS6Theme darkerColor:topC by:0.07f];
+
+    // 投影
+    CGContextSaveGState(ctx);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0.0f, 1.5f), 3.0f,
+                                [UIColor colorWithWhite:0.0f alpha:0.16f].CGColor);
+    CGContextSetFillColorWithColor(ctx, [topC CGColor]);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextFillPath(ctx);
+    CGContextRestoreGState(ctx);
+
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextClip(ctx);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (cs) {
+        CGColorRef c0 = CGColorRetain(topC.CGColor);
+        CGColorRef c1 = CGColorRetain(midC.CGColor);
+        CGColorRef c2 = CGColorRetain(botC.CGColor);
+        if (c0 && c1 && c2) {
+            const void *vals[] = { c0, c1, c2 };
+            CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 3,
+                                              &kCFTypeArrayCallBacks);
+            if (colors) {
+                CGFloat locs[] = { 0.0f, 0.42f, 1.0f };
+                CGGradientRef grad = CGGradientCreateWithColors(cs, colors, locs);
+                if (grad) {
+                    CGContextDrawLinearGradient(ctx, grad,
+                        CGPointMake(CGRectGetMidX(body), CGRectGetMinY(body)),
+                        CGPointMake(CGRectGetMidX(body), CGRectGetMaxY(body)), 0);
+                    CGGradientRelease(grad);
+                }
+                CFRelease(colors);
+            }
+        }
+        if (c2) CGColorRelease(c2);
+        if (c1) CGColorRelease(c1);
+        if (c0) CGColorRelease(c0);
+        CGColorSpaceRelease(cs);
+    }
+    // 顶部玻璃 gloss（固定 18pt，不随面板高度拉伸）
+    CGColorSpaceRef gs = CGColorSpaceCreateDeviceRGB();
+    if (gs) {
+        CGFloat ga = [iOS6Theme isDarkMode] ? 0.10f : 0.26f;
+        CGColorRef g0 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:ga].CGColor);
+        CGColorRef g1 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:0.0f].CGColor);
+        if (g0 && g1) {
+            const void *gv[] = { g0, g1 };
+            CFArrayRef gc = CFArrayCreate(kCFAllocatorDefault, gv, 2,
+                                          &kCFTypeArrayCallBacks);
+            if (gc) {
+                CGFloat gl[] = { 0.0f, 1.0f };
+                CGGradientRef gg = CGGradientCreateWithColors(gs, gc, gl);
+                if (gg) {
+                    CGContextDrawLinearGradient(ctx, gg,
+                        CGPointMake(0.0f, CGRectGetMinY(body)),
+                        CGPointMake(0.0f, CGRectGetMinY(body) + 18.0f), 0);
+                    CGGradientRelease(gg);
+                }
+                CFRelease(gc);
+            }
+        }
+        if (g1) CGColorRelease(g1);
+        if (g0) CGColorRelease(g0);
+        CGColorSpaceRelease(gs);
+    }
+    // 内边缘 rim：被 clip 裁成内侧一圈，做出玻璃厚度
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0f
+        alpha:([iOS6Theme isDarkMode] ? 0.14f : 0.30f)].CGColor);
+    CGContextSetLineWidth(ctx, 4.0f);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+
+    // hairline 描边
+    if (_borderColor) {
+        CGContextSetStrokeColorWithColor(ctx, [_borderColor CGColor]);
+        CGContextSetLineWidth(ctx, 1.0f);
+        CGContextAddPath(ctx, path.CGPath);
+        CGContextStrokePath(ctx);
     }
 }
 

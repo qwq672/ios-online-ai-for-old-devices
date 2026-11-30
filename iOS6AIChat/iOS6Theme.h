@@ -104,7 +104,8 @@ typedef enum {
 + (UIColor *)assistantPanelColor;
 + (UIColor *)textColor;
 + (UIColor *)secondaryTextColor;
-+ (UIColor *)codeBackgroundColor;
++ (UIColor *)codeBackgroundColor;            // 代码块凹槽底（冷青灰）
++ (UIColor *)inlineCodeBackgroundColor;      // 行内代码玻璃 chip 底（淡青）
 + (UIColor *)codeBorderColor;
 
 // === Form / control colors (dark mode-aware) ===========================

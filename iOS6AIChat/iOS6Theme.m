@@ -61,7 +61,8 @@ static NSString * const kHexLightBubbleAI       = @"#FFFFFF";  // white
 static NSString * const kHexLightBubbleAIB      = @"#D0D0D0";  // grey border
 static NSString * const kHexLightText           = @"#000000";  // black  // darker for contrast   // deep navy-charcoal
 static NSString * const kHexLightTextSecondary  = @"#666666";  // grey  // darker secondary   // cool grey
-static NSString * const kHexLightCodeBG         = @"#F5F5F5";  // light grey   // pale cool grey
+static NSString * const kHexLightCodeBG         = @"#E7EEF0";  // v261130: 冷青灰凹槽（inset，比气泡底深，像内嵌屏幕）
+static NSString * const kHexLightInlineCodeBG   = @"#DCE9E3";  // v261130: 行内代码淡青玻璃 chip
 static NSString * const kHexLightCodeBorder     = @"#D0D0D0";
 
 // Dark palette — v261103-39: 大修
@@ -83,8 +84,9 @@ static NSString * const kHexDarkBubbleAI        = @"#2C2C2E";  // v261103-39: �
 static NSString * const kHexDarkBubbleAIB       = @"#3A3A3C";  // v261103-39（was #2A2A2E）
 static NSString * const kHexDarkText            = @"#ECECF0";  // v261103-39: 提亮
 static NSString * const kHexDarkTextSecondary   = @"#B0B0BC";  // v261113: 再提亮（was #9A9AA8）DS 批评灰字对比度不足
-static NSString * const kHexDarkCodeBG          = @"#2A2A2C";
-static NSString * const kHexDarkCodeBorder      = @"#3A3A3C";  // v261103-39（was #252525）
+static NSString * const kHexDarkCodeBG          = @"#1F2E2A";  // v261130: 冷青灰凹槽（暗色，微青）
+static NSString * const kHexDarkInlineCodeBG    = @"#2C463E";  // v261130: 行内代码深色玻璃 chip
+static NSString * const kHexDarkCodeBorder      = @"#3A4A45";  // v261103-39（was #252525）
 
 // Additional dark/light form-control colors for dark mode UI fix.
 // Light: standard iOS form controls (white bg / light grey)
@@ -284,6 +286,7 @@ static NSString * const kHexDarkThinkingBorder   = @"#3A3A3C";   // v261103-39�
 + (UIColor *)textColor             { return [self _colorLight:kHexLightText           dark:kHexDarkText]; }
 + (UIColor *)secondaryTextColor    { return [self _colorLight:kHexLightTextSecondary   dark:kHexDarkTextSecondary]; }
 + (UIColor *)codeBackgroundColor   { return [self _colorLight:kHexLightCodeBG          dark:kHexDarkCodeBG]; }
++ (UIColor *)inlineCodeBackgroundColor { return [self _colorLight:kHexLightInlineCodeBG dark:kHexDarkInlineCodeBG]; }
 + (UIColor *)codeBorderColor       { return [self _colorLight:kHexLightCodeBorder     dark:kHexDarkCodeBorder]; }
 
 #pragma mark - Form control colors
@@ -1589,8 +1592,9 @@ static const uint8_t kNoiseCells[24] = {
     CGContextFillRect(ctx, CGRectMake(1, size.height - 2.5f, size.width - 2, 1.0f));
     CGContextRestoreGState(ctx);
 
-    // Darker green border.
-    CGContextSetStrokeColorWithColor(ctx, [self colorWithHex:@"#2E7A18"].CGColor);
+    // v261130: 发送按钮主体已改哑光蓝，描边却残留高饱和绿 #2E7A18 → 绿边。
+    // 改为与主体同源的深蓝灰描边，蓝玻璃整体一致。
+    CGContextSetStrokeColorWithColor(ctx, [self colorWithHex:@"#2E4A68"].CGColor);
     CGContextSetLineWidth(ctx, 1.0f);
     CGContextAddPath(ctx, path.CGPath);
     CGContextStrokePath(ctx);
