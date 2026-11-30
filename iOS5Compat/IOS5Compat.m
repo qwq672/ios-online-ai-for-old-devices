@@ -1,0 +1,282 @@
+//
+//  IOS5Compat.m
+//  iOS5Compat — selector-level polyfills. See IOS5Compat.h for the design.
+//
+//  MRC (manual reference counting) throughout — matches the main app.
+//  NO ARC, NO modern runtime features, NO blocks captured across autorelease.
+//
+
+#import "IOS5Compat.h"
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+
+// ===========================================================================
+// (1) Hard-symbol definitions.
+//     Provide the iOS6/7 attribute-name constants ourselves. On iOS 5 the
+//     system dylib does not export them; without these definitions dyld
+//     fails to bind and the app will not launch. Two-level namespace makes
+//     these in-executable definitions win on every OS version; values are
+//     byte-identical to Apple's, so behaviour is unchanged on iOS 6/7+.
+// ===========================================================================
+NSString * const NSFontAttributeName               = @"NSFont";
+NSString * const NSForegroundColorAttributeName    = @"NSColor";
+NSString * const NSBackgroundColorAttributeName    = @"NSBackgroundColor";
+NSString * const NSUnderlineStyleAttributeName     = @"NSUnderline";
+NSString * const NSStrikethroughStyleAttributeName = @"NSStrikethrough";
+NSString * const NSLinkAttributeName               = @"NSLink";
+
+// ===========================================================================
+// NSString / NSAttributedString boundingRectWithSize (iOS 7 -> iOS 5 fallback)
+// ===========================================================================
+//
+// Swizzle strategy (classic "self-calling" pattern):
+//   In +load we exchange the real selector with our ios5_ selector.
+//   After exchange:
+//     - calling -boundingRectWithSize:... hits OUR impl
+//     - inside OUR impl on iOS6+ we call the ios5_ selector, which now
+//       points at the ORIGINAL implementation -> exact original behaviour.
+//     - on iOS5 we run the fallback and never call through.
+//   Result: iOS6+/iOS7+ flat path is byte-for-byte identical.
+//
+
+@implementation NSString (IOS5Compat)
+
+- (CGRect)ios5_boundingRectWithSize:(CGSize)size
+                            options:(NSStringDrawingOptions)options
+                         attributes:(NSDictionary *)attributes
+                            context:(NSStringDrawingContext *)context
+{
+    if (!IOS5_IsIOS5OrEarlier()) {
+        // Swizzled: call the original implementation.
+        return [self ios5_boundingRectWithSize:size
+                                       options:options
+                                    attributes:attributes
+                                       context:context];
+    }
+
+    // ---- iOS 5 fallback -------------------------------------------------
+    // Reconstruct a UIFont + line-break mode from the attribute dictionary.
+    UIFont *font = nil;
+    id fontObj = [attributes objectForKey:@"NSFont"];
+    if ([fontObj isKindOfClass:[UIFont class]]) font = (UIFont *)fontObj;
+    if (!font) font = [UIFont systemFontOfSize:17.0f];
+
+    // NSStringDrawingOptions and NSLineBreakMode are DIFFERENT enums with
+    // overlapping-looking names; do NOT bitwise-AND one with the other
+    // (NSLineBreakByWordWrapping == 0, so it would never match). Chat body
+    // text is always word-wrapped, so use that mode directly.
+    UILineBreakMode lbm = UILineBreakModeWordWrap;
+
+    CGSize fitted = CGSizeZero;
+    if (size.width <= 0 || size.height <= 0) {
+        // iOS 7 returns a valid rect even for unbounded size; iOS 5's
+        // sizeWithFont needs a concrete constraint. Use a generous width.
+        CGFloat w = size.width > 0 ? size.width : 10000.0f;
+        fitted = [self sizeWithFont:font
+                  constrainedToSize:CGSizeMake(w, size.height > 0 ? size.height : 10000.0f)
+                      lineBreakMode:lbm];
+    } else {
+        fitted = [self sizeWithFont:font
+                  constrainedToSize:size
+                      lineBreakMode:lbm];
+    }
+    // +2pt vertical slack mirrors the app's safety margin and avoids the
+    // last-line-clipped symptom seen with boundingRectWithSize underestimation.
+    return CGRectMake(0, 0, ceilf(fitted.width), ceilf(fitted.height) + 2.0f);
+}
+
+@end
+
+@implementation NSAttributedString (IOS5Compat)
+
+- (CGRect)ios5_boundingRectWithSize:(CGSize)size
+                            options:(NSStringDrawingOptions)options
+                            context:(NSStringDrawingContext *)context
+{
+    if (!IOS5_IsIOS5OrEarlier()) {
+        return [self ios5_boundingRectWithSize:size
+                                       options:options
+                                       context:context];
+    }
+
+    // iOS 5 has no CoreText-backed boundingRect on NSAttributedString.
+    // Measure the plain string with the first font attribute we can find,
+    // falling back to the system font. This is what the pre-markdown iOS6
+    // branch effectively did.
+    NSString *plain = [self string];
+    UIFont *font = nil;
+    NSDictionary *attrs = [self attributesAtIndex:0 effectiveRange:NULL];
+    id fontObj = [attrs objectForKey:@"NSFont"];
+    if ([fontObj isKindOfClass:[UIFont class]]) font = (UIFont *)fontObj;
+    if (!font) font = [UIFont systemFontOfSize:17.0f];
+
+    UILineBreakMode lbm = UILineBreakModeWordWrap;
+
+    CGFloat w = size.width > 0 ? size.width : 10000.0f;
+    CGFloat h = size.height > 0 ? size.height : 10000.0f;
+    CGSize fitted = [plain sizeWithFont:font
+                      constrainedToSize:CGSizeMake(w, h)
+                          lineBreakMode:lbm];
+    return CGRectMake(0, 0, ceilf(fitted.width), ceilf(fitted.height) + 2.0f);
+}
+
+@end
+
+// ===========================================================================
+// +attributedStringWithAttachment: (iOS 7) -> iOS 5 fallback
+// ===========================================================================
+// On iOS 5 NSTextAttachment does not exist at all. The app calls it from
+// MarkdownParser only for inline base64 images. We swizzle the class method
+// so that on iOS 5 it returns a harmless placeholder run ("[图]") instead of
+// crashing with unrecognized selector. Images in chat still arrive via the
+// dedicated image-message path; only inline markdown images degrade.
+
+@interface NSAttributedString (IOS5AttachmentCompat)
++ (NSAttributedString *)ios5_attributedStringWithAttachment:(id)attachment;
+@end
+
+@implementation NSAttributedString (IOS5AttachmentCompat)
++ (NSAttributedString *)ios5_attributedStringWithAttachment:(id)attachment
+{
+    if (!IOS5_IsIOS5OrEarlier()) {
+        return [self ios5_attributedStringWithAttachment:attachment];
+    }
+    UIFont *f = [UIFont systemFontOfSize:14.0f];
+    NSDictionary *a = [NSDictionary dictionaryWithObject:f forKey:@"NSFont"];
+    return [[[NSAttributedString alloc] initWithString:@"[图]" attributes:a] autorelease];
+}
+@end
+
+// ===========================================================================
+// attributedText (iOS 6) on UILabel / UITextView -> iOS 5 fallback
+// ===========================================================================
+// iOS 5 UIKit has no -setAttributedText:/-attributedText. The app sets
+// attributedText on both classes. On iOS 5 we store the NSAttributedString
+// in an associated object and mirror the plain string into .text so layout
+// still works; on iOS 6+ the swizzle passes through to the real methods.
+
+static char IOS5_AttributedTextKey;
+
+@interface UILabel (IOS5AttributedText)
+- (void)ios5_setAttributedText:(NSAttributedString *)attr;
+- (NSAttributedString *)ios5_attributedText;
+@end
+@interface UITextView (IOS5AttributedText)
+- (void)ios5_setAttributedText:(NSAttributedString *)attr;
+- (NSAttributedString *)ios5_attributedText;
+@end
+
+#define IOS5_ATTRTEXT_IMPL(CLASS) \
+- (void)ios5_setAttributedText:(NSAttributedString *)attr { \
+    if (!IOS5_IsIOS5OrEarlier()) { [self ios5_setAttributedText:attr]; return; } \
+    objc_setAssociatedObject(self, &IOS5_AttributedTextKey, attr, OBJC_ASSOCIATION_RETAIN_NONATOMIC); \
+    [self setText:[attr string]]; \
+} \
+- (NSAttributedString *)ios5_attributedText { \
+    if (!IOS5_IsIOS5OrEarlier()) return [self ios5_attributedText]; \
+    return objc_getAssociatedObject(self, &IOS5_AttributedTextKey); \
+}
+
+@implementation UILabel (IOS5AttributedText)
+IOS5_ATTRTEXT_IMPL(UILabel)
+@end
+@implementation UITextView (IOS5AttributedText)
+IOS5_ATTRTEXT_IMPL(UITextView)
+@end
+
+#undef IOS5_ATTRTEXT_IMPL
+
+// ===========================================================================
+// Installer
+// ===========================================================================
+@implementation IOS5CompatInstaller
+
++ (void)install
+{
+    // On iOS 5 these methods DO NOT EXIST -> orig is NULL. We must ADD them
+    // (pointing at our fallback IMP) rather than exchange. On iOS 6/7+ we
+    // exchange so the original implementation is preserved for the flat path.
+    // NSString boundingRectWithSize:options:attributes:context:
+    {
+        Method orig = class_getInstanceMethod(
+            [NSString class], @selector(boundingRectWithSize:options:attributes:context:));
+        Method repl = class_getInstanceMethod(
+            [NSString class], @selector(ios5_boundingRectWithSize:options:attributes:context:));
+        if (orig && repl) {
+            method_exchangeImplementations(orig, repl);
+        } else if (!orig && repl) {
+            // armv7: CGFloat=float(f), NSInteger=int(i).
+            class_addMethod([NSString class],
+                            @selector(boundingRectWithSize:options:attributes:context:),
+                            method_getImplementation(repl),
+                            "@@:{CGSize=ff}i@@");
+        }
+    }
+    // NSAttributedString boundingRectWithSize:options:context:
+    {
+        Method orig = class_getInstanceMethod(
+            [NSAttributedString class], @selector(boundingRectWithSize:options:context:));
+        Method repl = class_getInstanceMethod(
+            [NSAttributedString class], @selector(ios5_boundingRectWithSize:options:context:));
+        if (orig && repl) {
+            method_exchangeImplementations(orig, repl);
+        } else if (!orig && repl) {
+            class_addMethod([NSAttributedString class],
+                            @selector(boundingRectWithSize:options:context:),
+                            method_getImplementation(repl),
+                            "@@:{CGSize=ff}i@");
+        }
+    }
+    // NSAttributedString +attributedStringWithAttachment:
+    // iOS 5 has NO such method at all -> class_getClassMethod returns NULL
+    // and exchange would be a no-op. On iOS 5 we ADD the method to the
+    // metaclass (pointing at our fallback); on iOS 6+ we exchange normally.
+    {
+        Class meta = object_getClass([NSAttributedString class]);
+        Method orig = class_getClassMethod(
+            [NSAttributedString class], @selector(attributedStringWithAttachment:));
+        Method repl = class_getClassMethod(
+            [NSAttributedString class], @selector(ios5_attributedStringWithAttachment:));
+        if (orig && repl) {
+            method_exchangeImplementations(orig, repl);
+        } else if (!orig && repl) {
+            IMP fallback = method_getImplementation(repl);
+            class_addMethod(meta,
+                            @selector(attributedStringWithAttachment:),
+                            fallback, "@@:@");
+        }
+    }
+
+    // attributedText setter/getter on UILabel & UITextView (iOS 6 API).
+    // iOS 5: ADD our fallback methods; iOS 6+: exchange to preserve originals.
+    {
+        Class classes[2] = { [UILabel class], [UITextView class] };
+        for (int i = 0; i < 2; i++) {
+            Class c = classes[i];
+            // setter
+            Method oSet = class_getInstanceMethod(c, @selector(setAttributedText:));
+            Method rSet = class_getInstanceMethod(c, @selector(ios5_setAttributedText:));
+            if (oSet && rSet) method_exchangeImplementations(oSet, rSet);
+            else if (!oSet && rSet)
+                class_addMethod(c, @selector(setAttributedText:),
+                                method_getImplementation(rSet), "v@:@");
+            // getter
+            Method oGet = class_getInstanceMethod(c, @selector(attributedText));
+            Method rGet = class_getInstanceMethod(c, @selector(ios5_attributedText));
+            if (oGet && rGet) method_exchangeImplementations(oGet, rGet);
+            else if (!oGet && rGet)
+                class_addMethod(c, @selector(attributedText),
+                                method_getImplementation(rGet), "@@:");
+        }
+    }
+}
+
+@end
+
+// +load runs on every version; swizzles are installed unconditionally but
+// every polyfill body is a no-op pass-through on iOS 6+, so the flat UI path
+// is unaffected. This is deliberate: it means the SAME binary can later be
+// promoted to the main build without recompilation.
+__attribute__((constructor)) static void IOS5CompatBootstrap(void) {
+    [IOS5CompatInstaller install];
+}

@@ -1,0 +1,176 @@
+name: Build iOS5 Compat IPA (validation only)
+
+# v261112: 需要 contents: write 权限才能创建 GitHub release
+permissions:
+  contents: write
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      deployment_target:
+        description: 'iOS deployment target'
+        required: false
+        default: '6.0'
+      sdk_version:
+        description: 'SDK version'
+        required: false
+        default: '6.0'
+
+env:
+  DEFAULT_DEPLOYMENT: '6.0'
+  DEFAULT_SDK: '6.0'
+  FALLBACK_SDK_ARCHIVE_REPO: Alex1s/iPhoneOS6.0.sdk
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make perl rsync fakeroot dpkg-dev libplist-dev libssl-dev libplist-utils zip unzip wget ca-certificates git
+      - name: Install Theos
+        run: |
+          git clone --recursive --depth=1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+      - name: Build ldid
+        run: |
+          git clone --depth=1 https://github.com/sbingner/ldid.git /tmp/ldid
+          cd /tmp/ldid
+          git tag v2.6.0 2>/dev/null || true
+          make -j$(nproc) LDID_VERSION="2.6.0" LDFLAGS="-lplist-2.0 -lcrypto"
+          sudo install -m 0755 ldid /usr/local/bin/ldid
+      - name: Install cctools
+        run: |
+          ARCH=$(uname -m)
+          mkdir -p "$THEOS/toolchain"
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-$ARCH.tar.xz" | tar -xJvf - -C "$THEOS/toolchain/"
+      - name: Get SDK
+        run: |
+          SDKNAME="iPhoneOS6.0.sdk"
+          DESTDIR="$THEOS/sdks"
+          mkdir -p "$DESTDIR"
+          URL="https://github.com/$FALLBACK_SDK_ARCHIVE_REPO/archive/refs/heads/main.tar.gz"
+          wget -q -O /tmp/sdk.bin "$URL"
+          SCRATCH=$(mktemp -d)
+          tar xzf /tmp/sdk.bin -C "$SCRATCH"
+          FOUND_SDK=$(find "$SCRATCH" -maxdepth 2 -type d -name "${SDKNAME}-*" | head -1)
+          if [ -n "$FOUND_SDK" ]; then mv "$FOUND_SDK" "$DESTDIR/$SDKNAME"; fi
+          rm -rf "$SCRATCH"
+      - name: Get iOS 7 SDK
+        run: |
+          # v261025-31: download iOS 7.1 SDK for flat UI rendering on iOS 7+.
+          # App built with iOS 6 SDK gets "compatibility mode" on iOS 7 →
+          # system controls render iOS 6-style. Building with iOS 7 SDK
+          # makes system controls render flat on iOS 7 automatically.
+          # Deployment target stays 6.0 → binary still runs on iOS 6.
+          DESTDIR="$THEOS/sdks"
+          echo "Downloading iOS 7.1 SDK..."
+          git clone --depth=1 https://github.com/guoch/iPhoneOS7.1.sdk.git /tmp/ios7sdk 2>/dev/null || true
+          rm -rf /tmp/ios7sdk/.git 2>/dev/null
+          FOUND=$(find /tmp/ios7sdk -name "SDKSettings.plist" -exec dirname {} \; | head -1)
+          if [ -n "$FOUND" ]; then
+            cp -R "$FOUND" "$DESTDIR/iPhoneOS7.1.sdk"
+            echo "iOS 7.1 SDK installed at $DESTDIR/iPhoneOS7.1.sdk"
+          else
+            echo "WARNING: iOS 7.1 SDK not found — will fallback to iOS 6.0 SDK"
+          fi
+      - name: Download mbedTLS (自带 TLS 栈源码)
+        run: |
+          # v261103-25: 下载 mbedTLS 源码（不编译静态库，直接加入项目编译）
+          # mbedTLS 自带 TLS 1.2 栈，绕过 iOS 6 SecureTransport 的所有 bug
+          git clone --depth=1 --branch v2.28.9 https://github.com/Mbed-TLS/mbedtls.git /tmp/mbedtls
+          
+          # 只复制需要的文件（library/*.c + include/）
+          mkdir -p $GITHUB_WORKSPACE/mbedtls/src $GITHUB_WORKSPACE/mbedtls/include
+          cp /tmp/mbedtls/include/mbedtls/*.h $GITHUB_WORKSPACE/mbedtls/include/
+          cp -R /tmp/mbedtls/include/mbedtls $GITHUB_WORKSPACE/mbedtls/include/ 2>/dev/null || true
+          # v261103-25: 也复制 psa/ 目录（PSA Crypto API 头文件）
+          mkdir -p $GITHUB_WORKSPACE/mbedtls/include/psa
+          cp /tmp/mbedtls/include/psa/*.h $GITHUB_WORKSPACE/mbedtls/include/psa/ 2>/dev/null || true
+          cp /tmp/mbedtls/library/*.c $GITHUB_WORKSPACE/mbedtls/src/
+          # v261103-25: 也复制 library/ 目录的内部头文件（common.h 等）
+          cp /tmp/mbedtls/library/*.h $GITHUB_WORKSPACE/mbedtls/src/ 2>/dev/null || true
+          
+          # 列出复制的文件
+          echo "=== mbedTLS source files ==="
+          ls $GITHUB_WORKSPACE/mbedtls/src/*.c | wc -l
+          echo "个 .c 文件"
+          ls $GITHUB_WORKSPACE/mbedtls/include/*.h | wc -l
+          echo "个 .h 文件"
+          echo "mbedTLS source downloaded"
+      - name: Build
+        env:
+          THEOS_VERBOSE: "1"
+        run: |
+          mkdir -p packages
+          make clean || true
+          # v261025-31: deployment target 7.0 + SDK 7.1.
+          # iOS 7 compat mode is determined by LC_VERSION_MIN_IPHONEOS in
+          # the binary (set by deployment target), NOT MinimumOSVersion in
+          # Info.plist. Deployment target 7.0 → binary says 7.0 → no compat
+          # mode → system controls render flat on iOS 7.
+          # iOS 6 (jailbroken): app installs (jailbreak bypasses version
+          # check). IsIOS7OrLater() guards prevent iOS 7+ API calls on iOS 6.
+          # iOS5 validation variant: Makefile.ios5 sets TARGET=iphone:clang:7.1:5.0
+          # (SDK 7.1 kept for iOS7+ flat UI; deployment 5.0 for iOS5 loading)
+          # and compiles IOS5Compat.m. Do NOT pass TARGET here — it would
+          # override the 5.0 deployment target back to 6.0.
+          echo "Building iOS5 variant with Makefile.ios5"
+          make -f Makefile.ios5 clean || true
+          make -f Makefile.ios5 package 2>&1 | tail -80 || true
+          make -f Makefile.ios5 package
+      - name: Pack IPA
+        run: |
+          BUILT_APP=$(find .theos/_ -name "iOS6AIChat.app" -type d | head -1)
+          if [ -z "$BUILT_APP" ]; then echo "No .app found"; exit 1; fi
+          rm -rf Payload iOS6AIChat-ios5-compat.ipa
+          mkdir Payload
+          cp -R "$BUILT_APP" Payload/
+          APP=Payload/iOS6AIChat.app
+          if [ ! -f "$APP/Info.plist" ]; then cp iOS6AIChat/Resources/iOS6AIChat-Info-ios5.plist "$APP/Info.plist"; fi
+          for icon in Icon.png Icon@2x.png Icon-72.png Icon-72@2x.png lightbulb.png camera.png send.png; do
+            [ -f "iOS6AIChat/Resources/Icons/$icon" ] && cp "iOS6AIChat/Resources/Icons/$icon" "$APP/$icon"
+          done
+          ldid -S "$APP/iOS6AIChat" 2>/dev/null || true
+          # v261025-31: patch Mach-O LC_VERSION_MIN_MACOSX→IPHONEOS
+          python3 scripts/patch_macho.py "$APP/iOS6AIChat" 2>/dev/null || echo "patch skipped"
+          # v261129-UI: 确保 IPA 声明 Universal (iPhone+iPad)。Theos 的默认
+          # plist 处理可能丢弃源 plist 的 UIDeviceFamily，导致 iPad 上以
+          # iPhone 兼容模式(2x 放大)运行 —— 这里在打包前强制注入 [1,2]。
+          python3 - "$APP/Info.plist" <<'PYEOF'
+          import sys, plistlib
+          p = sys.argv[1]
+          try:
+              with open(p, 'rb') as f:
+                  d = plistlib.load(f)
+              fam = d.get('UIDeviceFamily')
+              if not isinstance(fam, list) or 2 not in fam:
+                  d['UIDeviceFamily'] = [1, 2]
+                  with open(p, 'wb') as f:
+                      plistlib.dump(d, f)
+                  print('Injected UIDeviceFamily [1,2] for iPad')
+              else:
+                  print('UIDeviceFamily already present:', fam)
+              # iOS5 validation: force deployment metadata regardless of
+              # what Theos copied into the bundle.
+              d['MinimumOSVersion'] = '5.0'
+              d['CFBundleIdentifier'] = 'awa.qwq672.iosonlineai.ios5'
+              with open(p, 'wb') as f:
+                  plistlib.dump(d, f)
+              print('Forced MinOS 5.0 + ios5 bundle id')
+          except Exception as e:
+              print('plist injection skipped:', e)
+          PYEOF
+          zip -r -X iOS6AIChat-ios5-compat.ipa Payload >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iOS6AIChat-ios5-compat-ipa
+          path: iOS6AIChat-ios5-compat.ipa
+      # iOS5 validation build: intentionally NO release step. This IPA is
+      # for on-device verification only and must never be attached to a
+      # public tag/release until the user confirms it is stable.
