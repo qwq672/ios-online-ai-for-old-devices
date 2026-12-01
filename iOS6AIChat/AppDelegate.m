@@ -153,6 +153,21 @@
     [UIApplication sharedApplication].statusBarStyle = [iOS6Theme statusBarStyleForTheme];
 }
 
+// v261201-1: iPad 四向 / iPhone 竖屏。
+// 根因：此前全工程没有任何方向授权方法，但 plist 声明 iPad 四向 —— 系统在
+// iPad 横屏时旋转了 window，而自定义容器（DrawerViewController）没有跟上，
+// 于是竖屏 view 被 transform 后竖排塞进横屏（用户 iPad 截图：文字竖排、气泡
+// 粗暴拉伸）。这里显式授权，让 iPad 真正按横屏 bounds 布局，iPhone 仍锁竖屏。
+// iOS 6+ API —— iOS 5 运行时不会调用本方法，符号为编译期常量，安全。
+- (NSUInteger)application:(UIApplication *)application
+supportedInterfaceOrientationsForWindow:(UIWindow *)window
+{
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+        return UIInterfaceOrientationMaskAllButUpsideDown;
+    }
+    return UIInterfaceOrientationMaskPortrait;
+}
+
 - (void)applicationWillResignActive:(UIApplication *)application {}
 - (void)applicationDidEnterBackground:(UIApplication *)application {}
 - (void)applicationWillEnterForeground:(UIApplication *)application {}

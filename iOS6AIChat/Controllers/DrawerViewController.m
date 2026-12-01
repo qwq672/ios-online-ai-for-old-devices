@@ -199,6 +199,40 @@ static NSInteger const kMaxRecent = 6;
     }
 }
 
+// v261201-3: iPad 横屏时菜单 sheet 限宽靠左（QQ2010 iPad 风格：左侧列表 +
+// 右侧内容），不再粗暴拉伸到全屏宽。iPhone / iPad 竖屏沿用全宽下拉。
+// 用 bounds 宽高比判断横屏，避免 statusBarOrientation 在旋转回调里的时序问题。
+- (CGFloat)_sheetWidthForBounds:(CGRect)bounds
+{
+    BOOL landscape = bounds.size.width > bounds.size.height;
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad && landscape) {
+        return MIN(bounds.size.width, 420.0f);
+    }
+    return bounds.size.width;
+}
+
+// v261201-1: iOS 5/6 方向授权（iOS 7+ 由 AppDelegate 的
+// application:supportedInterfaceOrientationsForWindow: 接管）。
+// 没有它，iPad 上 plist 声明四向但 VC 默认只认竖屏 → 横屏时内容被旋转塞进
+// 横屏，文字竖排（用户 iPad 截图的直接症状）。
+- (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)toInterfaceOrientation
+{
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) return YES;
+    return (toInterfaceOrientation == UIInterfaceOrientationPortrait);
+}
+
+- (void)didRotateFromInterfaceOrientation:(UIInterfaceOrientation)fromInterfaceOrientation
+{
+    [super didRotateFromInterfaceOrientation:fromInterfaceOrientation];
+    // 旋转后 autoresizingMask 会把 sheet 拉伸到新 bounds 全宽 —— 这里把它
+    // 收回限宽，保持 iPad 横屏左侧栏观感。打开态才需要调整。
+    if (_sheetView) {
+        CGRect f = _sheetView.frame;
+        f.size.width = [self _sheetWidthForBounds:self.view.bounds];
+        _sheetView.frame = f;
+    }
+}
+
 - (void)_buildViewHierarchy
 {
     self.view.backgroundColor = [UIColor blackColor];
@@ -211,8 +245,9 @@ static NSInteger const kMaxRecent = 6;
     [self.view addSubview:_mainNav.view];
     [_mainNav didMoveToParentViewController:self];
 
-    // --- Full-screen menu sheet (parked above the screen) ---------------
-    CGFloat W = self.view.bounds.size.width;
+    // --- Menu sheet (parked above the screen) --------------------------
+    // v261201-3: iPad 横屏限宽靠左；其余情况全宽。
+    CGFloat W = [self _sheetWidthForBounds:self.view.bounds];
     CGFloat H = self.view.bounds.size.height;
     if (H < 200) H = [[UIScreen mainScreen] bounds].size.height;  // bounds-zero guard
 
@@ -461,7 +496,9 @@ static NSInteger const kMaxRecent = 6;
                         options:(UIViewAnimationOptionCurveEaseInOut |
                                  UIViewAnimationOptionBeginFromCurrentState)
                      animations:^{
-        _sheetView.frame = CGRectMake(0, 0, self.view.bounds.size.width, H);
+        // v261201-3: iPad 横屏限宽靠左，避免粗暴拉伸。
+        CGFloat sheetW = [self _sheetWidthForBounds:self.view.bounds];
+        _sheetView.frame = CGRectMake(0, 0, sheetW, H);
     }
                      completion:nil];
 }
@@ -479,7 +516,9 @@ static NSInteger const kMaxRecent = 6;
     CGFloat H = _sheetView.bounds.size.height;
     if (H < 200) H = [[UIScreen mainScreen] bounds].size.height;
     void (^slide)(void) = ^{
-        _sheetView.frame = CGRectMake(0, -H, self.view.bounds.size.width, H);
+        // v261201-3: 关闭时同样用限宽，保持滑出动画的几何一致。
+        CGFloat sheetW = [self _sheetWidthForBounds:self.view.bounds];
+        _sheetView.frame = CGRectMake(0, -H, sheetW, H);
     };
     void (^after)(BOOL) = ^(BOOL finished) {
         if (!_open) _sheetView.hidden = YES;

@@ -186,12 +186,42 @@ IOS5_ATTRTEXT_IMPL(UITextView)
 #undef IOS5_ATTRTEXT_IMPL
 
 // ===========================================================================
+// v261201-1: iOS 6 selector polyfills surfaced by the iPad crash logs.
+//   -[UILabel setMinimumScaleFactor:]               (iOS 6.0)
+//   -[UITableView registerClass:forCellReuseIdentifier:] (iOS 6.0)
+// Both are no-ops on iOS 5:
+//   * minimumScaleFactor only caps auto-shrink; adjustsFontSizeToFitWidth
+//     still works, so labels just shrink without a floor (no truncation
+//     crash, worst case a very long label clips — acceptable on iOS 5).
+//   * registerClass:forCellReuseIdentifier: is a reuse optimisation. Every
+//     call site in the app has an `if (!cell) { alloc/init }` fallback in
+//     cellForRowAtIndexPath:, so no-op is completely safe.
+// These methods DO exist on iOS 6+, so we only ADD them on iOS 5 (never
+// exchange) — the flat path is untouched.
+// ===========================================================================
+
+static void IOS5_NoOpSetMinimumScaleFactor(id self, SEL _cmd, CGFloat factor) { (void)self; (void)_cmd; (void)factor; }
+static void IOS5_NoOpRegisterClassForReuse(id self, SEL _cmd, Class cls, NSString *identifier)
+{ (void)self; (void)_cmd; (void)cls; (void)identifier; }
+
+// ===========================================================================
 // Installer
 // ===========================================================================
 @implementation IOS5CompatInstaller
 
 + (void)install
 {
+    // v261201-1: add iOS 6 selectors only when missing (iOS 5).
+    if (!class_getInstanceMethod([UILabel class], @selector(setMinimumScaleFactor:))) {
+        // armv7: CGFloat is float -> 'f'
+        class_addMethod([UILabel class], @selector(setMinimumScaleFactor:),
+                        (IMP)IOS5_NoOpSetMinimumScaleFactor, "v@:f");
+    }
+    if (!class_getInstanceMethod([UITableView class], @selector(registerClass:forCellReuseIdentifier:))) {
+        // armv7: Class='#', NSString*='@'
+        class_addMethod([UITableView class], @selector(registerClass:forCellReuseIdentifier:),
+                        (IMP)IOS5_NoOpRegisterClassForReuse, "v@:#@");
+    }
     // On iOS 5 these methods DO NOT EXIST -> orig is NULL. We must ADD them
     // (pointing at our fallback IMP) rather than exchange. On iOS 6/7+ we
     // exchange so the original implementation is preserved for the flat path.

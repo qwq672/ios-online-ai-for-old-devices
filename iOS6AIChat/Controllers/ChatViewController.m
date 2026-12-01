@@ -349,6 +349,30 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                                                  selector:@selector(_themeChanged)
                                                  name:@"iOS6ThemeDidChangeNotification"
                                                    object:nil];
+    // v261201-1: iPad 旋转后 UIApplicationDidChangeStatusBarOrientationNotification
+    // 触发，重算所有 cell 高度（气泡宽度上限 iPad/iPhone 分支不同）并 reload，
+    // 避免横竖屏切换后气泡宽度沿用旧值导致的错乱/留白。iPhone 锁竖屏不会触发。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(_orientationChanged)
+                                                 name:UIApplicationDidChangeStatusBarOrientationNotification
+                                                   object:nil];
+}
+
+// v261201-1: iOS 5/6 方向授权 —— nav 的方向由 topViewController 决定，
+// ChatVC 是 nav 的 root，必须在这里放行 iPad 四向，否则 iPad 横屏内容竖排。
+- (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)toInterfaceOrientation
+{
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) return YES;
+    return (toInterfaceOrientation == UIInterfaceOrientationPortrait);
+}
+
+// v261201-1: 屏幕方向变化后重建行高缓存并重绘。
+- (void)_orientationChanged
+{
+    // [ChatMessageCell invalidateHeightCache] 若存在则清缓存；这里用 reloadData
+    // 让 heightForRowAtIndexPath 按新 bounds 重新计算（iPad 600pt 居中逻辑）。
+    [_tableView reloadData];
+    [self _scrollToBottomAnimated:NO];
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -1682,6 +1706,18 @@ didFinishForConversationID:(NSString *)conversationID
 didFailForConversationID:(NSString *)conversationID
                 error:(NSError *)error
 {
+    // v261201-2: 无条件、主线程兜底复位 streaming 状态。
+    // 用户日志：mbedTLS 握手失败后 20s 内「重新生成 / 编辑」全被
+    // "still streaming" 拦截。根因是下面的 conversationID guard 提前 return
+    // （或 mbedTLS 失败回调落在后台线程），导致方法末尾的 isStreaming=NO 从未执行。
+    // 任何 didFail 都意味着一个流已经终结，composer 必须立即恢复可交互：
+    // 即使之后真有新流在跑，它自己会重新置 YES 并在自己的 didFail/didFinish 复位。
+    if (![NSThread isMainThread]) {
+        [self performSelectorOnMainThread:@selector(_forceUnlockComposer)
+                               withObject:nil waitUntilDone:NO];
+    } else {
+        [self _forceUnlockComposer];
+    }
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
     NSString *errText = [NSString stringWithFormat:@"⚠️ %@",
                          error.localizedDescription ?: @"网络错误"];
@@ -1755,6 +1791,19 @@ didFailForConversationID:(NSString *)conversationID
     [self _refreshLastRowForce:YES];
     _composer.isStreaming = NO;
     [self _hideSearchStatus];
+}
+
+// v261201-2: 失败兜底 —— 只做最小、幂等的交互解锁，不碰会话内容。
+// 通过 performSelectorOnMainThread 到达，保证 UI 状态在主线程更新。
+- (void)_forceUnlockComposer
+{
+    _composer.isStreaming = NO;
+    [self _hideSearchStatus];
+    // refreshToggleVisuals 未在公开头文件声明 —— 用 performSelector 避免
+    // 编译器「no visible @interface」警告/错误，同时保留既有的视觉刷新行为。
+    if ([_composer respondsToSelector:@selector(refreshToggleVisuals)]) {
+        [_composer performSelector:@selector(refreshToggleVisuals)];
+    }
 }
 
 - (void)_refreshLastRow
