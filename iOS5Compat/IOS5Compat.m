@@ -98,6 +98,12 @@ NSString * const NSLinkAttributeName               = @"NSLink";
                                        context:context];
     }
 
+    // v261201-6: 空串守卫 —— iOS 5 的 -attributesAtIndex:0 对 length==0 的串
+    // 抛 NSRangeException；iOS 6+ 原生 boundingRect 对空串返回 CGRectZero。
+    // 流式占位的空消息会走到这里，必须对齐行为。
+    NSUInteger len = [self length];
+    if (len == 0) return CGRectZero;
+
     // iOS 5 has no CoreText-backed boundingRect on NSAttributedString.
     // Measure the plain string with the first font attribute we can find,
     // falling back to the system font. This is what the pre-markdown iOS6
@@ -234,11 +240,15 @@ static void IOS5_NoOpRegisterClassForReuse(id self, SEL _cmd, Class cls, NSStrin
         if (orig && repl) {
             method_exchangeImplementations(orig, repl);
         } else if (!orig && repl) {
+            // v261201-6: 修正类型编码 —— 原 "@@:{CGSize=ff}i@@" 把返回类型
+            // 误标为 @ (id)、self 误标为 @（应为 :）。armv7 上 CGRect 是 4 个
+            // float；直接消息发送虽走寄存器不影响，但 NSInvocation/KVO 反射会
+            // 按错误签名编组。正确：{CGRect={CGPoint=ff}{CGSize=ff}}@:...
             // armv7: CGFloat=float(f), NSInteger=int(i).
             class_addMethod([NSString class],
                             @selector(boundingRectWithSize:options:attributes:context:),
                             method_getImplementation(repl),
-                            "@@:{CGSize=ff}i@@");
+                            "{CGRect={CGPoint=ff}{CGSize=ff}}@:{CGSize=ff}i@@");
         }
     }
     // NSAttributedString boundingRectWithSize:options:context:
@@ -250,10 +260,11 @@ static void IOS5_NoOpRegisterClassForReuse(id self, SEL _cmd, Class cls, NSStrin
         if (orig && repl) {
             method_exchangeImplementations(orig, repl);
         } else if (!orig && repl) {
+            // v261201-6: 同上，修正返回类型/self 编码。
             class_addMethod([NSAttributedString class],
                             @selector(boundingRectWithSize:options:context:),
                             method_getImplementation(repl),
-                            "@@:{CGSize=ff}i@");
+                            "{CGRect={CGPoint=ff}{CGSize=ff}}@:{CGSize=ff}i@");
         }
     }
     // NSAttributedString +attributedStringWithAttachment:

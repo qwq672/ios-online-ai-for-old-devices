@@ -224,12 +224,20 @@ static NSInteger const kMaxRecent = 6;
 - (void)didRotateFromInterfaceOrientation:(UIInterfaceOrientation)fromInterfaceOrientation
 {
     [super didRotateFromInterfaceOrientation:fromInterfaceOrientation];
-    // 旋转后 autoresizingMask 会把 sheet 拉伸到新 bounds 全宽 —— 这里把它
-    // 收回限宽，保持 iPad 横屏左侧栏观感。打开态才需要调整。
+    // v261201-7: iPad 旋转后完整重排 sheet —— 宽度收回限宽、高度/关闭态原点
+    // 按新 bounds 重算、shadowPath 重建（否则限宽栏的阴影错位/残影）。
     if (_sheetView) {
-        CGRect f = _sheetView.frame;
-        f.size.width = [self _sheetWidthForBounds:self.view.bounds];
-        _sheetView.frame = f;
+        CGRect vb = self.view.bounds;
+        CGFloat W = [self _sheetWidthForBounds:vb];
+        CGFloat H = vb.size.height;
+        CGFloat y = _open ? 0.0f : -H;
+        _sheetView.frame = CGRectMake(0, y, W, H);
+        if (!IsIOS7OrLater()) {
+            CGPathRef sheetShadow = CGPathCreateWithRect(
+                CGRectMake(-10.0f, H - 2.0f, W + 20.0f, 12.0f), NULL);
+            _sheetView.layer.shadowPath = sheetShadow;
+            CGPathRelease(sheetShadow);
+        }
     }
 }
 
@@ -252,8 +260,10 @@ static NSInteger const kMaxRecent = 6;
     if (H < 200) H = [[UIScreen mainScreen] bounds].size.height;  // bounds-zero guard
 
     _sheetView = [[UIView alloc] initWithFrame:CGRectMake(0, -H, W, H)];
-    _sheetView.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
-                                   UIViewAutoresizingFlexibleHeight);
+    // v261201-7: 移除 FlexibleWidth —— 它会把 iPad 横屏限宽（420pt）在旋转
+    // layout 时又拉回屏幕全宽。宽度完全由 _sheetWidthForBounds + didRotate 控制；
+    // 高度仍弹性，跟随横竖屏高度变化。
+    _sheetView.autoresizingMask = UIViewAutoresizingFlexibleHeight;
     _sheetView.backgroundColor = [iOS6Theme pinstripeBackground];
     if (!IsIOS7OrLater()) {
         // iOS 6: one static shadow under the sheet's bottom edge — computed

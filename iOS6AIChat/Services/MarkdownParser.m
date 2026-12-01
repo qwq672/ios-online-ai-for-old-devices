@@ -809,16 +809,27 @@ static void AppendAttrString(NSMutableAttributedString *out,
                             if (imgData) {
                                 UIImage *img = [UIImage imageWithData:imgData];
                                 if (img && img.size.width > 0) {
-                                    NSTextAttachment *attachment = [[[NSTextAttachment alloc] init] autorelease];
-                                    attachment.image = img;
-                                    // 限制图片大小（最大 200x200）
-                                    CGFloat maxW = 200, maxH = 200;
-                                    CGFloat scale = MIN(maxW / img.size.width, maxH / img.size.height);
-                                    if (scale > 1.0) scale = 1.0;
-                                    attachment.bounds = CGRectMake(0, 0,
-                                        img.size.width * scale, img.size.height * scale);
-                                    NSAttributedString *imgAttr = [NSAttributedString attributedStringWithAttachment:attachment];
-                                    [out appendAttributedString:imgAttr];
+                                    // v261201-6: NSTextAttachment 是 iOS 7 类。
+                                    // iOS 5/6 上直接走 [图] 占位（与 IOS5Compat 的
+                                    // +attributedStringWithAttachment: 降级一致），
+                                    // 不在 iOS5 上构造不存在的类，避免任何运行时风险。
+                                    Class attClass = NSClassFromString(@"NSTextAttachment");
+                                    if (attClass) {
+                                        NSTextAttachment *attachment = [[[NSTextAttachment alloc] init] autorelease];
+                                        attachment.image = img;
+                                        // 限制图片大小（最大 200x200）
+                                        CGFloat maxW = 200, maxH = 200;
+                                        CGFloat scale = MIN(maxW / img.size.width, maxH / img.size.height);
+                                        if (scale > 1.0) scale = 1.0;
+                                        attachment.bounds = CGRectMake(0, 0,
+                                            img.size.width * scale, img.size.height * scale);
+                                        NSAttributedString *imgAttr = [NSAttributedString attributedStringWithAttachment:attachment];
+                                        if (imgAttr) [out appendAttributedString:imgAttr];
+                                    } else {
+                                        // iOS 5/6: 用纯文本占位，复制仍干净。
+                                        AppendAttrString(out, [NSString stringWithFormat:@"[图:%@]", alt.length > 0 ? alt : @"图片"],
+                                                         baseFont, [iOS6Theme tintColor], nil, 0, 0);
+                                    }
                                     i = endParen.location + 1;
                                     continue;
                                 }
