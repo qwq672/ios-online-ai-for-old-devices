@@ -665,6 +665,9 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     CGFloat viewportW = _suggestionScrollView.bounds.size.width;
     CGFloat chipW = (viewportW - 2 * padX - 2 * gap) / 3.0f;
     if (chipW < 80) chipW = 80;
+    // v261201-4: iPad 横屏全宽 1024 时 3 等分会得到 ~330pt 的超宽胶囊，
+    // 观感粗糙；限制上限 240pt，保持精致比例并可横向滚动查看其余建议。
+    if (chipW > 240.0f) chipW = 240.0f;
     CGFloat chipH = _suggestionScrollView.bounds.size.height;
     // Lay out all chips horizontally.
     CGFloat x = padX;
@@ -683,16 +686,21 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
         [chip setTitle:text forState:UIControlStateNormal];
         [chip setTitleColor:[iOS6Theme textColor] forState:UIControlStateNormal];
         [chip setTitleColor:[iOS6Theme tintColor] forState:UIControlStateHighlighted];
-        // v261103-3: FIX CRASH — was setting chip.layer.borderColor to a
-        // CGColorRef from an autoreleased UIColor. When the UIColor drains
-        // at runloop end, the CGColor becomes a dangling pointer → SIGSEGV
-        // when the layer draws the border. Same crash class as the
-        // ChatBubbleView borderColor bug fixed in v261025-5.
-        // Fix: don't set borderColor at all — use background color + corner
-        // radius only. Clean and crash-free.
-        chip.backgroundColor = [iOS6Theme isDarkMode]
-            ? [UIColor colorWithWhite:1.0f alpha:0.06f]
-            : [UIColor colorWithWhite:0.0f alpha:0.05f];
+        // v261201-4: 建议 chip 拟物化 —— iOS6 用主题缓存的玻璃 chip 模板
+        // (stretchableGlassChipImage：渐变/gloss/hairline/投影，缓存后滚动零成本)，
+        // 替换原来的纯色半透明胶囊（用户评价"半成品感"的主要来源之一）。
+        // iOS7+ 该模板返回 nil → 沿用扁平纯色，全扁平 UI 不受影响。
+        // 关键：不用 layer.borderColor 设置 autoreleased UIColor 的 CGColor
+        // （历史上因此产生野指针 SIGSEGV）；质感全部烘焙在缓存 image 里。
+        UIImage *chipBg = [iOS6Theme stretchableGlassChipImage];
+        if (chipBg) {
+            [chip setBackgroundImage:chipBg forState:UIControlStateNormal];
+            chip.backgroundColor = [UIColor clearColor];
+        } else {
+            chip.backgroundColor = [iOS6Theme isDarkMode]
+                ? [UIColor colorWithWhite:1.0f alpha:0.06f]
+                : [UIColor colorWithWhite:0.0f alpha:0.05f];
+        }
         chip.layer.cornerRadius = chipH / 2.0f;
         chip.layer.borderWidth = 0;  // no border = no dangling CGColor
         chip.clipsToBounds = YES;

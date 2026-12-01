@@ -1104,7 +1104,9 @@ static const uint8_t kNoiseCells[24] = {
         {
             CGColorSpaceRef ss = CGColorSpaceCreateDeviceRGB();
             if (ss) {
-                CGFloat a0 = dark ? 0.20f : 0.32f;
+                // v261201-5: 浅色 sheen 0.32→0.18 —— 三层白叠加在浅青瓷绿上
+                // 过曝发白、显脏（半成品感来源）；收敛后玻璃更通透干净。
+                CGFloat a0 = dark ? 0.16f : 0.18f;
                 CGColorRef s0 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:a0].CGColor);
                 CGColorRef s1 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:0.0f].CGColor);
                 const void *sv[] = { s0, s1 };
@@ -1128,7 +1130,8 @@ static const uint8_t kNoiseCells[24] = {
         {
             CGColorSpaceRef ps = CGColorSpaceCreateDeviceRGB();
             if (ps) {
-                CGFloat pa = dark ? 0.14f : 0.28f;
+                // v261201-5: 柔光斑浅色 0.28→0.16，与 sheen 同步收敛。
+                CGFloat pa = dark ? 0.11f : 0.16f;
                 CGColorRef p0 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:pa].CGColor);
                 CGColorRef p1 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:0.0f].CGColor);
                 const void *pv[] = { p0, p1 };
@@ -1152,9 +1155,11 @@ static const uint8_t kNoiseCells[24] = {
         }
         // (c) 内边缘光环 rim：白色粗描边被 clip 裁成内侧一圈，做出玻璃厚度。
         {
-            CGFloat rimA = dark ? 0.22f : 0.30f;
+            // v261201-5: rim 浅色 0.30→0.22 / 线宽 5→3，避免白色内圈过宽
+            // 导致的气泡"膨胀塑料感"，玻璃厚度更克制。
+            CGFloat rimA = dark ? 0.18f : 0.22f;
             CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0f alpha:rimA].CGColor);
-            CGContextSetLineWidth(ctx, 5.0f);
+            CGContextSetLineWidth(ctx, 3.0f);
             CGContextAddPath(ctx, path.CGPath);
             CGContextStrokePath(ctx);
         }
@@ -1162,7 +1167,9 @@ static const uint8_t kNoiseCells[24] = {
         //    never stretches): white → 0.
         //    v261129-5 (晶莹感): 浅色 gloss 0.62→0.40 并收窄，减少"塑料白条"，
         //    配合三色中段高光形成更自然的玻璃通透感。深色维持柔和值。
-        CGFloat glossA = dark ? (isUser ? 0.20f : 0.15f) : 0.40f;
+        // v261201-5: 浅色 gloss 0.40→0.30，配合收敛的 sheen/spot 一起
+        // 让顶部高光不再过曝发白。
+        CGFloat glossA = dark ? (isUser ? 0.18f : 0.14f) : 0.30f;
         CGColorSpaceRef gs = CGColorSpaceCreateDeviceRGB();
         if (gs) {
             CGColorRef g0 = CGColorRetain([UIColor colorWithWhite:1.0f alpha:glossA].CGColor);
@@ -1200,18 +1207,39 @@ static const uint8_t kNoiseCells[24] = {
         CGContextAddLineToPoint(ctx, body.origin.x + body.size.width - 5.0f,
                                  body.origin.y + 1.5f);
         CGContextStrokePath(ctx);
-        // v261129-UI (晶莹C): 底部冷色回光 —— 淡青蓝，给下缘一点冷反光，
-        // 模拟玻璃背面透光。用户气泡用冷青色系，AI 保持中性白。
-        CGFloat footA = dark ? 0.16f : 0.45f;
-        UIColor *footCol = isUser
-            ? [UIColor colorWithRed:0.75f green:0.90f blue:0.96f alpha:footA]
-            : [UIColor colorWithWhite:1.0f alpha:footA];
-        CGContextSetStrokeColorWithColor(ctx, footCol.CGColor);
-        CGContextSetLineWidth(ctx, 1.5f);
-        CGContextMoveToPoint(ctx, body.origin.x + 8.0f, body.origin.y + body.size.height - 2.0f);
-        CGContextAddLineToPoint(ctx, body.origin.x + body.size.width - 8.0f,
-                                 body.origin.y + body.size.height - 2.0f);
-        CGContextStrokePath(ctx);
+        // v261201-5: 底部冷色回光 —— 由原来 1.5pt 的硬横线改为渐变光带，
+        // 消除"描边/半成品"观感。淡青蓝从下缘向上淡出，模拟玻璃背面透光。
+        // 用户气泡用冷青色系，AI 保持中性白。仅在 clip 内绘制，边缘干净。
+        {
+            CGFloat footA = dark ? 0.10f : 0.22f;
+            UIColor *footCol = isUser
+                ? [UIColor colorWithRed:0.75f green:0.90f blue:0.96f alpha:footA]
+                : [UIColor colorWithWhite:1.0f alpha:footA];
+            CGColorSpaceRef fs = CGColorSpaceCreateDeviceRGB();
+            if (fs) {
+                CGColorRef f0 = CGColorRetain(footCol.CGColor);
+                CGColorRef f1 = CGColorRetain([footCol colorWithAlphaComponent:0.0f].CGColor);
+                if (f0 && f1) {
+                    const void *fv[] = { f0, f1 };
+                    CFArrayRef fc = CFArrayCreate(kCFAllocatorDefault, fv, 2, &kCFTypeArrayCallBacks);
+                    if (fc) {
+                        CGFloat fl[] = { 0.0f, 1.0f };
+                        CGGradientRef fg = CGGradientCreateWithColors(fs, fc, fl);
+                        if (fg) {
+                            // 从下缘往上 12pt 淡出（自底向上：0=有光, 1=透明）
+                            CGContextDrawLinearGradient(ctx, fg,
+                                CGPointMake(W / 2.0f, body.origin.y + body.size.height),
+                                CGPointMake(W / 2.0f, body.origin.y + body.size.height - 12.0f), 0);
+                            CGGradientRelease(fg);
+                        }
+                        CFRelease(fc);
+                    }
+                }
+                if (f1) CGColorRelease(f1);
+                if (f0) CGColorRelease(f0);
+                CGColorSpaceRelease(fs);
+            }
+        }
     }
     CGContextRestoreGState(ctx);
 

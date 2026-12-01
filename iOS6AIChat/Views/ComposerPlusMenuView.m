@@ -142,10 +142,19 @@ enum {
     CGRect pb = parentView.bounds;
     CGFloat menuH = MIN(pb.size.height * 0.6f, 380.0f);
     if (menuH < 220) menuH = 220;
-    self.frame = CGRectMake(0, pb.size.height, pb.size.width, menuH);
-    self.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
-                              UIViewAutoresizingFlexibleTopMargin |
-                              UIViewAutoresizingFlexibleHeight);
+    // v261201-4: iPad 横屏下不再用 parent 全宽（1024pt 的半屏面板看着粗糙、
+    // 换行稀疏、效率低），限宽 560pt 居中，QQ2010 iPad 的紧凑面板观感。
+    // iPhone / iPad 竖屏沿用全宽。
+    CGFloat panelW = pb.size.width;
+    CGFloat panelX = 0.0f;
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad &&
+        pb.size.width > pb.size.height && panelW > 560.0f) {
+        panelW = 560.0f;
+        panelX = (pb.size.width - panelW) / 2.0f;
+    }
+    self.frame = CGRectMake(panelX, pb.size.height, panelW, menuH);
+    self.autoresizingMask = (UIViewAutoresizingFlexibleTopMargin |
+                              UIViewAutoresizingFlexibleBottomMargin);
     // v261025-13→30: floating-panel styling. Previous version used
     // shadow + masksToBounds=NO → severe GPU lag on iOS 6 (shadow
     // recomposites every scroll frame). Reverted to simple opaque
