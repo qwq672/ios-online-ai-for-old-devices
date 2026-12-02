@@ -1118,8 +1118,9 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         AppendAttrString(out, marker, baseFont, [UIColor clearColor], nil, 0, 0);
         AppendAttrString(out, @"\n", baseFont, [iOS6Theme textColor], nil, 0, 0);
     } else {
-        // v261202: 概念稿「工具调用卡」重绘 —— 金属图标 + accent 等宽工具名
-        // + 状态灯。仍保持 attributed string 单行渲染（不改行数 → 高度测量同步）。
+        // v261202: 概念稿「工具调用卡」重绘 —— accent 等宽工具名 + 卡片底色
+        // + 状态文字标签(done/calling)。不用字符画图标/状态灯（用户反对 +
+        // iOS5 豆腐块）。仍保持 attributed string 单行渲染（不改行数 → 高度同步）。
         // 内容行形如：web_search("...") / ✓ done / web_search · 调用中
         NSString *body = [contentLines componentsJoinedByString:@" · "];
         if (body.length == 0) return;
