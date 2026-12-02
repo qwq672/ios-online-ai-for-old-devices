@@ -479,7 +479,8 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         _thinkingToggle.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
         _thinkingToggle.contentEdgeInsets = UIEdgeInsetsMake(0, 6, 0, 6);
         _thinkingToggle.titleLabel.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
-        [_thinkingToggle setTitleColor:[iOS6Theme secondaryTextColor] forState:UIControlStateNormal];
+        // v261202: 概念稿思考标题用强调色（.think-head / .tool-name 同族）
+        [_thinkingToggle setTitleColor:[iOS6Theme accentDeepColor] forState:UIControlStateNormal];
         [_thinkingToggle addTarget:self action:@selector(_toggleThinking)
                   forControlEvents:UIControlEventTouchUpInside];
         [_thinkingBlock addSubview:_thinkingToggle];
@@ -492,7 +493,8 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         _thinkingLabel.hidden = YES;  // hidden by default (collapsed)
         [_thinkingBlock addSubview:_thinkingLabel];
         _thinkingSep = [[UIView alloc] initWithFrame:CGRectZero];
-        _thinkingSepUIColor = [[iOS6Theme thinkingBorderColor] retain];
+        // v261202: 概念稿思考卡 rail 色（强调色淡化）
+        _thinkingSepUIColor = [[[iOS6Theme quoteBarColor] colorWithAlphaComponent:0.5f] retain];
         _thinkingSep.backgroundColor = _thinkingSepUIColor;
         _thinkingSep.hidden = YES;
         [_thinkingBlock addSubview:_thinkingSep];
@@ -626,12 +628,14 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     _thinkingBorderUIColor = [[iOS6Theme thinkingBorderColor] retain];
     _thinkingBlock.layer.borderColor = [_thinkingBorderUIColor CGColor];
     [_thinkingSepUIColor release];
-    _thinkingSepUIColor = [[iOS6Theme thinkingBorderColor] retain];
+    // v261202: 概念稿思考卡 rail 色
+    _thinkingSepUIColor = [[[iOS6Theme quoteBarColor] colorWithAlphaComponent:0.5f] retain];
     _thinkingSep.backgroundColor = _thinkingSepUIColor;
     _thinkingLabel.textColor = [iOS6Theme secondaryTextColor];
     _thinkingLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
     _thinkingToggle.titleLabel.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
-    [_thinkingToggle setTitleColor:[iOS6Theme secondaryTextColor] forState:UIControlStateNormal];
+    // v261202: 概念稿思考标题强调色
+    [_thinkingToggle setTitleColor:[iOS6Theme accentDeepColor] forState:UIControlStateNormal];
     if (_message) [self applyMessage:_message];
 }
 
@@ -1514,14 +1518,18 @@ static NSMutableSet *gStreamingMessageIDs = nil;
 
     // === Main text sizing ===
     // v261103-40: _textView 隐藏时（穿插布局），textRect 高度 0
+    // v261202: 纯图片消息（无可见文字）textRect 保持 0 —— 与 heightForMessage
+    // 的空 attr 行为一致，消除图片消息上方"文字坑"空白。
     CGRect textRect = CGRectZero;
-    if (_renderedAttr && !_textView.hidden) {
+    BOOL hasVisibleText = (_renderedAttr && !_textView.hidden && _renderedAttr.length > 0);
+    if (hasVisibleText) {
         textRect = [_renderedAttr boundingRectWithSize:CGSizeMake(availTextWidth, CGFLOAT_MAX)
                                                 options:(NSStringDrawingUsesLineFragmentOrigin |
                                                          NSStringDrawingUsesFontLeading)
                                                 context:nil];
     }
-    if (!_textView.hidden && textRect.size.height < 20) textRect.size.height = 20;
+    // v261202: 只有真正有文字时才兜底最小行高；纯图片消息不兜底。
+    if (hasVisibleText && textRect.size.height < 20) textRect.size.height = 20;
 
     // === Image strip sizing (if images present) ===
     CGFloat imagesH = 0;
@@ -1576,6 +1584,13 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     } else {
         // v261103-52: +38→+28（左右 padding 10→5，减少文字后面空白）
         bubbleWidth = MAX(textRect.size.width + 28, 60);
+        // v261202: 图片消息——气泡宽度必须容纳横排缩略图，否则 90pt 图片
+        // 溢出 60pt 气泡被屏幕裁切（用户图一病根）。图片条带宽 =
+        // imgCount*90 + (imgCount-1)*6，加左右 padding。
+        if (imgCount > 0) {
+            CGFloat imgStripW = imgCount * 90.0f + (imgCount - 1) * 6.0f;
+            bubbleWidth = MAX(bubbleWidth, imgStripW + 12.0f);
+        }
         bubbleWidth = MIN(bubbleWidth, maxBubbleWidth);
     }
     // v261103-33: 如果有穿插思考卡片，加 sections 高度
@@ -1623,8 +1638,9 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         }
     }
     // v261112: 用共享核心计算（消除重复代码，和 heightForMessage 一致）
+    // v261202: 纯图片消息（无可见文字）也按 textHidden 处理，归零文字坑余量
     CGFloat bubbleHeight = [ChatMessageCell _coreBubbleHeightWithTextHeight:textRect.size.height
-                                                               textHidden:_textView.hidden
+                                                               textHidden:(_textView.hidden || !hasVisibleText)
                                                                 useBubble:useBubble]
                           + thinkingH + imagesH + genImgH + inlineSectionsH;
     // bubbleHeight 已在上方用 _coreBubbleHeightWithTextHeight 算（v261112 重构）
@@ -1737,7 +1753,8 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     // v261103-42: _textView.hidden 时不占空间（textH=0）
     CGFloat bottomReserve = useBubble ? (tailHeight + 4) : 4;
     CGFloat textH = 0;
-    if (!_textView.hidden) {
+    // v261202: 纯图片消息不占文字高度，消除上方空白
+    if (!_textView.hidden && hasVisibleText) {
         textH = bubbleHeight - yOffset - imagesH - bottomReserve;
         if (textH < 20) textH = 20;
     }
@@ -2107,9 +2124,11 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     // 所以 hasInlineLayout 要加 !fast 条件 — 否则 heightForMessage 算穿插
     // 布局高度（文字段拆分），但实际渲染用 _textView（整体文字），高度不一致 → 空白/溢出
     BOOL hasInlineLayout = hasInlineThinkMarker && !message.isUser && !fast;
+    // v261202: 纯图片消息（无可见文字）归零文字坑 — 与 _layoutInternal 一致
+    BOOL textIsEmpty = (!attr || attr.length == 0);
     // v261112: 用共享核心计算（消除重复代码）
     CGFloat coreH = [self _coreBubbleHeightWithTextHeight:textRect.size.height
-                                              textHidden:hasInlineLayout
+                                              textHidden:(hasInlineLayout || textIsEmpty)
                                                useBubble:useBubble];
     CGFloat bubbleHeight = coreH + thinkingH + imagesH + inlineThinkH;
     CGFloat result = bubbleHeight + 2 * verticalPad + buttonH;

@@ -117,6 +117,64 @@ static NSString * const kHexDarkButtonSel        = @"#3A5A8A";   // v261103-39: 
 static NSString * const kHexDarkThinkingBG       = @"#2A2A2E";   // v261103-39（was #1A1A22）
 static NSString * const kHexDarkThinkingBorder   = @"#3A3A3C";   // v261103-39（was #2A2A35）
 
+// v261202: 语义 design token —— 概念稿色板对齐（深浅两套）
+// 纸卡 / 聊天面板
+static NSString * const kTokPaperTopLight   = @"#FFFEFB";
+static NSString * const kTokPaperBotLight   = @"#F4F1EA";
+static NSString * const kTokPaperTopDark    = @"#282E37";
+static NSString * const kTokPaperBotDark    = @"#20252D";
+static NSString * const kTokPaperBorderLight = @"#C4B9A0";  // rgba(120,110,90,.22) over paper
+static NSString * const kTokPaperBorderDark  = @"#3C4A47";
+static NSString * const kTokChatBGLight     = @"#ECE8E0";
+static NSString * const kTokChatBGDark      = @"#1C2027";
+static NSString * const kTokChatTextLight   = @"#2E3238";
+static NSString * const kTokChatTextDark    = @"#D7DDE4";
+static NSString * const kTokChatSubLight    = @"#6B7178";
+static NSString * const kTokChatSubDark     = @"#8D97A3";
+
+// 深色终端代码块（概念稿：无论深浅主题，代码窗都深底浅字）
+static NSString * const kTokCodeBGLight     = @"#20242B";
+static NSString * const kTokCodeBGDark      = @"#0E1116";
+static NSString * const kTokCodeHeadLight   = @"#2C313A";
+static NSString * const kTokCodeHeadDark    = @"#171B22";
+static NSString * const kTokCodeTextLight   = @"#D6DEE8";
+static NSString * const kTokCodeTextDark    = @"#C8D3DF";
+static NSString * const kTokCodeBorderLight = @"#12151A";
+static NSString * const kTokCodeBorderDark  = @"#05070A";
+static NSString * const kTokCodeGutterLight = @"#5A6572";
+static NSString * const kTokCodeGutterDark  = @"#5A6572";
+
+// 语法高亮（深浅同色）
+static NSString * const kTokSynKey    = @"#C792EA";
+static NSString * const kTokSynStr    = @"#C3E88D";
+static NSString * const kTokSynCom    = @"#7F8B9C";
+static NSString * const kTokSynNum    = @"#F78C6C";
+static NSString * const kTokSynType   = @"#82AAFF";
+
+// 窗口三色灯
+static NSString * const kTokWinRed    = @"#FF5F57";
+static NSString * const kTokWinYellow = @"#FEBC2E";
+static NSString * const kTokWinGreen  = @"#28C840";
+
+// 引用 / 金属 / 工具卡
+static NSString * const kTokQuoteBGLight   = @"#EDF4F0";
+static NSString * const kTokQuoteBGDark    = @"#24322E";
+static NSString * const kTokMetalTopLight  = @"#FBFCFD";
+static NSString * const kTokMetalBotLight  = @"#C8CED5";
+static NSString * const kTokMetalBorderL   = @"#9AA2AB";
+static NSString * const kTokMetalTopDark   = @"#3A414B";
+static NSString * const kTokMetalBotDark   = @"#22272E";
+static NSString * const kTokMetalBorderD   = @"#12161B";
+static NSString * const kTokToolBGLight    = @"#F2F0EB";
+static NSString * const kTokToolBGDark     = @"#252B33";
+static NSString * const kTokToolBorderL    = @"#CFC8BA";
+static NSString * const kTokToolBorderD    = @"#3A414B";
+
+// v261202: 私有方法前置声明（iOS5 SDK 编译器要求 self 调用先声明）
+@interface iOS6Theme (V261202Private)
++ (UIColor *)accentColorForDeep:(BOOL)deep;
+@end
+
 @implementation iOS6Theme
 
 #pragma mark - Mode toggles
@@ -288,6 +346,76 @@ static NSString * const kHexDarkThinkingBorder   = @"#3A3A3C";   // v261103-39�
 + (UIColor *)codeBackgroundColor   { return [self _colorLight:kHexLightCodeBG          dark:kHexDarkCodeBG]; }
 + (UIColor *)inlineCodeBackgroundColor { return [self _colorLight:kHexLightInlineCodeBG dark:kHexDarkInlineCodeBG]; }
 + (UIColor *)codeBorderColor       { return [self _colorLight:kHexLightCodeBorder     dark:kHexDarkCodeBorder]; }
+
+#pragma mark - v261202 Semantic design tokens (概念稿对齐)
+
++ (UIColor *)paperTopColor      { return [self _colorLight:kTokPaperTopLight   dark:kTokPaperTopDark]; }
++ (UIColor *)paperBottomColor   { return [self _colorLight:kTokPaperBotLight   dark:kTokPaperBotDark]; }
++ (UIColor *)paperBorderColor   { return [self _colorLight:kTokPaperBorderLight dark:kTokPaperBorderDark]; }
++ (UIColor *)chatBackgroundColor{ return [self _colorLight:kTokChatBGLight     dark:kTokChatBGDark]; }
++ (UIColor *)chatTextColor      { return [self _colorLight:kTokChatTextLight   dark:kTokChatTextDark]; }
++ (UIColor *)chatTextSubColor   { return [self _colorLight:kTokChatSubLight    dark:kTokChatSubDark]; }
+
+// 深色终端代码块：iOS6 拟物 + iOS7+ 扁平都用深底（概念稿两种主题都是深色代码窗）
++ (UIColor *)codeTerminalBgColor     { return [self _colorLight:kTokCodeBGLight     dark:kTokCodeBGDark]; }
++ (UIColor *)codeTerminalHeadColor   { return [self _colorLight:kTokCodeHeadLight   dark:kTokCodeHeadDark]; }
++ (UIColor *)codeTerminalTextColor   { return [self _colorLight:kTokCodeTextLight   dark:kTokCodeTextDark]; }
++ (UIColor *)codeTerminalBorderColor { return [self _colorLight:kTokCodeBorderLight dark:kTokCodeBorderDark]; }
++ (UIColor *)codeTerminalGutterColor { return [self _colorLight:kTokCodeGutterLight dark:kTokCodeGutterDark]; }
+
++ (UIColor *)codeWindowRedColor    { return [self colorWithHex:kTokWinRed]; }
++ (UIColor *)codeWindowYellowColor { return [self colorWithHex:kTokWinYellow]; }
++ (UIColor *)codeWindowGreenColor  { return [self colorWithHex:kTokWinGreen]; }
+
+// 语法高亮（深浅同色）
++ (UIColor *)syntaxKeyColor     { return [self colorWithHex:kTokSynKey]; }
++ (UIColor *)syntaxStringColor  { return [self colorWithHex:kTokSynStr]; }
++ (UIColor *)syntaxCommentColor { return [self colorWithHex:kTokSynCom]; }
++ (UIColor *)syntaxNumberColor  { return [self colorWithHex:kTokSynNum]; }
++ (UIColor *)syntaxTypeColor    { return [self colorWithHex:kTokSynType]; }
+
++ (UIColor *)quoteBackgroundColor { return [self _colorLight:kTokQuoteBGLight dark:kTokQuoteBGDark]; }
++ (UIColor *)quoteBarColor        { return [self accentColorForDeep:NO]; }
++ (UIColor *)metalTopColor        { return [self _colorLight:kTokMetalTopLight  dark:kTokMetalTopDark]; }
++ (UIColor *)metalBottomColor     { return [self _colorLight:kTokMetalBotLight  dark:kTokMetalBotDark]; }
++ (UIColor *)metalBorderColor     { return [self _colorLight:kTokMetalBorderL   dark:kTokMetalBorderD]; }
++ (UIColor *)toolCardBgColor      { return [self _colorLight:kTokToolBGLight    dark:kTokToolBGDark]; }
++ (UIColor *)toolCardBorderColor  { return [self _colorLight:kTokToolBorderL    dark:kTokToolBorderD]; }
+
+// accent 当前主题的「深一档」——用于工具名/强调文字，在浅底上更清晰。
+// 深色模式下概念稿用更亮的那一档（accentDeep=#7fd9ba），故切换取值方向。
++ (UIColor *)accentDeepColor
+{
+    return [self accentColorForDeep:YES];
+}
+
+// 内部：从当前 accent 主题取色，deep=YES 时深浅模式取对应提亮/加深档。
++ (UIColor *)accentColorForDeep:(BOOL)deep
+{
+    iOS6ThemeAccentColor idx = [self accentColorIndex];
+    if (idx < 0 || idx > iOS6ThemeColorTeal) idx = iOS6ThemeColorBlue;
+    BOOL dark = [self isDarkMode];
+    if (deep) {
+        // 深一档：浅色模式用 light 值本身（已够饱和），深色模式用 dark 亮值
+        return [self colorWithHex:dark ? kAccentDark[idx] : kAccentLight[idx]];
+    }
+    return [self colorWithHex:dark ? kAccentDark[idx] : kAccentLight[idx]];
+}
+
+// Type scale —— 概念稿 h1 21 / h2 16 / h3 14 / body 13.5 / caption 10.5 / mono 12
++ (CGFloat)typeH1      { return [self fontPointSizeForBase:21.0f]; }
++ (CGFloat)typeH2      { return [self fontPointSizeForBase:16.0f]; }
++ (CGFloat)typeH3      { return [self fontPointSizeForBase:14.0f]; }
++ (CGFloat)typeBody    { return [self fontPointSizeForBase:13.5f]; }
++ (CGFloat)typeCaption { return [self fontPointSizeForBase:10.5f]; }
++ (CGFloat)typeMono    { return [self fontPointSizeForBase:12.0f]; }
+
+// Spacing 基准
++ (CGFloat)space1 { return 4.0f; }
++ (CGFloat)space2 { return 8.0f; }
++ (CGFloat)space3 { return 12.0f; }
++ (CGFloat)space4 { return 16.0f; }
++ (CGFloat)space6 { return 22.0f; }
 
 #pragma mark - Form control colors
 

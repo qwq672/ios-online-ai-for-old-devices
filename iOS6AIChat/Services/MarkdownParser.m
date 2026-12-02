@@ -40,6 +40,7 @@
 #import "MarkdownParser.h"
 #import "iOS6Theme.h"
 #import "NSDataBase64.h"   // v261103-42: markdown 图片 base64 解码
+#include <string.h>        // v261202: 语法高亮关键字查表
 
 // Helper macro: append a string with given attributes.
 static void AppendAttrString(NSMutableAttributedString *out,
@@ -75,6 +76,147 @@ static void AppendAttrString(NSMutableAttributedString *out,
     }
     [out appendAttributedString:[[[NSAttributedString alloc]
                                     initWithString:text attributes:attrs] autorelease]];
+}
+
+// v261202: 轻量语法高亮 tokenizer —— 纯字符扫描，iOS5 兼容（不用 NSRegularExpression
+// 的 API 名称更少的坑）。只按 token 段上色，不改变字符内容与长度，因此
+// attributed string 的行数/高度与无高亮时完全一致 —— 测量路径与渲染路径天然同步。
+// 支持：行注释 // #、块注释 /* */、字符串 " ' `、数字、关键字、类型。
+static const char *kSynKeywords[] = {
+    "if","else","for","while","do","switch","case","default","break","continue",
+    "return","function","var","let","const","class","def","import","from","new",
+    "try","catch","throw","finally","async","await","yield","in","of","typeof",
+    "instanceof","public","private","protected","static","void","this","self",
+    "super","true","false","null","nil","None","True","False","pass","lambda",
+    "package","include","using","namespace","struct","enum","interface","extends",
+    "implements","export","super","int","float","double","bool","boolean"
+};
+static const char *kSynTypes[] = {
+    "NSString","NSArray","NSDictionary","NSNumber","NSInteger","CGFloat","UIView",
+    "UIButton","UILabel","UIImage","String","Int","Bool","Double","Float","Array",
+    "List","Dict","Map","Set","Object","char","long","short","unsigned","signed",
+    "size_t","id","instancetype"
+};
+
+static BOOL _MDSynInList(NSString *token, const char *const *list, NSUInteger count)
+{
+    const char *s = [token UTF8String];
+    if (!s) return NO;
+    for (NSUInteger k = 0; k < count; k++) {
+        if (strcmp(s, list[k]) == 0) return YES;
+    }
+    return NO;
+}
+
+static BOOL _MDSynIsWordChar(unichar c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
+                                       NSString *line,
+                                       UIFont *font,
+                                       UIColor *baseColor)
+{
+    if (!line) return;
+    NSUInteger len = [line length];
+    NSUInteger i = 0;
+    NSMutableString *plain = [NSMutableString string];
+    UIColor *plainColor = baseColor;
+
+    #define FLUSH_PLAIN() do { \
+        if ([plain length] > 0) { \
+            AppendAttrString(out, plain, font, plainColor, nil, 0, 0); \
+            [plain setString:@""]; \
+        } \
+    } while (0)
+
+    while (i < len) {
+        unichar c = [line characterAtIndex:i];
+
+        // 行注释 // 或 #（# 仅当行首/空白后）
+        if (c == '/' && i + 1 < len && [line characterAtIndex:i+1] == '/') {
+            FLUSH_PLAIN();
+            AppendAttrString(out, [line substringFromIndex:i], font,
+                             [iOS6Theme syntaxCommentColor], nil, 0, 0);
+            break;
+        }
+        if (c == '#' && (i == 0 || [line characterAtIndex:i-1] == ' ')) {
+            FLUSH_PLAIN();
+            AppendAttrString(out, [line substringFromIndex:i], font,
+                             [iOS6Theme syntaxCommentColor], nil, 0, 0);
+            break;
+        }
+        // 块注释 /* ... */
+        if (c == '/' && i + 1 < len && [line characterAtIndex:i+1] == '*') {
+            FLUSH_PLAIN();
+            NSRange end = [line rangeOfString:@"*/"
+                                      options:0
+                                        range:NSMakeRange(i + 2, len - (i + 2))];
+            NSUInteger stop = (end.location != NSNotFound) ? end.location + 2 : len;
+            AppendAttrString(out, [line substringWithRange:NSMakeRange(i, stop - i)],
+                             font, [iOS6Theme syntaxCommentColor], nil, 0, 0);
+            i = stop;
+            continue;
+        }
+        // 字符串 " ' `
+        if (c == '"' || c == '\'' || c == '`') {
+            FLUSH_PLAIN();
+            NSUInteger start = i;
+            unichar quote = c;
+            i++;
+            while (i < len) {
+                unichar d = [line characterAtIndex:i];
+                if (d == '\\' && i + 1 < len) { i += 2; continue; }
+                i++;
+                if (d == quote) break;
+            }
+            AppendAttrString(out, [line substringWithRange:NSMakeRange(start, i - start)],
+                             font, [iOS6Theme syntaxStringColor], nil, 0, 0);
+            continue;
+        }
+        // 数字
+        if (c >= '0' && c <= '9') {
+            FLUSH_PLAIN();
+            NSUInteger start = i;
+            while (i < len) {
+                unichar d = [line characterAtIndex:i];
+                if ((d >= '0' && d <= '9') || d == '.' || d == 'x' || d == 'X' ||
+                    (d >= 'a' && d <= 'f') || (d >= 'A' && d <= 'F')) i++;
+                else break;
+            }
+            AppendAttrString(out, [line substringWithRange:NSMakeRange(start, i - start)],
+                             font, [iOS6Theme syntaxNumberColor], nil, 0, 0);
+            continue;
+        }
+        // 标识符（关键字 / 类型）
+        if (_MDSynIsWordChar(c) && !(c >= '0' && c <= '9')) {
+            NSUInteger start = i;
+            while (i < len && _MDSynIsWordChar([line characterAtIndex:i])) i++;
+            NSString *word = [line substringWithRange:NSMakeRange(start, i - start)];
+            UIColor *wordColor = nil;
+            if (_MDSynInList(word, kSynKeywords,
+                             sizeof(kSynKeywords)/sizeof(kSynKeywords[0]))) {
+                wordColor = [iOS6Theme syntaxKeyColor];
+            } else if (_MDSynInList(word, kSynTypes,
+                                    sizeof(kSynTypes)/sizeof(kSynTypes[0]))) {
+                wordColor = [iOS6Theme syntaxTypeColor];
+            }
+            if (wordColor) {
+                FLUSH_PLAIN();
+                AppendAttrString(out, word, font, wordColor, nil, 0, 0);
+            } else {
+                [plain appendString:word];
+            }
+            continue;
+        }
+        // 普通字符累积
+        [plain appendFormat:@"%C", c];
+        i++;
+    }
+    FLUSH_PLAIN();
+    #undef FLUSH_PLAIN
 }
 
 @implementation MarkdownParser
@@ -346,12 +488,13 @@ static void AppendAttrString(NSMutableAttributedString *out,
             if (body.length > 0 && [body characterAtIndex:0] == ' ') {
                 body = [body substringFromIndex:1];
             }
-            // Render: ▎ (colored bar) + body in secondary color.
-            UIColor *barColor = [iOS6Theme tintColor];
-            UIColor *quoteColor = [iOS6Theme secondaryTextColor];
-            AppendAttrString(out, @"▎ ", baseFont, barColor, nil, 0, 0);
-            AppendAttrString(out, body, baseFont, quoteColor, nil, 0, 0);
-            AppendAttrString(out, @"\n", baseFont, quoteColor, nil, 0, 0);
+            // v261202: 概念稿引用 —— 强调色竖条 + 淡底色块 + 次要文字
+            UIColor *barColor = [iOS6Theme quoteBarColor];
+            UIColor *quoteColor = [iOS6Theme chatTextSubColor];
+            UIColor *quoteBG = [iOS6Theme quoteBackgroundColor];
+            AppendAttrString(out, @"▎ ", baseFont, barColor, quoteBG, 0, 0);
+            AppendAttrString(out, body, baseFont, quoteColor, quoteBG, 0, 0);
+            AppendAttrString(out, @"\n", baseFont, quoteColor, quoteBG, 0, 0);
             i++;
             continue;
         }
@@ -616,7 +759,8 @@ static void AppendAttrString(NSMutableAttributedString *out,
                     AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
                     [buf setString:@""];
                 }
-                AppendAttrString(out, content, bold, [iOS6Theme textColor], nil, 0, 0);
+                // v261202: 概念稿 .md strong 用 accent-deep
+                AppendAttrString(out, content, bold, [iOS6Theme accentDeepColor], nil, 0, 0);
                 i = close.location + 2;
                 continue;
             }
@@ -653,7 +797,8 @@ static void AppendAttrString(NSMutableAttributedString *out,
                     AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
                     [buf setString:@""];
                 }
-                AppendAttrString(out, content, bold, [iOS6Theme textColor], nil, 0, 0);
+                // v261202: 概念稿 .md strong 用 accent-deep
+                AppendAttrString(out, content, bold, [iOS6Theme accentDeepColor], nil, 0, 0);
                 i = close.location + 2;
                 continue;
             }
@@ -736,8 +881,9 @@ static void AppendAttrString(NSMutableAttributedString *out,
                     AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
                     [buf setString:@""];
                 }
+                // v261202: 行内代码 chip —— accent 色，概念稿 .inline-code
                 AppendAttrString(out, content, mono,
-                                 [iOS6Theme textColor],
+                                 [iOS6Theme accentDeepColor],
                                  [iOS6Theme inlineCodeBackgroundColor], 0, 0);
                 i = close.location + 1;
                 continue;
@@ -924,20 +1070,25 @@ static void AppendAttrString(NSMutableAttributedString *out,
 + (void)_appendHeading:(NSString *)title level:(NSInteger)level
                     to:(NSMutableAttributedString *)out baseFont:(UIFont *)baseFont
 {
-    // Font sizes per heading level (relative to baseFont).
-    CGFloat pt = baseFont.pointSize;
+    // v261202: 接入 type scale + 语义色。概念稿 h1=21 带下划线、h2=16、
+    // h3=14 accent 色。缩放由 typeH* 内部处理（跟随字体大小设置）。
+    CGFloat pt;
+    UIColor *color;
+    NSInteger underline = 0;
     switch (level) {
-        case 1: pt += 8; break;
-        case 2: pt += 6; break;
-        case 3: pt += 4; break;
-        case 4: pt += 2; break;
-        case 5: pt += 0; break;
-        case 6: pt -= 1; break;
-        default: break;
+        case 1: pt = [iOS6Theme typeH1]; color = [iOS6Theme chatTextColor]; underline = 1; break;
+        case 2: pt = [iOS6Theme typeH2]; color = [iOS6Theme chatTextColor]; break;
+        case 3: pt = [iOS6Theme typeH3]; color = [iOS6Theme accentDeepColor]; break;
+        case 4: pt = [iOS6Theme typeBody] + 1; color = [iOS6Theme accentDeepColor]; break;
+        case 5: pt = [iOS6Theme typeBody]; color = [iOS6Theme chatTextColor]; break;
+        case 6: pt = [iOS6Theme typeBody] - 1; color = [iOS6Theme chatTextColor]; break;
+        default: pt = [iOS6Theme typeBody]; color = [iOS6Theme chatTextColor]; break;
     }
     UIFont *hFont = [UIFont boldSystemFontOfSize:pt];
-    AppendAttrString(out, title, hFont, [iOS6Theme textColor], nil, 0, 0);
-    AppendAttrString(out, @"\n", baseFont, [iOS6Theme textColor], nil, 0, 0);
+    // v261202: 不用字符画竖条（用户反对字符代替 UI）—— h2 直接用强调色表达层级
+    if (level == 2) color = [iOS6Theme accentDeepColor];
+    AppendAttrString(out, title, hFont, color, nil, underline, 0);
+    AppendAttrString(out, @"\n", baseFont, color, nil, 0, 0);
 }
 
 + (void)_appendToolStatus:(NSArray *)lines
@@ -967,22 +1118,45 @@ static void AppendAttrString(NSMutableAttributedString *out,
         AppendAttrString(out, marker, baseFont, [UIColor clearColor], nil, 0, 0);
         AppendAttrString(out, @"\n", baseFont, [iOS6Theme textColor], nil, 0, 0);
     } else {
-        // v261103-39: tool 块轻量化 — DS 批评"沉重墓碑"
-        // v261103-42: 进一步降色 — 用户说"混一起"
-        // v261103-46: 再降色 + 加前缀 "· " 让视觉上明显是"旁白"
-        //   深色模式 #7A7A88，浅色模式 #999999（比 secondaryTextColor 更灰）
-        //   v261103-55: 深色提亮 0.35→0.48（原来太暗和背景分不清）
+        // v261202: 概念稿「工具调用卡」重绘 —— 金属图标 + accent 等宽工具名
+        // + 状态灯。仍保持 attributed string 单行渲染（不改行数 → 高度测量同步）。
+        // 内容行形如：web_search("...") / ✓ done / web_search · 调用中
         NSString *body = [contentLines componentsJoinedByString:@" · "];
         if (body.length == 0) return;
-        UIFont *toolFont = [UIFont italicSystemFontOfSize:baseFont.pointSize - 1] ?: baseFont;
-        UIColor *fg = [iOS6Theme isDarkMode]
-            ? [UIColor colorWithWhite:0.55 alpha:1.0]   // #8C8C8C 深色模式（v261113 提亮）
-            : [UIColor colorWithWhite:0.6 alpha:1.0];   // #999999 浅色模式
-        AppendAttrString(out, @"\n", toolFont, fg, nil, 0, 0);
-        AppendAttrString(out, @"· ", toolFont, fg, nil, 0, 0);  // v261103-46: 前缀
-        AppendAttrString(out, body, toolFont, fg, nil, 0, 0);
-        AppendAttrString(out, @"\n", toolFont, fg, nil, 0, 0);
-        AppendAttrString(out, @"\n", toolFont, fg, nil, 0, 0);
+        UIFont *mono = [UIFont fontWithName:@"Courier" size:[iOS6Theme typeCaption]] ?: baseFont;
+        UIFont *monoBold = [UIFont boldSystemFontOfSize:[iOS6Theme typeCaption]];
+        UIColor *cardBG = [iOS6Theme toolCardBgColor];
+        UIColor *accent = [iOS6Theme accentDeepColor];
+        UIColor *sub = [iOS6Theme chatTextSubColor];
+        UIColor *okGreen = [iOS6Theme syntaxStringColor];
+
+        // 拆出工具名（取 '(' 之前 / 首个空格之前）
+        NSString *toolName = body;
+        NSUInteger cut = [body rangeOfString:@"("].location;
+        if (cut == NSNotFound) cut = [body rangeOfString:@" "].location;
+        if (cut != NSNotFound && cut > 0) toolName = [body substringToIndex:cut];
+        NSString *args = (cut != NSNotFound && cut < body.length)
+            ? [body substringFromIndex:cut] : @"";
+
+        // 状态：正文含 done/✓/完成 → 绿色短标签；否则 accent 色"调用中"
+        BOOL done = ([body rangeOfString:@"done"].location != NSNotFound ||
+                     [body rangeOfString:@"✓"].location != NSNotFound ||
+                     [body rangeOfString:@"完成"].location != NSNotFound);
+        UIColor *statusColor = done ? okGreen : accent;
+        NSString *statusText = done ? @"done" : @"calling";
+
+        AppendAttrString(out, @"\n", mono, sub, nil, 0, 0);
+        // 卡片底：整行铺底色（纯色块，不用字符画边框）
+        AppendAttrString(out, @" ", mono, sub, cardBG, 0, 0);
+        AppendAttrString(out, toolName, monoBold, accent, cardBG, 0, 0);  // 等宽工具名
+        if (args.length > 0) {
+            AppendAttrString(out, args, mono, sub, cardBG, 0, 0);
+        }
+        AppendAttrString(out, @"  ", mono, sub, cardBG, 0, 0);
+        AppendAttrString(out, statusText, mono, statusColor, cardBG, 0, 0); // 状态标签
+        AppendAttrString(out, @" ", mono, sub, cardBG, 0, 0);
+        AppendAttrString(out, @"\n", mono, sub, nil, 0, 0);
+        AppendAttrString(out, @"\n", mono, sub, nil, 0, 0);
     }
 }
 
@@ -990,22 +1164,31 @@ static void AppendAttrString(NSMutableAttributedString *out,
                        to:(NSMutableAttributedString *)out
                  baseFont:(UIFont *)baseFont
 {
-    UIFont *mono = [UIFont fontWithName:@"Courier" size:baseFont.pointSize - 1] ?: baseFont;
-    UIColor *codeBG = [iOS6Theme codeBackgroundColor];
-    UIColor *codeFG = [iOS6Theme textColor];
+    // v261202: 概念稿「深色终端」重绘 —— 深底浅字 + 行号 gutter + 语法高亮。
+    // 刻意不用字符画窗口栏/三色灯/分隔线：用户明确反对"用字符代替 UI，会污染"，
+    // 且几何 Unicode 在 iOS5 会渲染成豆腐块。真正的视觉提升来自配色与高亮，
+    // 纯排版不改字符结构 → heightForMessage 的 boundingRect 计算天然同步。
+    UIFont *mono = [UIFont fontWithName:@"Courier" size:[iOS6Theme typeMono]] ?: baseFont;
+    UIColor *codeBG  = [iOS6Theme codeTerminalBgColor];
+    UIColor *codeFG  = [iOS6Theme codeTerminalTextColor];
+    UIColor *gutter  = [iOS6Theme codeTerminalGutterColor];
 
-    // v261130: 代码块「内嵌凹槽面板」—— 冷青灰底 + 上下各一行 padding，
-    // 让代码区读起来像嵌在玻璃气泡里的凹槽，而不是一条条淡塑料灰带。
-    // 仍保持 copy-clean（无 │ 前缀、无 ASCII 边框），只是多了两行带底色的
-    // 空格 padding，复制出来无副作用。
-    AppendAttrString(out, @"\n", mono, codeFG, nil, 0, 0);        // 面板上方分隔
-    AppendAttrString(out, @" \n", mono, codeFG, codeBG, 0, 0);    // 顶部内边距
+    // 上方分隔（不带上色，避免深色块和正文黏在一起）
+    AppendAttrString(out, @"\n", mono, codeFG, nil, 0, 0);
+
+    // ── 代码体：行号 gutter + 语法高亮 ────────────────
+    NSUInteger lineNo = 1;
     for (NSString *line in lines) {
-        AppendAttrString(out, line.length > 0 ? line : @" ", mono, codeFG, codeBG, 0, 0);
+        // 行号（纯数字 + 空格，不引入几何字符）
+        NSString *ln = [NSString stringWithFormat:@"%2lu  ", (unsigned long)lineNo++];
+        AppendAttrString(out, ln, mono, gutter, codeBG, 0, 0);
+        NSString *body = (line.length > 0) ? line : @" ";
+        AppendHighlightedCodeLine(out, body, mono, codeFG);
         AppendAttrString(out, @"\n", mono, codeFG, codeBG, 0, 0);
     }
-    AppendAttrString(out, @" \n", mono, codeFG, codeBG, 0, 0);    // 底部内边距
-    AppendAttrString(out, @"\n", mono, codeFG, nil, 0, 0);        // 面板下方分隔
+
+    // 下方分隔
+    AppendAttrString(out, @"\n", mono, codeFG, nil, 0, 0);
 }
 
 + (void)_appendMathBlock:(NSArray *)lines
@@ -1028,13 +1211,13 @@ static void AppendAttrString(NSMutableAttributedString *out,
 + (void)_appendHorizontalRuleTo:(NSMutableAttributedString *)out
                          baseFont:(UIFont *)baseFont
 {
-    // v261103-11: no more ──── characters. Use a thin line via
-    // background color on a single space (creates a 1pt tall colored bar).
-    UIColor *lineColor = [iOS6Theme isDarkMode]
-        ? [UIColor colorWithWhite:1.0f alpha:0.15f]
-        : [UIColor colorWithWhite:0.0f alpha:0.10f];
+    // v261202: 细分隔线 —— 用不透明实色的背景空格行。
+    // ① 不用字符画线（用户反对字符代替 UI + iOS5 豆腐块风险）；
+    // ② 旧版用半透明背景色，深色底上被 subpixel 抗锯齿染成彩色虚线（用户图四
+    //    反馈）—— 改用 paperBorder 不透明实色，消除彩边。
+    UIColor *lineColor = [iOS6Theme paperBorderColor];
     AppendAttrString(out, @"\n", baseFont, lineColor, nil, 0, 0);
-    AppendAttrString(out, @" \n", baseFont, lineColor, lineColor, 0, 0);
+    AppendAttrString(out, @"                    ", baseFont, lineColor, lineColor, 0, 0);
     AppendAttrString(out, @"\n", baseFont, lineColor, nil, 0, 0);
 }
 

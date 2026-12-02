@@ -250,4 +250,61 @@ typedef enum {
 + (UIColor *)colorWithHex:(NSString *)hex;       // "#RRGGBB" / "RRGGBB"
 + (NSString *)hexFromColor:(UIColor *)color;
 
+// === v261202: Semantic design tokens (概念稿对齐) ======================
+// 用途：把散落在各文件的硬编码颜色/字号收拢到统一语义层。
+// 全部自动跟随 深浅模式 + 6 套 accent 主题 + 字体缩放。
+// 纯增量 API —— 不改任何既有方法的行为。
+
+// 纸卡 / 聊天面板（AI 回答卡、工具卡底、引用底）
++ (UIColor *)paperTopColor;
++ (UIColor *)paperBottomColor;
++ (UIColor *)paperBorderColor;
++ (UIColor *)chatBackgroundColor;
++ (UIColor *)chatTextColor;
++ (UIColor *)chatTextSubColor;
+
+// 深色终端代码块（无论深浅主题，代码窗都是深底浅字，像概念稿）
++ (UIColor *)codeTerminalBgColor;
++ (UIColor *)codeTerminalHeadColor;
++ (UIColor *)codeTerminalTextColor;
++ (UIColor *)codeTerminalBorderColor;
++ (UIColor *)codeTerminalGutterColor;   // 行号列
++ (UIColor *)codeWindowRedColor;        // 窗口三色灯
++ (UIColor *)codeWindowYellowColor;
++ (UIColor *)codeWindowGreenColor;
+
+// 语法高亮 token（深浅同色，跟随概念稿）
++ (UIColor *)syntaxKeyColor;
++ (UIColor *)syntaxStringColor;
++ (UIColor *)syntaxCommentColor;
++ (UIColor *)syntaxNumberColor;
++ (UIColor *)syntaxTypeColor;
+
+// 引用 / 金属按钮 / 工具卡
++ (UIColor *)quoteBackgroundColor;
++ (UIColor *)quoteBarColor;
++ (UIColor *)metalTopColor;
++ (UIColor *)metalBottomColor;
++ (UIColor *)metalBorderColor;
++ (UIColor *)toolCardBgColor;
++ (UIColor *)toolCardBorderColor;
+
+// accent 的深浅两档（工具名、状态灯、强调文字）
++ (UIColor *)accentDeepColor;
+
+// Type scale（pt，已乘字体缩放）
++ (CGFloat)typeH1;
++ (CGFloat)typeH2;
++ (CGFloat)typeH3;
++ (CGFloat)typeBody;
++ (CGFloat)typeCaption;
++ (CGFloat)typeMono;
+
+// Spacing 基准（pt）
++ (CGFloat)space1;  // 4
++ (CGFloat)space2;  // 8
++ (CGFloat)space3;  // 12
++ (CGFloat)space4;  // 16
++ (CGFloat)space6;  // 22
+
 @end
