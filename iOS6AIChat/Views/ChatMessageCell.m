@@ -1758,7 +1758,26 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         textH = bubbleHeight - yOffset - imagesH - bottomReserve;
         if (textH < 20) textH = 20;
     }
-    _textView.frame = CGRectMake(contentX, yOffset, contentW, textH);
+    // v261202-3 文字垂直定位修复：
+    // 旧实现把 _textView.frame 高度设为"气泡剩余空间"(textH)，而 textH 因
+    // safety(26/30)+insetV 预留比文字实际高 40+pt，文字贴 textView 顶部 →
+    // 视觉"偏上"；有尾巴/图片时预留又变，位置飘忽"偏下"。
+    // 修复：把 frame 贴合文字实际高度(naturalH)并把多余空间平分到上下 →
+    // 文字在气泡内垂直居中。只改 frame.origin.y / frame.size.height，
+    // 不改 textRect/高度测量（测量走独立 boundingRect），零测量风险。
+    // naturalH = 文字实际高 + textContainerInset(上7下7) + 4pt 安全余量，
+    // 确保不裁最后一行；slack<=0 时保持原 frame（宁可偏上也不裁字）。
+    CGFloat textFrameY = yOffset;
+    CGFloat textFrameH = textH;
+    if (!_textView.hidden && hasVisibleText) {
+        CGFloat naturalH = textRect.size.height + 7.0f + 7.0f + 4.0f;
+        CGFloat slack = textH - naturalH;
+        if (slack > 1.0f) {
+            textFrameY = yOffset + floorf(slack / 2.0f);
+            textFrameH = naturalH;
+        }
+    }
+    _textView.frame = CGRectMake(contentX, textFrameY, contentW, textFrameH);
 
     // Images at bottom of bubble.
     if (imgCount > 0) {
@@ -1964,13 +1983,19 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         CGFloat toggleH = 22;
         NSInteger thinkIdx = 0;
         UIFont *baseFont = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
-        while (searchStart < [dispContentForCalc length]) {
-            NSRange thinkRange = [dispContentForCalc rangeOfString:thinkTag
+        // v261202-3 半屏空隙根因：THINK 标记只存在于【渲染串】(renderedStrForCheck)，
+        // 原始 content 里没有。旧实现在 dispContentForCalc(原文) 上找标记 → 永远
+        // NSNotFound → 落"剩余全文"分支，把整段 :::thinking 推理按 15pt 正文算
+        // 进行高；而 layout 把思考折叠成 22pt 卡片 → 行高几百pt / 实画几十pt
+        // = 半屏空白。改为在渲染串上定位标记，与 layout(:822) 同源。
+        NSString *calcStr = renderedStrForCheck;
+        while (searchStart < [calcStr length]) {
+            NSRange thinkRange = [calcStr rangeOfString:thinkTag
                                                            options:0
-                                                             range:NSMakeRange(searchStart, [dispContentForCalc length] - searchStart)];
+                                                             range:NSMakeRange(searchStart, [calcStr length] - searchStart)];
             if (thinkRange.location == NSNotFound) {
                 // v261103-40: 剩余文字段 — 算高度
-                NSString *remaining = [dispContentForCalc substringFromIndex:searchStart];
+                NSString *remaining = [calcStr substringFromIndex:searchStart];
                 if (remaining.length > 0) {
                     // v261103-44: 流式时用 plain text 高度（快速），完成后用 MarkdownParser
                     NSAttributedString *textAttr;
@@ -1992,7 +2017,7 @@ static NSMutableSet *gStreamingMessageIDs = nil;
             }
             // v261103-40: 标记前的文字段 — 算高度
             if (thinkRange.location > searchStart) {
-                NSString *textBefore = [dispContentForCalc substringWithRange:NSMakeRange(searchStart, thinkRange.location - searchStart)];
+                NSString *textBefore = [calcStr substringWithRange:NSMakeRange(searchStart, thinkRange.location - searchStart)];
                 if (textBefore.length > 0) {
                     // v261103-44: 流式时用 plain text 高度（快速）
                     NSAttributedString *textAttr;
@@ -2012,11 +2037,11 @@ static NSMutableSet *gStreamingMessageIDs = nil;
                 }
             }
             NSUInteger endSearchStart = thinkRange.location + thinkRange.length;
-            NSRange endRange = [dispContentForCalc rangeOfString:endTag
+            NSRange endRange = [calcStr rangeOfString:endTag
                                                           options:0
-                                                            range:NSMakeRange(endSearchStart, [dispContentForCalc length] - endSearchStart)];
+                                                            range:NSMakeRange(endSearchStart, [calcStr length] - endSearchStart)];
             if (endRange.location == NSNotFound) break;
-            NSString *thinkContent = [dispContentForCalc substringWithRange:NSMakeRange(endSearchStart, endRange.location - endSearchStart)];
+            NSString *thinkContent = [calcStr substringWithRange:NSMakeRange(endSearchStart, endRange.location - endSearchStart)];
             NSRange sepRange = [thinkContent rangeOfString:thinkSep];
             NSString *thinkText = sepRange.location != NSNotFound ? [thinkContent substringFromIndex:sepRange.location + sepRange.length] : thinkContent;
 
