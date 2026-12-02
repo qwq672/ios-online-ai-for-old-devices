@@ -301,6 +301,14 @@
             [path appendPath:tail];
             [_fillColor setFill];
             [path fill];
+            // v261202-4: 扁平用户气泡也加 0.5pt hairline —— 旧代码只 fill
+            // 不 stroke，浅色 iOS7 下 #D1D1D6 气泡贴 #ECE8E0 背景边界很弱。
+            // 与无尾 AI 卡片的描边规则一致。
+            if (_borderColor) {
+                [_borderColor setStroke];
+                [path setLineWidth:0.5f];
+                [path stroke];
+            }
         } else {
             // AI panel / error card: borderless-looking flat rounded card
             // with a single hairline for edge definition on light surfaces.

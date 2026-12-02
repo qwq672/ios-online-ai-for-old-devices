@@ -95,12 +95,11 @@ static NSString * const kConvFileExtension     = @"conv";
     Conversation *convCopy = [conversation copy];
     dispatch_async(self.saveQueue, ^{
         NSString *tmpPath = [capturedPath stringByAppendingString:@".tmp"];
-        BOOL wrote = NO;
-        @try {
-            wrote = [NSKeyedArchiver archiveRootObject:convCopy toFile:tmpPath];
-        } @catch (NSException *e) {
-            NSLog(@"ConversationStore save failed: %@", e);
-        }
+        // v261202-4: 去掉残留 @try —— cctools-port armv7 的异常表会在函数入口
+        // SIGSEGV（全项目 v261024-19 已 STRIPPED，此处是遗漏）。archiveRootObject
+        // 本身返回 BOOL，直接看返回值即可，无需异常。
+        BOOL wrote = [NSKeyedArchiver archiveRootObject:convCopy toFile:tmpPath];
+        if (!wrote) NSLog(@"ConversationStore save failed (archiveRootObject returned NO)");
         if (wrote) {
             if (rename([tmpPath fileSystemRepresentation],
                        [capturedPath fileSystemRepresentation]) != 0) {

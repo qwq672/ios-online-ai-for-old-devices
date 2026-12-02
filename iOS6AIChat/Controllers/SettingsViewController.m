@@ -1384,8 +1384,21 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath
                           [NSString stringWithFormat:@"AIAnyWhere_export_%.0f.json",
                            [NSDate timeIntervalSinceReferenceDate]]];
     [jsonData writeToFile:filePath atomically:YES];
-    // 分享
-    UIActivityViewController *avc = [[[UIActivityViewController alloc]
+    // v261202-4: UIActivityViewController 是 iOS6.0 API。iOS5 上直接 alloc
+    // 会返回 nil，presentViewController:nil 抛 NSInvalidArgumentException 崩溃。
+    // 动态取类，缺失时用 UIAlertView 告知文件已落盘，功能降级但不崩。
+    Class avcClass = NSClassFromString(@"UIActivityViewController");
+    if (!avcClass) {
+        UIAlertView *alert = [[[UIAlertView alloc]
+            initWithTitle:@"导出完成"
+            message:[NSString stringWithFormat:@"文件已保存到 Documents/：\n%@\n（iOS 5 不支持系统分享面板，请用文件工具取出）", [filePath lastPathComponent]]
+            delegate:nil
+            cancelButtonTitle:@"好"
+            otherButtonTitles:nil] autorelease];
+        [alert show];
+        return;
+    }
+    UIActivityViewController *avc = [[[avcClass alloc]
         initWithActivityItems:[NSArray arrayWithObjects:
             [NSURL fileURLWithPath:filePath], nil]
         applicationActivities:nil] autorelease];
@@ -1433,14 +1446,12 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath
         if (![b64 isKindOfClass:[NSString class]]) continue;
         NSData *data = [NSData dataFromBase64String:b64];
         if (!data) continue;
-        @try {
-            Conversation *conv = [NSKeyedUnarchiver unarchiveObjectWithData:data];
-            if ([conv isKindOfClass:[Conversation class]]) {
-                [[ConversationStore sharedStore] saveConversation:conv];
-                imported++;
-            }
-        } @catch (NSException *e) {
-            // 跳过损坏的对话
+        // v261202-4: 去掉残留 @try(@catch 是唯一遗漏)，改类型守卫。
+        // NSKeyedUnarchiver 对损坏数据返回 nil，isKindOfClass 校验足矣。
+        Conversation *conv = [NSKeyedUnarchiver unarchiveObjectWithData:data];
+        if ([conv isKindOfClass:[Conversation class]]) {
+            [[ConversationStore sharedStore] saveConversation:conv];
+            imported++;
         }
     }
     UIAlertView *alert = [[[UIAlertView alloc] initWithTitle:nil

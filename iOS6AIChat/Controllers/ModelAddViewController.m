@@ -705,6 +705,13 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
 - (void)alertView:(UIAlertView *)alertView
 clickedButtonAtIndex:(NSInteger)buttonIndex
 {
+    // v261202-4: "搜索中…" alert 的取消按钮此前无处理 —— 用户主动点取消后
+    // _searchCancelled 仍为 NO（只有 alertViewCancel: 系统取消才设置），
+    // 网络返回照样弹出模型选择 sheet。这里补上主动取消分支。
+    if (alertView.tag == 500 && buttonIndex == 0) {
+        _searchCancelled = YES;
+        return;
+    }
     if (alertView.tag == 600 && buttonIndex == 1) {
         UITextField *tf = [alertView textFieldAtIndex:0];
         NSString *mid = [tf.text stringByTrimmingCharactersInSet:
@@ -734,7 +741,10 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
 - (void)textFieldDidEndEditing:(UITextField *)textField
 {
     if (textField.tag == 100) {
-        // BaseURL edited — re-derive template.
+        // v261202-4: 用户手动选了"自定义"模板时不再按 URL 自动推断 —— 旧逻辑
+        // 在收键盘时 _applyTemplate 会重置 _template 并覆盖手填的 BaseURL/
+        // format，用户精心填的配置被静默改写。仅非自定义模板才随 URL 同步。
+        if ([_template isEqualToString:ProviderTemplateCustom]) return;
         NSString *v = [textField.text stringByTrimmingCharactersInSet:
                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSString *inferredTpl = [SettingsViewController templateForBaseURL:v];
@@ -758,7 +768,9 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     [baseURL autorelease];
     [apiKey autorelease];
 
-    if (baseURL.length == 0) baseURL = [[SettingsViewController defaultBaseURLForTemplate:provider] copy];
+    // v261202-4: copy 后配对 autorelease —— 上方 [baseURL autorelease] 针对旧值，
+    // 这个兜底新值此前 +1 从未释放，每次空 BaseURL 测试/搜索泄漏一个字符串。
+    if (baseURL.length == 0) baseURL = [[[SettingsViewController defaultBaseURLForTemplate:provider] copy] autorelease];
     if (baseURL.length == 0) {
         UIAlertView *av = [[[UIAlertView alloc]
             initWithTitle:NSLocalizedString(@"缺少 BaseURL", nil)
@@ -840,7 +852,9 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                           [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"" copy];
     NSString *provider = _template;
     [baseURL autorelease]; [apiKey autorelease];
-    if (baseURL.length == 0) baseURL = [[SettingsViewController defaultBaseURLForTemplate:provider] copy];
+    // v261202-4: copy 后配对 autorelease —— 上方 [baseURL autorelease] 针对旧值，
+    // 这个兜底新值此前 +1 从未释放，每次空 BaseURL 测试/搜索泄漏一个字符串。
+    if (baseURL.length == 0) baseURL = [[[SettingsViewController defaultBaseURLForTemplate:provider] copy] autorelease];
     if (baseURL.length == 0) {
         UIAlertView *av = [[[UIAlertView alloc]
             initWithTitle:NSLocalizedString(@"缺少 BaseURL", nil)

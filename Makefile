@@ -98,7 +98,7 @@ iOS6AIChat_OBJC_FILES = iOS6AIChat/Services/MbedTLSHTTPClient.m
 # -Wno-error=implicit-function-declaration → don't fail on missing prototypes
 # -I flags below: headers are imported by bare name (#import "Foo.h"),
 # so each subdirectory that contains .h files must be on the include path.
-iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fobjc-exceptions \
+iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fno-objc-exceptions \
         -Wno-deprecated -Wno-error=implicit-function-declaration \
         -Wno-error=unused-variable -Wno-unused-variable \
         -std=gnu99 \

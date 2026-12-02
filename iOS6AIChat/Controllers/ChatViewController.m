@@ -252,9 +252,10 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     _tableView.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
                                     UIViewAutoresizingFlexibleHeight);
     _tableView.allowsSelectionDuringEditing = NO;
-    // v261103-21: 底部 contentInset 确保最后一条消息不被遮挡
-    // v261112-3: bottom inset 12→44（防最后一条消息被输入栏遮挡）
-    _tableView.contentInset = UIEdgeInsetsMake(0, 0, 44, 0);
+    // v261202-4: 底部 inset 44→16。tableView.frame 已按 composerH 收缩，
+    // 44pt inset 重复留白 → 多行输入/带图发送后最后一条消息上方明显空隙。
+    // 16pt 保留防圆角遮挡余量，且与 scrollIndicatorInsets(12) 协调。
+    _tableView.contentInset = UIEdgeInsetsMake(0, 0, 16, 0);
     // 顶部也加一点，让第一条消息不紧贴顶部
     _tableView.scrollIndicatorInsets = UIEdgeInsetsMake(0, 0, 12, 0);
     // estimatedRowHeight is iOS 7+; on iOS 6 we just rely on the explicit
@@ -372,6 +373,8 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     // [ChatMessageCell invalidateHeightCache] 若存在则清缓存；这里用 reloadData
     // 让 heightForRowAtIndexPath 按新 bounds 重新计算（iPad 600pt 居中逻辑）。
     [_tableView reloadData];
+    // v261202-4: 旋转后重排空态欢迎语与建议 chip（iPad 横竖屏切换）。
+    [self _relayoutEmptyPlaceholder];
     [self _scrollToBottomAnimated:NO];
 }
 
@@ -415,6 +418,9 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     if (_emptyHintLabel) {
         _emptyHintLabel.textColor = [iOS6Theme secondaryTextColor];
     }
+    // v261202-4: 字号/主题改变后重建空态 chip（字体与拟物背景随主题），
+    // 并重设欢迎语字体 —— 旧代码只改颜色，字号设置里调大后空态仍是旧字号。
+    [self _relayoutEmptyPlaceholder];
 }
 
 - (void)_themeChanged
@@ -649,6 +655,29 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     return presets;
 }
 
+// v261202-4: iPad 旋转 / 字号改变后按当前 bounds 重排空态欢迎语与建议 chip。
+// 旧代码只在 _buildEmptyPlaceholder 里算一次 frame，旋转后 autoresizing 改了
+// 宽度但 y 仍按旧 heights*0.22、chip 宽度按旧 bounds → 位置比例错乱。
+- (void)_relayoutEmptyPlaceholder
+{
+    if (!_emptyPlaceholderView) return;
+    CGRect frame = self.view.bounds;
+    CGFloat labelW = frame.size.width - 32;
+    CGFloat baseY = frame.size.height * 0.22;
+    if (_greetingLine1Label) {
+        _greetingLine1Label.frame = CGRectMake(16, baseY, labelW, 32);
+        _greetingLine1Label.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:22]];
+    }
+    if (_greetingLine2Label) {
+        _greetingLine2Label.frame = CGRectMake(16, baseY + 36, labelW, 24);
+        _greetingLine2Label.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
+    }
+    if (_suggestionScrollView) {
+        _suggestionScrollView.frame = CGRectMake(0, baseY + 80, frame.size.width, 44);
+        [self _populateSuggestionChips];
+    }
+}
+
 - (void)_populateSuggestionChips
 {
     if (!_suggestionScrollView) return;
@@ -844,6 +873,10 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     if (_imageGenInProgress) {
         [[Logger sharedLogger] info:@"CHAT ⊘ image-gen cancelled by user"];
         _imageGenCancelled = YES;
+        // v261202-4: 立即复位发送按钮 —— 后台生图最长 240s 才回调 cleanup，
+        // 旧逻辑点停止后"停止"形态会卡住数分钟且无法再发消息。幂等复位安全。
+        _composer.isStreaming = NO;
+        [_composer refreshPlusButtonVisuals];
         return;
     }
     if (!_networkService) {
@@ -1078,6 +1111,10 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                 [capturedMsg release];
                 self->_imageGenInProgress = NO;
                 self->_composer.isStreaming = NO;
+                // v261202-4: 所有早退路径统一清空生图消息指针。旧代码只在
+                // 成功/非法格式两处置 nil，取消/superseded 路径残留旧指针，
+                // 让下一次生图的 superseded 判断错乱 → 结果写盘后不刷新气泡。
+                self.imageGenAssistantMessage = nil;
             };
             // USER-CANCELLED (stop button) → discard the result entirely.
             // SUPERSEDED (user switched conversations / new chat while the
@@ -1807,11 +1844,10 @@ didFailForConversationID:(NSString *)conversationID
 {
     _composer.isStreaming = NO;
     [self _hideSearchStatus];
-    // refreshToggleVisuals 未在公开头文件声明 —— 用 performSelector 避免
-    // 编译器「no visible @interface」警告/错误，同时保留既有的视觉刷新行为。
-    if ([_composer respondsToSelector:@selector(refreshToggleVisuals)]) {
-        [_composer performSelector:@selector(refreshToggleVisuals)];
-    }
+    // v261202-4: 旧代码用 respondsToSelector:@selector(refreshToggleVisuals)，
+    // 但该方法早已改名为 refreshPlusButtonVisuals → selector 永远返回 NO，
+    // 输入框的生图蓝底/badge 从不刷新。改为直接调用公开方法。
+    [_composer refreshPlusButtonVisuals];
 }
 
 - (void)_refreshLastRow

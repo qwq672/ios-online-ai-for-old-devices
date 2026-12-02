@@ -44,6 +44,9 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     UIColor *_thinkingBorderUIColor;
     UIColor *_thinkingBgUIColor;
     UIColor *_thinkingSepUIColor;
+    // v261202-4: 缩略图边框宿主 UIColor —— retain 住 CGColor，防止出池后
+    // QuartzCore 对悬空 CGColorRef CFRelease 触发 teardown SIGSEGV。
+    UIColor *_thumbHairlineUIColor;
     UIView *_accentLine;
     UIColor *_accentLineColor;
     // v261103-33: 穿插思考卡片 — 从 content 解析出的 section 数组
@@ -208,6 +211,18 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     maxBubbleWidth = MIN(maxBubbleWidth, [self userBubbleMaxWidthForOuterWidth:outerWidth]);
     CGFloat w = maxBubbleWidth - 2 * 4 - 2 * 10 - 2 * 5;  // = maxBubbleWidth - 38
     if (w < 60) w = 60;
+    return w;
+}
+
+// v261202-4: 生图结果的显示宽度 —— 测量端(_layoutInternal / heightForMessage)
+// 与实际渲染(_generatedImageView.frame)必须同源。旧代码三处各算各的
+// (472 / 592 / 272)，iPad 上图片框与行高严重错配、图片下方 300pt 空白。
+// 统一：内容区内、上限 272pt（与既有渲染值一致），窄屏自适应。
++ (CGFloat)genImageDisplayWidthForOuterWidth:(CGFloat)outerWidth
+{
+    CGFloat contentW = [self contentMaxWidthForOuterWidth:outerWidth];
+    CGFloat w = MIN(contentW - 12.0f, 272.0f);
+    if (w < 120) w = MAX(120, outerWidth - 40);
     return w;
 }
 
@@ -859,8 +874,11 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         // v261103-53: 圆角统一 — 卡片 8→10（和思考块/缩略图一致）
         cardView.layer.cornerRadius = 10.0f;
         cardView.layer.borderWidth = 1.0f;
-        // 保留 borderColor 的 UIColor
-        UIColor *borderColor = [[iOS6Theme thinkingBorderColor] retain];
+        // v261202-4: 去掉多余的 retain —— borderColor 随即存入下方 sec 字典
+        // （字典会 retain 一次），旧代码手动 retain +1 从未配平，每次流式解析
+        // 泄漏一个 UIColor。layer.borderColor 自身 CFRetain CGColorRef，字典
+        // 持有 UIColor 到 dealloc，足够保活，无需额外 retain。
+        UIColor *borderColor = [iOS6Theme thinkingBorderColor];
         cardView.layer.borderColor = [borderColor CGColor];
         cardView.clipsToBounds = YES;
 
@@ -1365,6 +1383,11 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         self.renderedAttr = [withImages autorelease];
 
         // v261103-52: 缩略图 80→90，cornerRadius 6→10，加边框
+        // v261202-4: retain 边框宿主色，循环外取一次 CGColor，避免每张图
+        // 都拿 autoreleased UIColor 的悬空 CGColorRef。
+        [_thumbHairlineUIColor release];
+        _thumbHairlineUIColor = [[iOS6Theme hairlineColor] retain];
+        CGColorRef thumbHairlineCG = [_thumbHairlineUIColor CGColor];
         CGFloat imgW = 90, imgH = 90;
         NSUInteger imgCount = MIN([message.images count], 3);
         for (NSUInteger i = 0; i < imgCount; i++) {
@@ -1374,7 +1397,7 @@ static NSMutableSet *gStreamingMessageIDs = nil;
             iv.clipsToBounds = YES;
             iv.layer.cornerRadius = 10.0f;
             iv.layer.borderWidth = 1.0f;
-            iv.layer.borderColor = [[iOS6Theme hairlineColor] CGColor];
+            iv.layer.borderColor = thumbHairlineCG;
             iv.backgroundColor = [iOS6Theme codeBackgroundColor];  // placeholder bg
             iv.tag = 9000 + (NSInteger)i;
             [_bubble addSubview:iv];
@@ -1552,7 +1575,8 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     CGFloat genImgH = 0;
     BOOL isGenImage = [_message isImageGenResult];
     if (isGenImage) {
-        CGFloat gimgW = maxBubbleWidth - 8;
+        // v261202-4: 与渲染 frame、heightForMessage 同源，修 iPad 图片框错配。
+        CGFloat gimgW = [ChatMessageCell genImageDisplayWidthForOuterWidth:self.bounds.size.width];
         genImgH = gimgW;
         UIImage *gimg = _generatedImageView.image;
         if (gimg && gimg.size.width > 0 && gimg.size.height > 0) {
@@ -1576,7 +1600,11 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     // v261112: bubbleHeight 用共享核心计算，但在 inlineSectionsH 之后（下方）
     CGFloat bubbleWidth;
     if (!useBubble) {
-        bubbleWidth = self.bounds.size.width;  // AI: full width
+        // v261202-4: AI 面板宽度改用居中内容区宽度（iPad 600 / iPhone 全宽），
+        // 旧代码用 self.bounds.size.width 全宽：iPad 上 bubbleX=contentOriginX
+        // (竖84/横212) 加上全宽 → 右侧溢出屏幕被裁；同时 contentW=全宽-12 与
+        // 按 availTextWidth(~570) 测量的文字不匹配 → 右侧半屏空隙（用户抱怨）。
+        bubbleWidth = [ChatMessageCell contentMaxWidthForOuterWidth:self.bounds.size.width];
     } else if (isGenImage) {
         bubbleWidth = maxBubbleWidth;
     } else if (thinkingLive) {
@@ -1740,7 +1768,9 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     // v261025-8: on 生图 messages the image sits at the top of the bubble
     // and the caption (prompt) flows below it.
     if (isGenImage) {
-        CGFloat genImgW = isAI ? MIN(contentW, 272) : (bubbleWidth - 8);
+        // v261202-4: 渲染宽度与测量同源（genImageDisplayWidthForOuterWidth），
+        // 旧代码 isAI 分支 MIN(contentW,272)=272 与测量 592 不符。
+        CGFloat genImgW = [ChatMessageCell genImageDisplayWidthForOuterWidth:self.bounds.size.width];
         _generatedImageView.frame = CGRectMake(contentX, yOffset,
                                                 genImgW, genImgH);
         yOffset += genImgH + 6;
@@ -1770,7 +1800,11 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     CGFloat textFrameY = yOffset;
     CGFloat textFrameH = textH;
     if (!_textView.hidden && hasVisibleText) {
-        CGFloat naturalH = textRect.size.height + 7.0f + 7.0f + 4.0f;
+        // v261202-4: 按实际 textContainerInset 取上下内边距 —— 旧代码硬编码
+        // 7+7（用户气泡值），但 AI 面板 inset 是 (4,4,4,4)，多估 6pt → AI 文字
+        // 的垂直居中位置与用户气泡规则不一致（用户抱怨文字偏上/偏下残余）。
+        CGFloat insetV = useBubble ? 7.0f : 4.0f;
+        CGFloat naturalH = textRect.size.height + insetV + insetV + 4.0f;
         CGFloat slack = textH - naturalH;
         if (slack > 1.0f) {
             textFrameY = yOffset + floorf(slack / 2.0f);
@@ -2117,11 +2151,8 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     // === v261025-8: generated-image messages ===
     // v261112-4: 用共享核心计算（和 _layoutInternal 一致，消除 12pt 差异）
     if ([message isImageGenResult]) {
-        CGFloat maxBubbleW = width - 2 * pad;
-        // v261129-UI: 与 _layoutInternal 的 maxBubbleWidth 一致（自适应）
-        maxBubbleW = MIN(maxBubbleW,
-            [ChatMessageCell userBubbleMaxWidthForOuterWidth:width]);
-        CGFloat gimgW = maxBubbleW - 8;
+        // v261202-4: 与 _layoutInternal 渲染/测量同源，修 iPad 行高错配。
+        CGFloat gimgW = [ChatMessageCell genImageDisplayWidthForOuterWidth:width];
         CGFloat genImgH = gimgW;   // square estimate
         CGFloat captionH = textRect.size.height;
         if (captionH < 20) captionH = 20;
@@ -2187,9 +2218,11 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     UIColor *tbBg = _thinkingBgUIColor;
     UIColor *tbBd = _thinkingBorderUIColor;
     UIColor *tbSp = _thinkingSepUIColor;
+    UIColor *thumbHair = _thumbHairlineUIColor;
     _thinkingBgUIColor = nil;
     _thinkingBorderUIColor = nil;
     _thinkingSepUIColor = nil;
+    _thumbHairlineUIColor = nil;
 
     UIView *bubble = _bubble;              _bubble = nil;
     UITextView *tv = _textView;             _textView = nil;
@@ -2249,6 +2282,7 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     [tbBg release];
     [tbBd release];
     [tbSp release];
+    [thumbHair release]; // v261202-4: 缩略图边框宿主色，在 ivs 之后释放
     // v261025-32: accent line + color.
     [_accentLine release]; _accentLine = nil;
     [_accentLineColor release]; _accentLineColor = nil;

@@ -49,7 +49,7 @@ extern NSString *const ComposerViewSendMessageImagesKey;
 - (void)composerToggleStateDidChange:(ComposerView *)composer;
 @end
 
-@interface ComposerView : UIView <UITextViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate>
+@interface ComposerView : UIView <UITextViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIPopoverControllerDelegate>
 
 @property (nonatomic, assign) id<ComposerViewDelegate> delegate;
 @property (nonatomic, retain) UITextView *textView;

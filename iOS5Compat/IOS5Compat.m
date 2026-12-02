@@ -10,6 +10,17 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
+// v261202-4: self-calling swizzle 的正确转发守卫。
+// 旧代码用 IOS5_IsIOS5OrEarlier()(<6.0) 决定是否把 ios5_ selector 转回原生，
+// 但 boundingRect/attributedStringWithAttachment 是 iOS7 API —— 在 iOS6 上
+// 原生方法不存在(orig==NULL)，install 走 class_addMethod，ios5_ 仍指向
+// polyfill 自身；而 iOS6 上 IsIOS5OrEarlier()=NO → 触发自调用 → 无限递归栈溢出。
+// 改为依据「是否与原生实现 exchange 成功」：exchange 成功时 ios5_ 指向原生，
+// 转发安全；仅 addMethod 时 ios5_ 指向自身，必须走 fallback。
+static BOOL gNSStringBoundingRectSwapped   = NO; // NSString  boundingRect:options:attributes:context:
+static BOOL gNSAttributedRectSwapped       = NO; // NSAttributedString boundingRect:options:context:
+static BOOL gNSAttributedAttachmentSwapped = NO; // NSAttributedString +attributedStringWithAttachment:
+
 // ===========================================================================
 // (1) Hard-symbol definitions.
 //     Provide the iOS6/7 attribute-name constants ourselves. On iOS 5 the
@@ -46,13 +57,14 @@ NSString * const NSLinkAttributeName               = @"NSLink";
                          attributes:(NSDictionary *)attributes
                             context:(NSStringDrawingContext *)context
 {
-    if (!IOS5_IsIOS5OrEarlier()) {
-        // Swizzled: call the original implementation.
+    if (gNSStringBoundingRectSwapped) {
+        // Exchange 成功 —— ios5_ selector 指向原生实现，转发安全。
         return [self ios5_boundingRectWithSize:size
                                        options:options
                                     attributes:attributes
                                        context:context];
     }
+    // 未 exchange（iOS5/6 原生无此方法）—— ios5_ 指向本 fallback，禁止自调用。
 
     // ---- iOS 5 fallback -------------------------------------------------
     // Reconstruct a UIFont + line-break mode from the attribute dictionary.
@@ -92,11 +104,12 @@ NSString * const NSLinkAttributeName               = @"NSLink";
                             options:(NSStringDrawingOptions)options
                             context:(NSStringDrawingContext *)context
 {
-    if (!IOS5_IsIOS5OrEarlier()) {
+    if (gNSAttributedRectSwapped) {
         return [self ios5_boundingRectWithSize:size
                                        options:options
                                        context:context];
     }
+    // 未 exchange（iOS5/6）—— ios5_ 指向本 fallback，禁止自调用。
 
     // v261201-6: 空串守卫 —— iOS 5 的 -attributesAtIndex:0 对 length==0 的串
     // 抛 NSRangeException；iOS 6+ 原生 boundingRect 对空串返回 CGRectZero。
@@ -143,9 +156,10 @@ NSString * const NSLinkAttributeName               = @"NSLink";
 @implementation NSAttributedString (IOS5AttachmentCompat)
 + (NSAttributedString *)ios5_attributedStringWithAttachment:(id)attachment
 {
-    if (!IOS5_IsIOS5OrEarlier()) {
+    if (gNSAttributedAttachmentSwapped) {
         return [self ios5_attributedStringWithAttachment:attachment];
     }
+    // 未 exchange（iOS5/6 原生无此类方法）—— ios5_ 指向本 fallback，禁止自调用。
     UIFont *f = [UIFont systemFontOfSize:14.0f];
     NSDictionary *a = [NSDictionary dictionaryWithObject:f forKey:@"NSFont"];
     return [[[NSAttributedString alloc] initWithString:@"[图]" attributes:a] autorelease];
@@ -239,6 +253,7 @@ static void IOS5_NoOpRegisterClassForReuse(id self, SEL _cmd, Class cls, NSStrin
             [NSString class], @selector(ios5_boundingRectWithSize:options:attributes:context:));
         if (orig && repl) {
             method_exchangeImplementations(orig, repl);
+            gNSStringBoundingRectSwapped = YES; // v261202-4
         } else if (!orig && repl) {
             // v261201-6: 修正类型编码 —— 原 "@@:{CGSize=ff}i@@" 把返回类型
             // 误标为 @ (id)、self 误标为 @（应为 :）。armv7 上 CGRect 是 4 个
@@ -259,6 +274,7 @@ static void IOS5_NoOpRegisterClassForReuse(id self, SEL _cmd, Class cls, NSStrin
             [NSAttributedString class], @selector(ios5_boundingRectWithSize:options:context:));
         if (orig && repl) {
             method_exchangeImplementations(orig, repl);
+            gNSAttributedRectSwapped = YES; // v261202-4
         } else if (!orig && repl) {
             // v261201-6: 同上，修正返回类型/self 编码。
             class_addMethod([NSAttributedString class],
@@ -279,6 +295,7 @@ static void IOS5_NoOpRegisterClassForReuse(id self, SEL _cmd, Class cls, NSStrin
             [NSAttributedString class], @selector(ios5_attributedStringWithAttachment:));
         if (orig && repl) {
             method_exchangeImplementations(orig, repl);
+            gNSAttributedAttachmentSwapped = YES; // v261202-4
         } else if (!orig && repl) {
             IMP fallback = method_getImplementation(repl);
             class_addMethod(meta,

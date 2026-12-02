@@ -1946,7 +1946,15 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                                                             error:&err];
                 if (dataURL.length > 0) {
                     // Fire delegate to append image to assistant message.
+                    // v261202-4: 代次校验 —— 工具执行期间点停止/切会话后，
+                    // _streamGeneration 已递增（see :946/:973），旧回调必须丢弃，
+                    // 否则结果追加到错误会话的最后一条助手消息（串台）。
+                    // 与 :2222 的工具重启流校验保持同一模式。
                     dispatch_async(dispatch_get_main_queue(), ^{
+                        if (capturedGeneration != _streamGeneration) {
+                            [[Logger sharedLogger] info:@"NET ⊘ generate_image 结果丢弃（停止/切会话后过期）"];
+                            return;
+                        }
                         if ([self->_delegate respondsToSelector:@selector(networkService:didGenerateImageForConversationID:imageDataURL:)]) {
                             [self->_delegate networkService:self
                       didGenerateImageForConversationID:self->_conversationID

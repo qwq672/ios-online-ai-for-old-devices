@@ -26,6 +26,11 @@ static NSString * const kUDKeySegmentedReasoning = @"composer.segmentedReasoning
 static NSString * const kUDKeyWebSearch   = @"composer.webSearch";
 static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
 
+// v261202-4: "+" 图标缓存按主题分两份 —— 旧代码用单个 static，首次以
+// secondaryTextColor 绘制后永久缓存，切主题后浅灰"+"留在深/浅底上不可见。
+static UIImage *sCachedPlusLight = nil;
+static UIImage *sCachedPlusDark  = nil;
+
 // v261129-7: 待发送图片缩略图条高度（layoutSubviews/textViewDidChange 都会用到）
 #define kThumbStripH 52.0f
 
@@ -45,6 +50,15 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     // pattern — prevents the dangling CGColorRef crash that was happening
     // when imageGen toggled ON and the layer redraw its border.
     UIColor *_imageGenBorderUIColor;
+    // v261202-4: badge 拟物边框/阴影的宿主 UIColor。iOS5/6 上 CALayer 只
+    // 保留 CGColorRef 不 retain UIColor，autoreleased UIColor 出池后 CGColor
+    // 悬空 → teardown 时 QuartzCore CFRelease 崩溃。与 _fieldBorderUIColor
+    // 同源，必须显式 retain 并在 dealloc 中于 badge 之后释放。
+    UIColor *_badgeBorderUIColor;
+    UIColor *_badgeShadowUIColor;
+    // v261202-4: iPad 上 UIImagePickerController(PhotoLibrary) 必须以 popover
+    // 呈现，否则模态呈现会抛异常崩溃。iOS5/6 用 UIPopoverController。
+    UIPopoverController *_imagePopover;
 }
 @end
 
@@ -123,8 +137,11 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
         if (!IsIOS7OrLater()) {
             // iOS 6: 拟物（边框 + 高光阴影）
             _plusBadge.layer.borderWidth = 1.0f;
-            _plusBadge.layer.borderColor = [UIColor colorWithRed:0.6f green:0.1f blue:0.1f alpha:1.0f].CGColor;
-            _plusBadge.layer.shadowColor = [UIColor whiteColor].CGColor;
+            // v261202-4: retain 宿主 UIColor 后再取 CGColor，防止出池悬空崩溃。
+            _badgeBorderUIColor = [[UIColor alloc] initWithRed:0.6f green:0.1f blue:0.1f alpha:1.0f];
+            _plusBadge.layer.borderColor = [_badgeBorderUIColor CGColor];
+            _badgeShadowUIColor = [[UIColor alloc] initWithWhite:1.0f alpha:1.0f];
+            _plusBadge.layer.shadowColor = [_badgeShadowUIColor CGColor];
             _plusBadge.layer.shadowOffset = CGSizeMake(0, -1);
             _plusBadge.layer.shadowRadius = 1.5f;
             _plusBadge.layer.shadowOpacity = 0.5f;
@@ -476,14 +493,23 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     // light blue + placeholder reads "输入生图提示". When OFF, restore.
     BOOL ig = [[self class] imageGenEnabled];
     if (ig) {
+        // v261202-4: 生图背景/边框按主题重建。旧代码背景在 init 里固定浅蓝，
+        // 深色模式下 inputFieldTextColor 是近白 → 白字浅蓝底对比度 ~1.3:1。
+        [_imageGenBgUIColor release];
+        if ([iOS6Theme isDarkMode]) {
+            _imageGenBgUIColor = [[UIColor alloc] initWithRed:0.13f green:0.18f
+                                                        blue:0.28f alpha:1.0f];
+        } else {
+            _imageGenBgUIColor = [[UIColor alloc] initWithRed:0.85f green:0.92f
+                                                        blue:1.0f alpha:1.0f];
+        }
         _textView.backgroundColor = _imageGenBgUIColor;
-        // v261103-4: FIX CRASH — was setting layer.borderColor to an
-        // autoreleased UIColor's CGColor (same dangling-pointer class
-        // as the chip borderColor crash). Retain the UIColor in a
-        // dedicated ivar so the CGColor stays alive.
+        // v261103-4: 保留 borderColor 宿主 UIColor（防 CGColor 悬空），深色收敛亮度。
         [_imageGenBorderUIColor release];
-        _imageGenBorderUIColor = [[UIColor colorWithRed:0.4f green:0.6f
-                                                   blue:0.95f alpha:1.0f] retain];
+        _imageGenBorderUIColor = [[UIColor alloc] initWithRed:([iOS6Theme isDarkMode] ? 0.35f : 0.4f)
+                                                        green:([iOS6Theme isDarkMode] ? 0.50f : 0.6f)
+                                                         blue:([iOS6Theme isDarkMode] ? 0.80f : 0.95f)
+                                                        alpha:1.0f];
         _textView.layer.borderColor = [_imageGenBorderUIColor CGColor];
         if (_textView.text.length == 0) {
             _textView.text = @"";
@@ -499,7 +525,9 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
 // back to two rectangles (vertical + horizontal) drawn with CG.
 - (UIImage *)_plusIconImage
 {
-    static UIImage *cachedPlus = nil;
+    // v261202-4: 按主题选缓存，深浅各一份，切换后各自正确。
+    BOOL dark = [iOS6Theme isDarkMode];
+    UIImage *cachedPlus = dark ? sCachedPlusDark : sCachedPlusLight;
     if (cachedPlus) return cachedPlus;
     CGFloat sz = 16.0f;
     CGFloat scale = [[UIScreen mainScreen] scale];
@@ -518,8 +546,9 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     if (img) {
-        cachedPlus = [img retain];
-        return cachedPlus;
+        if (dark) sCachedPlusDark = [img retain];
+        else sCachedPlusLight = [img retain];
+        return img;
     }
     return nil;
 }
@@ -545,13 +574,42 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
     picker.allowsEditing = NO;
     picker.delegate = self;
-    if (vc) [vc presentViewController:picker animated:YES completion:nil];
+    // v261202-4: iPad 上从 PhotoLibrary 取图必须用 popover 呈现。iOS5/6 上
+    // 直接 presentViewController(modal) 会抛 NSInvalidArgumentException 崩溃。
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+        [_imagePopover release];
+        _imagePopover = [[UIPopoverController alloc] initWithContentViewController:picker];
+        _imagePopover.delegate = self;
+        _imagePopover.popoverContentSize = CGSizeMake(320, 480);
+        // 从加号按钮弹出（若尚未布局则退化为从输入的中心）。
+        UIView *anchor = _plusButton ? _plusButton : self;
+        [_imagePopover presentPopoverFromRect:anchor.bounds inView:anchor
+                      permittedArrowDirections:UIPopoverArrowDirectionAny animated:YES];
+    } else {
+        if (vc) [vc presentViewController:picker animated:YES completion:nil];
+    }
+}
+
+// v261202-4: popover 被用户点外部关闭时，选择器 delegate 不会触发，
+// 这里负责释放 popover，避免其成为僵尸。
+- (void)popoverControllerDidDismissPopover:(UIPopoverController *)popoverController
+{
+    if (popoverController == _imagePopover) {
+        [_imagePopover release];
+        _imagePopover = nil;
+    }
 }
 
 - (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary *)info
 {
     UIImage *image = [info objectForKey:UIImagePickerControllerOriginalImage];
-    [picker dismissViewControllerAnimated:YES completion:nil];
+    // v261202-4: iPad popover 路径关闭 popover（释放交给 delegate）；iPhone
+    // 仍是模态，沿用原 dismiss。
+    if (_imagePopover) {
+        [_imagePopover dismissPopoverAnimated:YES];
+    } else {
+        [picker dismissViewControllerAnimated:YES completion:nil];
+    }
     if (!image || image.size.width <= 0 || image.size.height <= 0) return;
 
     // v261103-16: fix 原图选项无效的 bug。
@@ -722,7 +780,10 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
                 if (imgCount > 0) {
                     _plusBadge.hidden = NO;
                     _plusBadge.text = [NSString stringWithFormat:@"%d", (int)imgCount];
-                    _plusBadge.backgroundColor = [UIColor redColor];
+                    // v261202-4: 与初始化徽标色一致（深红拟物球），旧代码纯红
+                    // [UIColor redColor] 在深浅主题下都突兀且 refresh 不还原。
+                    _plusBadge.backgroundColor = [UIColor colorWithRed:0.85f green:0.15f
+                                                                 blue:0.15f alpha:1.0f];
                 }
             });
         }
@@ -731,7 +792,12 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
 
 - (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker
 {
-    [picker dismissViewControllerAnimated:YES completion:nil];
+    // v261202-4: iPad popover 路径关闭 popover（释放交给 delegate）。
+    if (_imagePopover) {
+        [_imagePopover dismissPopoverAnimated:YES];
+    } else {
+        [picker dismissViewControllerAnimated:YES completion:nil];
+    }
 }
 
 #pragma mark - Send
@@ -887,6 +953,12 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
 - (void)dealloc
 {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    // v261202-4: 先摘掉 popover 的 delegate 再释放，避免其回调用到已半销毁的 self。
+    if (_imagePopover) {
+        _imagePopover.delegate = nil;
+        [_imagePopover release];
+        _imagePopover = nil;
+    }
     [_textView release];
     [_sendButton release];
     [_plusButton release];
@@ -900,6 +972,12 @@ static NSString * const kUDKeyImageGen    = @"composer.imageGen";   // v261025-8
     _imageGenBgUIColor = nil;
     [_imageGenBorderUIColor release];
     _imageGenBorderUIColor = nil;
+    // v261202-4: 先 view 后 color —— _plusBadge 已在上方 release，其 layer
+    // dealloc 对 CGColor 做 CFRelease 时宿主 UIColor 仍然存活。
+    [_badgeBorderUIColor release];
+    _badgeBorderUIColor = nil;
+    [_badgeShadowUIColor release];
+    _badgeShadowUIColor = nil;
     [super dealloc];
 }
 

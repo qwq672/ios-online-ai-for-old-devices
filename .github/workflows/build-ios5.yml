@@ -9,19 +9,11 @@ on:
     branches: [ main ]
     tags: [ 'v*' ]
   workflow_dispatch:
-    inputs:
-      deployment_target:
-        description: 'iOS deployment target'
-        required: false
-        default: '6.0'
-      sdk_version:
-        description: 'SDK version'
-        required: false
-        default: '6.0'
+    # v261202-4: 移除无效的 deployment_target/sdk_version 输入 —— Build 步骤
+    # 从未引用它们，手动改值对产物毫无影响，且默认值 6.0 与必需的 5.0 冲突。
+    # target 固定在 Makefile.ios5 的 TARGET := iphone:clang:7.1:5.0。
 
 env:
-  DEFAULT_DEPLOYMENT: '6.0'
-  DEFAULT_SDK: '6.0'
   FALLBACK_SDK_ARCHIVE_REPO: Alex1s/iPhoneOS6.0.sdk
 
 jobs:
@@ -116,11 +108,11 @@ jobs:
           # mode → system controls render flat on iOS 7.
           # iOS 6 (jailbroken): app installs (jailbreak bypasses version
           # check). IsIOS7OrLater() guards prevent iOS 7+ API calls on iOS 6.
-          # iOS5 validation variant: Makefile.ios5 compiles with TARGET=iphone:clang:7.1:6.0
-          # (SDK 7.1 + deployment 6.0, SAME as main build — preserves iOS7 flat UI
-          # and avoids SDK-header iOS5 downgrade chains). It compiles IOS5Compat.m;
-          # the deployment version is lowered to 5.0 at pack time by
-          # scripts/patch_macho_ios5.py. Do NOT pass TARGET here.
+          # v261202-4: iOS5 validation variant 以 TARGET=iphone:clang:7.1:5.0
+          # 全程编译（SDK 7.1 + deployment 5.0）。SDK 7.1 保留 iOS7 扁平 UI，
+          # deployment 5.0 让 ld64 直接产出 LC_UNIXTHREAD + crt start（只 patch
+          # 版本字段不够，LC_MAIN 会导致 iOS5 启动即闪）。scripts/patch_macho_ios5.py
+          # 仅作幂等兜底确认。Do NOT pass TARGET here.
           echo "Building iOS5 variant with Makefile.ios5"
           make -f Makefile.ios5 clean || true
           make -f Makefile.ios5 package 2>&1 | tail -80 || true
@@ -137,9 +129,10 @@ jobs:
           for icon in Icon.png Icon@2x.png Icon-72.png Icon-72@2x.png lightbulb.png camera.png send.png; do
             [ -f "iOS6AIChat/Resources/Icons/$icon" ] && cp "iOS6AIChat/Resources/Icons/$icon" "$APP/$icon"
           done
-          ldid -S "$APP/iOS6AIChat" 2>/dev/null || true
-          # v261025-31: patch Mach-O LC_VERSION_MIN_MACOSX→IPHONEOS
-          python3 scripts/patch_macho.py "$APP/iOS6AIChat" 2>/dev/null || echo "patch skipped"
+          # v261202-4: patch Mach-O LC_VERSION_MIN_MACOSX→IPHONEOS
+          # 签名必须在所有二进制修改之后 —— ldid -S 会计算覆盖整个 Mach-O 的
+          # CodeDirectory 哈希；若在签名后再改 load command/版本字段，签名立即失效。
+          python3 scripts/patch_macho.py "$APP/iOS6AIChat"
           # iOS5: lower LC_VERSION_MIN version 6.0 -> 5.0 so iOS5 dyld loads it.
           # Compilation itself stays at deployment 6.0 (SDK header compatibility
           # + iOS7 flat UI preserved); only the version field is patched.
@@ -172,14 +165,32 @@ jobs:
                   cur += sz
               has_main = LC_MAIN in cmds
               has_unixthread = LC_UNIXTHREAD in cmds
-              print(f"slice@{off}: LC_MAIN={has_main} LC_UNIXTHREAD={has_unixthread}")
+              # v261202-4: 检查每个 slice 的 minOS 版本必须是 5.0。
+              # 只查 LC_MAIN/LC_UNIXTHREAD 有盲区：若 minOS 字段仍是 6.0，
+              # iOS5 dyld 会拒绝加载，但旧门禁却打印 OK 放行。
+              minos = None
+              c2 = off + hdr
+              for _ in range(ncmds):
+                  cmd, sz = struct.unpack_from('<II', d, c2)
+                  if cmd == 0x24 and sz >= 16:  # LC_VERSION_MIN_IPHONEOS
+                      v, = struct.unpack_from('<I', d, c2 + 8)
+                      minos = (v >> 16, (v >> 8) & 0xFF, v & 0xFF)
+                  elif cmd == 0x32 and sz >= 24:  # LC_BUILD_VERSION
+                      # layout: cmd,cmdsize,platform,minos,.sdk,ntools (minos at +12)
+                      m, = struct.unpack_from('<I', d, c2 + 12)
+                      minos = (m >> 16, (m >> 8) & 0xFF, m & 0xFF)
+                  c2 += sz
+              print(f"slice@{off}: LC_MAIN={has_main} LC_UNIXTHREAD={has_unixthread} minOS={minos}")
               if has_main or not has_unixthread:
                   bad = True
+              if minos is not None and minos[0] != 5:
+                  print(f"FATAL: slice minOS major={minos[0]} != 5 — iOS5 dyld will reject.")
+                  bad = True
           if bad:
-              print("FATAL: binary is NOT iOS5-loadable (LC_MAIN present or LC_UNIXTHREAD missing).")
+              print("FATAL: binary is NOT iOS5-loadable (LC_MAIN present / LC_UNIXTHREAD missing / minOS != 5.0).")
               print("The linker ignored the 5.0 minos override — refusing to pack a crashing IPA.")
               sys.exit(1)
-          print("OK: every slice has LC_UNIXTHREAD and no LC_MAIN — iOS5 dyld can load it.")
+          print("OK: every slice has LC_UNIXTHREAD, no LC_MAIN, and minOS 5.0 — iOS5 dyld can load it.")
           PYEOF
           # v261129-UI: 确保 IPA 声明 Universal (iPhone+iPad)。Theos 的默认
           # plist 处理可能丢弃源 plist 的 UIDeviceFamily，导致 iPad 上以
@@ -208,6 +219,9 @@ jobs:
           except Exception as e:
               print('plist injection skipped:', e)
           PYEOF
+          # v261202-4: 签名必须是最后一步 —— 在所有 Mach-O patch + 门禁校验 +
+          # plist 注入完成后再签，确保 CodeDirectory 哈希覆盖最终字节。
+          ldid -S "$APP/iOS6AIChat" 2>/dev/null || true
           zip -r -X iOS6AIChat-ios5-compat.ipa Payload >/dev/null
       - uses: actions/upload-artifact@v4
         with:

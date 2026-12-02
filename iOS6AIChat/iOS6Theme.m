@@ -337,9 +337,10 @@ static NSString * const kTokToolBorderD    = @"#3A414B";
 + (UIColor *)assistantPanelColor
 {
     if (!IsIOS7OrLater()) return [self bubbleAssistantColor];
-    // iOS 7+: flat card — white on the #EDEDED backdrop (dark: raised grey
-    // on #070707), edge defined by a single hairline, no shadow.
-    return [self _colorLight:@"#FFFFFF" dark:@"#1C1C1E"];
+    // v261202-4: 深色面板改用 paperTop token (#282E37)，与聊天背景 (#1C2027)
+    // 有可辨明度差。旧值 #1C1C1E 与背景 #1C2027 色差 <10/255，深色 iOS7 上
+    // AI 回答像"没有卡片"。浅色白卡 (#FFFFFF) 与暖灰背景 (#ECE8E0) 对比足够。
+    return [self _colorLight:@"#FFFFFF" dark:kTokPaperTopDark];
 }
 + (UIColor *)textColor             { return [self _colorLight:kHexLightText           dark:kHexDarkText]; }
 + (UIColor *)secondaryTextColor    { return [self _colorLight:kHexLightTextSecondary   dark:kHexDarkTextSecondary]; }
@@ -395,11 +396,21 @@ static NSString * const kTokToolBorderD    = @"#3A414B";
     iOS6ThemeAccentColor idx = [self accentColorIndex];
     if (idx < 0 || idx > iOS6ThemeColorTeal) idx = iOS6ThemeColorBlue;
     BOOL dark = [self isDarkMode];
-    if (deep) {
-        // 深一档：浅色模式用 light 值本身（已够饱和），深色模式用 dark 亮值
-        return [self colorWithHex:dark ? kAccentDark[idx] : kAccentLight[idx]];
+    NSString *hex = dark ? kAccentDark[idx] : kAccentLight[idx];
+    UIColor *base = [self colorWithHex:hex];
+    if (!deep) return base; // quoteBar / 普通强调色
+    // v261202-4: 旧代码 deep=YES 与非 deep 返回完全相同的色 → 思考标题、
+    // 工具名、强调文字与引用 rail 毫无层次。深一档：浅色模式按 0.72 加深、
+    // 深色模式按 1.15 提亮（clamp 到 1.0），与 base 形成可辨的明度差。
+    CGFloat r = 0, g = 0, b = 0, a = 1;
+    if ([base respondsToSelector:@selector(getRed:green:blue:alpha:)]) {
+        [base getRed:&r green:&g blue:&b alpha:&a];
+    } else {
+        return base; // iOS5 上 getRed:... 不可用，退化为 base（仍可用）
     }
-    return [self colorWithHex:dark ? kAccentDark[idx] : kAccentLight[idx]];
+    CGFloat k = dark ? 1.15f : 0.72f;
+    r = MIN(1.0f, r * k); g = MIN(1.0f, g * k); b = MIN(1.0f, b * k);
+    return [UIColor colorWithRed:r green:g blue:b alpha:a];
 }
 
 // Type scale —— 概念稿 h1 21 / h2 16 / h3 14 / body 13.5 / caption 10.5 / mono 12

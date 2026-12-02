@@ -369,7 +369,9 @@ enum {
         UISwitch *sw = [[[UISwitch alloc] initWithFrame:CGRectZero] autorelease];
         [sw setOn:on animated:NO];
         sw.tag = tag;
-        sw.enabled = !(indexPath.row < 2 && ig);
+        // v261202-4: 文字已按 row<3 灰显（深度思考/分段推理/联网搜索），
+        // 但旧代码开关只禁用 row<2 → row2 联网搜索"看着禁用其实可点"。
+        sw.enabled = !(indexPath.row < 3 && ig);
         [sw addTarget:self action:@selector(_toggleChanged:)
           forControlEvents:UIControlEventValueChanged];
         sw.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;

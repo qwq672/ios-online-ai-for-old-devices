@@ -761,6 +761,12 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
 - (void)alertView:(UIAlertView *)alertView
 clickedButtonAtIndex:(NSInteger)buttonIndex
 {
+    // v261202-4: "搜索中…" alert 主动点取消此前无处理（只有系统取消
+    // alertViewCancel: 才设 _searchCancelled），网络返回仍弹 sheet。补上。
+    if (alertView.tag == 500 && buttonIndex == 0) {
+        _searchCancelled = YES;
+        return;
+    }
     if (alertView.tag == 600 && buttonIndex == 1) {
         // Add model manually.
         UITextField *tf = [alertView textFieldAtIndex:0];
@@ -1088,7 +1094,8 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                           [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"" copy];
     NSString *provider = [_entry objectForKey:@"template"];
     [baseURL autorelease]; [apiKey autorelease];
-    if (baseURL.length == 0) baseURL = [[SettingsViewController defaultBaseURLForTemplate:provider] copy];
+    // v261202-4: 配对 autorelease（上方 autorelease 针对旧值），修兜底泄漏。
+    if (baseURL.length == 0) baseURL = [[[SettingsViewController defaultBaseURLForTemplate:provider] copy] autorelease];
     if (baseURL.length == 0) {
         UIAlertView *av = [[[UIAlertView alloc]
             initWithTitle:NSLocalizedString(@"缺少 BaseURL", nil)

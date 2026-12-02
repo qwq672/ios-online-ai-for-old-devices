@@ -22,3 +22,6 @@ __MACOSX/
 *~
 .vscode/
 .idea/
+
+__pycache__/
+*.pyc
