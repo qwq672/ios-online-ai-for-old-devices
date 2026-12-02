@@ -1872,9 +1872,14 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     // 只往 message.images 追加图片，content/thinking 长度不变，旧 key 会命中
     // "无图"的缓存高度，但 cell 实际布局为图片多留 90pt → 图片被下一行覆盖。
     NSUInteger imagesCount = message.images ? [message.images count] : 0;
-    NSString *cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%lu_%ld_%lu_%lu_%@",
+    // v261202-2: key 加内容 hash —— 旧 key 只用 length，等长改文（如编辑、
+    // 变体切换后字数恰好相同）会命中错误高度，导致文字被裁/留白。hash 让
+    // 内容真正参与 key。长度仍保留（hash 碰撞 + 长度双保险）。
+    NSUInteger contentHash = message.content ? [message.content hash] : 0;
+    NSString *cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%lu_%lu_%ld_%lu_%lu_%@",
                           message.messageID, (double)width,
                           (unsigned long)message.content.length,
+                          (unsigned long)contentHash,
                           (unsigned long)message.thinking.length,
                           (long)message.currentVariantIndex,
                           (unsigned long)imagesCount,

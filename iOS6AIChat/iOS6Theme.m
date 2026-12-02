@@ -1076,10 +1076,13 @@ static const uint8_t kNoiseCells[24] = {
 // #0A0A0A for less eye strain at night.
 + (UIColor *)chatBackgroundPatternColor
 {
-    // Solid flat color — both iOS 6 and iOS 7.
-    return [self isDarkMode]
-        ? [UIColor colorWithRed:0.027f green:0.027f blue:0.027f alpha:1.0f]   // #070707
-        : [UIColor colorWithWhite:0.93f alpha:1.0f];                            // #EDEDED
+    // v261202-2: 接入语义 token（聊天背景"台面化"）——
+    // 旧实现硬编码 #070707（近黑）/#EDEDED，导致 v261202 新增的
+    // chatBackgroundColor token（暖灰台面 #ECE8E0 / 哑光深台面 #1C2027）
+    // 根本没被用上（token 覆盖了但没接线）。而且 #070707 过黑会放大
+    // 气泡边框对比，让刚修的深色边框问题更明显。
+    // 现在深浅都用语义台面色，iOS6/7 一致（纯色无纹理，符合扁平分支）。
+    return [self chatBackgroundColor];
 }
 
 // --- Pre-rendered stretchable chat bubble -------------------------------
@@ -1131,12 +1134,15 @@ static const uint8_t kNoiseCells[24] = {
         topHex    = dark ? @"#3C6258" : @"#A6CFC3";
         midHex    = dark ? @"#315349" : @"#8CBBAC";
         botHex    = dark ? @"#27433B" : @"#70A292";
-        borderHex = dark ? @"#497266" : @"#618E7F";
+        // v261202-2: 深色外边框降对比——#497266 比底色 #315349 亮太多，
+        // 在深色下成第二条亮线。压到接近底色的 #3C5F55，退成若隐若现勾边。
+        borderHex = dark ? @"#3C5F55" : @"#618E7F";
     } else {
         topHex    = dark ? @"#343437" : @"#FAFAFC";
         midHex    = dark ? @"#2D2D30" : @"#F1F1F5";
         botHex    = dark ? @"#232325" : @"#E6E6EB";
-        borderHex = dark ? @"#3A3A3C" : @"#D8D8DC";
+        // v261202-2: 同用户气泡，深色 AI 外边框 #3A3A3C→#333336 降对比。
+        borderHex = dark ? @"#333336" : @"#D8D8DC";
     }
 
     // Build body+tail path (same construction as the legacy drawRect).
@@ -1281,13 +1287,23 @@ static const uint8_t kNoiseCells[24] = {
                 CGColorSpaceRelease(ps);
             }
         }
-        // (c) 内边缘光环 rim：白色粗描边被 clip 裁成内侧一圈，做出玻璃厚度。
+        // (c) 内边缘光环 rim：描边被 clip 裁成内侧一圈，做出玻璃厚度。
+        // v261202-2: 深色模式不再用白色 rim —— 白光环叠在深底上对比爆表，
+        // 看起来像一圈"粗且丑的浅色边框"（用户反馈）。深色改用与气泡同色系
+        // 的冷色微光 + 更低 alpha + 更细线宽，模拟"深色玻璃的弱冷光"；
+        // 浅色分支维持原白 rim 不变（浅底上白 rim 对比低，本就自然）。
         {
-            // v261201-5: rim 浅色 0.30→0.22 / 线宽 5→3，避免白色内圈过宽
-            // 导致的气泡"膨胀塑料感"，玻璃厚度更克制。
-            CGFloat rimA = dark ? 0.18f : 0.22f;
-            CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0f alpha:rimA].CGColor);
-            CGContextSetLineWidth(ctx, 3.0f);
+            if (dark) {
+                UIColor *coolRim = isUser
+                    ? [UIColor colorWithRed:0.62f green:0.82f blue:0.76f alpha:0.10f]
+                    : [UIColor colorWithWhite:0.75f alpha:0.09f];
+                CGContextSetStrokeColorWithColor(ctx, coolRim.CGColor);
+                CGContextSetLineWidth(ctx, 2.0f);
+            } else {
+                CGContextSetStrokeColorWithColor(ctx,
+                    [UIColor colorWithWhite:1.0f alpha:0.22f].CGColor);
+                CGContextSetLineWidth(ctx, 3.0f);
+            }
             CGContextAddPath(ctx, path.CGPath);
             CGContextStrokePath(ctx);
         }
@@ -1708,13 +1724,26 @@ static const uint8_t kNoiseCells[24] = {
     CGContextAddPath(ctx, path.CGPath);
     CGContextClip(ctx);
 
-    // 3 色标渐变（v261112-3: 绿色降饱和 — DS 批评"太醒目抢过聊天内容"）
-    // 原亮绿 → 中绿 → 深绿，改成哑光蓝灰渐变
+    // v261202-2: 拟物发送按钮接入 accent —— 用户反馈"扁平区换了主题色会变，
+    // 拟物区发送按钮却固定蓝灰不动"。改为从当前 tintColor 派生亮/中/暗三档，
+    // 保留原有玻璃结构（外阴影+gloss+内高光+内阴影），所以换主题时按钮
+    // 从"蓝灰玻璃"变成"粉玻璃/绿玻璃"，质感不变、颜色跟主题走。
+    // 派生用 HSB 提亮/压暗，避免固定 hex；iOS7+ 上方已 return，扁平分支不受影响。
+    UIColor *baseTint = [self tintColor];
+    UIColor *topTint = baseTint, *midTint = baseTint, *botTint = baseTint;
+    CGFloat th = 0, ts = 0, tb = 0, ta = 0;
+    if ([baseTint getHue:&th saturation:&ts brightness:&tb alpha:&ta]) {
+        topTint = [UIColor colorWithHue:th saturation:ts
+                             brightness:MIN(1.0f, tb + 0.12f) alpha:ta];
+        botTint = [UIColor colorWithHue:th saturation:ts
+                             brightness:MAX(0.0f, tb - 0.18f) alpha:ta];
+    }
+    midTint = baseTint;
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     if (space) {
-        CGColorRef c0 = CGColorRetain([self colorWithHex:@"#5A7FAA"].CGColor);  // 哑光蓝顶
-        CGColorRef c1 = CGColorRetain([self colorWithHex:@"#4A6A8E"].CGColor);  // 中
-        CGColorRef c2 = CGColorRetain([self colorWithHex:@"#3A5A78"].CGColor);  // 深
+        CGColorRef c0 = CGColorRetain(topTint.CGColor);
+        CGColorRef c1 = CGColorRetain(midTint.CGColor);
+        CGColorRef c2 = CGColorRetain(botTint.CGColor);
         if (c0 && c1 && c2) {
             const void *vals[] = { c0, c1, c2 };
             CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 3,
@@ -1748,9 +1777,10 @@ static const uint8_t kNoiseCells[24] = {
     CGContextFillRect(ctx, CGRectMake(1, size.height - 2.5f, size.width - 2, 1.0f));
     CGContextRestoreGState(ctx);
 
-    // v261130: 发送按钮主体已改哑光蓝，描边却残留高饱和绿 #2E7A18 → 绿边。
-    // 改为与主体同源的深蓝灰描边，蓝玻璃整体一致。
-    CGContextSetStrokeColorWithColor(ctx, [self colorWithHex:@"#2E4A68"].CGColor);
+    // v261202-2: 描边与 accent 主体同源——从 tint 派生更暗一档，
+    // 换主题时描边跟着变，保持"同色系玻璃"而非残留固定色。
+    UIColor *edgeTint = [self darkerColor:baseTint by:0.32f];
+    CGContextSetStrokeColorWithColor(ctx, edgeTint.CGColor);
     CGContextSetLineWidth(ctx, 1.0f);
     CGContextAddPath(ctx, path.CGPath);
     CGContextStrokePath(ctx);

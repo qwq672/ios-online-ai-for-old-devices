@@ -42,6 +42,19 @@
 #import "NSDataBase64.h"   // v261103-42: markdown 图片 base64 解码
 #include <string.h>        // v261202: 语法高亮关键字查表
 
+// v261202-2 性能优化：base64 内联图片解码缓存。
+// 流式消息每个 chunk 都会全量重解析 Markdown（renderedAttr 缓存因 content
+// 长度变化必定 MISS），同一张 data:image 图会被反复 base64 解码 + UIImage
+// 解码（同步、主线程、昂贵）。按 base64 串做 key 缓存解码后的 UIImage，
+// 命中即跳过解码，显著改善含图长消息的流式流畅度。
+static NSCache *gMarkdownImageCache = nil;
+static void MDImageCacheInit(void) {
+    if (gMarkdownImageCache) return;
+    gMarkdownImageCache = [[NSCache alloc] init];
+    [gMarkdownImageCache setCountLimit:32];
+    [gMarkdownImageCache setTotalCostLimit:8 * 1024 * 1024];  // 8MB cap
+}
+
 // Helper macro: append a string with given attributes.
 static void AppendAttrString(NSMutableAttributedString *out,
                               NSString *text,
@@ -951,10 +964,20 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                         NSRange comma = [url rangeOfString:@","];
                         if (comma.location != NSNotFound) {
                             NSString *base64 = [url substringFromIndex:comma.location + 1];
-                            NSData *imgData = [NSData dataFromBase64String:base64];
-                            if (imgData) {
-                                UIImage *img = [UIImage imageWithData:imgData];
-                                if (img && img.size.width > 0) {
+                            // v261202-2: 先查缓存，命中跳过 base64 + UIImage 解码。
+                            MDImageCacheInit();
+                            UIImage *img = [gMarkdownImageCache objectForKey:base64];
+                            if (!img) {
+                                NSData *imgData = [NSData dataFromBase64String:base64];
+                                if (imgData) {
+                                    img = [UIImage imageWithData:imgData];
+                                    if (img) {
+                                        [gMarkdownImageCache setObject:img forKey:base64
+                                                               cost:[imgData length]];
+                                    }
+                                }
+                            }
+                            if (img && img.size.width > 0) {
                                     // v261201-6: NSTextAttachment 是 iOS 7 类。
                                     // iOS 5/6 上直接走 [图] 占位（与 IOS5Compat 的
                                     // +attributedStringWithAttachment: 降级一致），
@@ -978,7 +1001,6 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                                     }
                                     i = endParen.location + 1;
                                     continue;
-                                }
                             }
                         }
                     }
