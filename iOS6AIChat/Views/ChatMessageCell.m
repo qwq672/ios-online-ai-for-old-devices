@@ -21,6 +21,7 @@
 #import "NSDataBase64.h"
 #import "MarkdownParser.h"
 #import "IconDrawing.h"
+#import "IncrementalRenderer.h"
 
 // ---- Global image cache (one per app, shared across cells) --------------
 // NSCache auto-evicts under memory pressure so we don't blow up.
@@ -157,6 +158,8 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     [self _initializeCaches];
     [gRenderedAttrCache removeAllObjects];
     [gHeightCache removeAllObjects];
+    // v261205: 增量渲染缓存里的 attr 也烘焙了主题色，主题/字号切换必须清。
+    [IncrementalRenderer flushAllCaches];
     // Don't flush image cache — decoded images are theme-independent.
     @synchronized(gExpandedThinking) {
         // Keep expanded-state (user intent), it's theme-independent too.
@@ -256,54 +259,50 @@ static NSMutableSet *gStreamingMessageIDs = nil;
 {
     [self _initializeCaches];
     if (!message) return nil;
-    // v261103-1: streaming flag → fast path. Cache key includes the flag
-    // so a streaming-mode entry doesn't get returned for a final render
-    // (or vice versa).
-    BOOL fast = [ChatMessageCell isMessageStreaming:message.messageID];
+    NSString *content = message.content ?: @"";
+    BOOL streaming = [ChatMessageCell isMessageStreaming:message.messageID];
+
+    // v261205 性能重构：流式内容走增量渲染器 —— 只对新增的稳定行做解析，
+    // 不再每个 chunk 对全文跑 MarkdownParser + 全文 hash。这是根治长回答
+    // 卡死的关键（旧节流只是抬高间隔，换汤不换药）。
+    // 完成态仍走原有 gRenderedAttrCache（全文解析一次后长期命中，零成本）。
+    if (streaming) {
+        UIFont *base = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
+        return [IncrementalRenderer renderedAttributedStringForContent:content
+                                                             messageID:message.messageID
+                                                              baseFont:base
+                                                                 width:width
+                                                            streaming:YES];
+    }
+
+    // ---- 完成态：全文精确解析 + gRenderedAttrCache 长期缓存 ----
     NSString *cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%@",
                           message.messageID, (double)width,
-                          (unsigned long)message.content.length,
-                          fast ? @"F" : @"S"];
+                          (unsigned long)content.length, @"S"];
     NSAttributedString *cached = [gRenderedAttrCache objectForKey:cacheKey];
     if (cached) return cached;
     UIFont *base = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
     NSAttributedString *attr = nil;
-    // v261103-1: threshold lowered from 10000 → 4000 for the plain-text
-    // fallback during streaming. Plain text rendering is ~10x faster than
-    // markdown parsing, and for streaming the visual degradation is
-    // acceptable (the final full-path render at completion restores
-    // formatting). NON-streaming messages keep the 10000 threshold so
-    // already-finished long messages still get markdown.
-    // v261103-55: 4000→8000 — 用户报"全是白色分不清"，4000 字以上用 plain text
-    // 导致工具调用/思考/正文同色（textColor）。提高到 8000 大多数消息不会触发。
-    NSUInteger plainTextThreshold = fast ? 8000 : 10000;
-    if (message.content.length > plainTextThreshold) {
-        attr = [[[NSAttributedString alloc] initWithString:(message.content ?: @"")
+    if (content.length > 10000) {
+        attr = [[[NSAttributedString alloc] initWithString:content
                                                 attributes:@{NSFontAttributeName: base,
                                                               NSForegroundColorAttributeName: [iOS6Theme textColor]}] autorelease];
     } else {
-        // v261024-19: NO @try — if parser returns nil, fall back to plain.
-        attr = [MarkdownParser attributedStringFromMarkdown:message.content
-                                                     baseFont:base
-                                                        width:width
-                                                        fast:fast];
+        attr = [MarkdownParser attributedStringFromMarkdown:content
+                                                    baseFont:base
+                                                       width:width
+                                                        fast:NO];
         if (!attr) {
-            attr = [[[NSAttributedString alloc] initWithString:(message.content ?: @"")
+            attr = [[[NSAttributedString alloc] initWithString:content
                                                     attributes:@{NSFontAttributeName: base,
                                                                   NSForegroundColorAttributeName: [iOS6Theme textColor]}] autorelease];
         }
     }
     if (attr) {
-        // v261025-4: USER messages sit on the saturated green glass
-        // bubble (classic iOS 6 Messages) → remap the baked base text
-        // colors to white so they stay readable. Only runs for user
-        // messages and only on the MISS path (the remapped string is
-        // what lands in the cache, so hits stay free).
-        // v261103-45: 用户气泡改成灰色后，不再需要白色 remap
-        // （原 remap 是绿色气泡需要白色文字，现在灰色气泡用 textColor）
-        // 删除 remap 节省 O(n) enumerateAttribute pass。
         [gRenderedAttrCache setObject:attr forKey:cacheKey
-                              cost:(NSInteger)[message.content length]];
+                              cost:(NSInteger)content.length];
+        // 流式增量状态作废，交还全文缓存。
+        [IncrementalRenderer markStreamingDoneForMessageID:message.messageID];
     }
     return attr;
 }
@@ -1673,9 +1672,12 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     }
     // v261112: 用共享核心计算（消除重复代码，和 heightForMessage 一致）
     // v261202: 纯图片消息（无可见文字）也按 textHidden 处理，归零文字坑余量
+    // v261204: AI 面板顶部头像铭牌高度计入测量（与 heightForMessage 同源）
+    CGFloat headerH = (isAI && !useBubble) ? kAvatarHeaderH : 0;
     CGFloat bubbleHeight = [ChatMessageCell _coreBubbleHeightWithTextHeight:textRect.size.height
                                                                textHidden:(_textView.hidden || !hasVisibleText)
-                                                                useBubble:useBubble]
+                                                                useBubble:useBubble
+                                                                 headerH:headerH]
                           + thinkingH + imagesH + genImgH + inlineSectionsH;
     // bubbleHeight 已在上方用 _coreBubbleHeightWithTextHeight 算（v261112 重构）
     if (bubbleHeight < 40) bubbleHeight = 40;
@@ -1905,16 +1907,26 @@ static NSMutableSet *gStreamingMessageIDs = nil;
  *
  * 改 safety/insetV/vPad/tailH 只改这里一处，两处自动同步。
  */
+// v261204: AI 面板顶部铭牌头像 header 高度（用户气泡/错误气泡传 0）。
+static CGFloat const kAvatarHeaderH = 34.0f;
+
 + (CGFloat)_coreBubbleHeightWithTextHeight:(CGFloat)textHeight
                                 textHidden:(BOOL)hidden
                                  useBubble:(BOOL)useBubble
+                                  headerH:(CGFloat)headerH
 {
     CGFloat insetV = hidden ? 0 : (useBubble ? 14 : 8);
     // v261129-UI: tailH 6→11 —— 与渲染模板 + _layoutInternal 同步，防尾巴裁切
     CGFloat tailH = useBubble ? 11 : 0;
     CGFloat vPad = useBubble ? 5 : 4;
-    CGFloat safety = hidden ? 0 : (useBubble ? 26 : 30);
-    return textHeight + insetV + 2 * vPad + tailH + safety;
+    // v261205 FIX: 用户气泡（useBubble=YES = 用户消息/错误卡）是纯文本，
+    // boundingRectWithSize 测量准确，不需要 AI 富文本那套 26pt 防裁切预留。
+    // 旧值 26pt 让用户气泡底部白留约一行（insetV14+tail11+vPad10+safety26），
+    // 真机可见"用户气泡下面多出约一行空白"。降到 8pt，配合 textContainerInset
+    // 上下各 7pt 仍有 15pt 缓冲，不裁末行。AI 面板(useBubble=NO)保持 30pt
+    // 防御值不动（复杂 markdown/emoji 需要）。两处共用本函数，天然同源。
+    CGFloat safety = hidden ? 0 : (useBubble ? 8 : 30);
+    return textHeight + insetV + 2 * vPad + tailH + safety + headerH;
 }
 
 + (CGFloat)_heightForMessageInternal:(Message *)message width:(CGFloat)width
@@ -2200,9 +2212,12 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     // v261202: 纯图片消息（无可见文字）归零文字坑 — 与 _layoutInternal 一致
     BOOL textIsEmpty = (!attr || attr.length == 0);
     // v261112: 用共享核心计算（消除重复代码）
+    // v261204: 与 _layoutInternal 同源 —— AI 面板（非用户/非错误气泡）加头像 header
+    CGFloat headerH = (!message.isUser && !useBubble) ? kAvatarHeaderH : 0;
     CGFloat coreH = [self _coreBubbleHeightWithTextHeight:textRect.size.height
                                               textHidden:(hasInlineLayout || textIsEmpty)
-                                               useBubble:useBubble];
+                                               useBubble:useBubble
+                                                headerH:headerH];
     CGFloat bubbleHeight = coreH + thinkingH + imagesH + inlineThinkH;
     CGFloat result = bubbleHeight + 2 * verticalPad + buttonH;
     if (result < 50) result = 50;

@@ -173,6 +173,46 @@ static NSString * const kTokToolBGDark     = @"#252B33";
 static NSString * const kTokToolBorderL    = @"#CFC8BA";
 static NSString * const kTokToolBorderD    = @"#3A414B";
 
+// v261204: 结构层 token —— 标题栏 / 侧栏 / 头像 / 铝材（概念稿三栏）
+static NSString * const kTokTitleTopLight  = @"#5B6068";
+static NSString * const kTokTitleTopDark   = @"#3A3F47";
+static NSString * const kTokTitleBotLight  = @"#383C43";
+static NSString * const kTokTitleBotDark   = @"#1D2026";
+static NSString * const kTokTitleTextLight = @"#E9ECEF";
+static NSString * const kTokTitleTextDark  = @"#D8DDE3";
+static NSString * const kTokTitleBorderL   = @"#26292F";
+static NSString * const kTokTitleBorderD   = @"#0E1014";
+static NSString * const kTokSideTopLight   = @"#34383F";
+static NSString * const kTokSideTopDark    = @"#242830";
+static NSString * const kTokSideBotLight   = @"#26292F";
+static NSString * const kTokSideBotDark    = @"#171A20";
+static NSString * const kTokSideTextLight  = @"#D6DADE";
+static NSString * const kTokSideTextDark   = @"#CDD3DA";
+static NSString * const kTokSideSubLight   = @"#8B9199";
+static NSString * const kTokSideSubDark    = @"#79818C";
+static NSString * const kTokSideLineLight  = @"#464B53";
+static NSString * const kTokSideLineDark   = @"#2E333B";
+// 头像固定语义色（不随 accent）：AI 青瓷、用户暖橙，深浅各一套保证对比
+static NSString * const kTokAvatarAITopL    = @"#7FD9BA";
+static NSString * const kTokAvatarAITopD    = @"#3C8F77";
+static NSString * const kTokAvatarAIBotL    = @"#2F8F72";
+static NSString * const kTokAvatarAIBotD    = @"#266B56";
+static NSString * const kTokAvatarAITextL   = @"#083327";
+static NSString * const kTokAvatarAITextD   = @"#EAFAF4";
+static NSString * const kTokAvatarUsrTopL   = @"#F0C9A0";
+static NSString * const kTokAvatarUsrTopD   = @"#C98C5E";
+static NSString * const kTokAvatarUsrBotL   = @"#C98C5E";
+static NSString * const kTokAvatarUsrBotD   = @"#8A5A34";
+static NSString * const kTokAvatarUsrTextL  = @"#4A2B12";
+static NSString * const kTokAvatarUsrTextD  = @"#FFF3E6";
+// 阳极氧化铝（拉丝银 / 深空灰）—— 材质，与 accent 主题色无关
+static NSString * const kTokAluTopLight     = @"#FBFCFD";
+static NSString * const kTokAluTopDark      = @"#3A414B";
+static NSString * const kTokAluBotLight     = @"#C8CED5";
+static NSString * const kTokAluBotDark      = @"#22272E";
+static NSString * const kTokAluBorderLight  = @"#9AA2AB";
+static NSString * const kTokAluBorderDark   = @"#12161B";
+
 // v261202: 私有方法前置声明（iOS5 SDK 编译器要求 self 调用先声明）
 @interface iOS6Theme (V261202Private)
 + (UIColor *)accentColorForDeep:(BOOL)deep;
@@ -388,6 +428,26 @@ static NSString * const kTokToolBorderD    = @"#3A414B";
 + (UIColor *)metalBorderColor     { return [self _colorLight:kTokMetalBorderL   dark:kTokMetalBorderD]; }
 + (UIColor *)toolCardBgColor      { return [self _colorLight:kTokToolBGLight    dark:kTokToolBGDark]; }
 + (UIColor *)toolCardBorderColor  { return [self _colorLight:kTokToolBorderL    dark:kTokToolBorderD]; }
+
+// v261204: 结构层 token
++ (UIColor *)titlebarTopColor    { return [self _colorLight:kTokTitleTopLight  dark:kTokTitleTopDark]; }
++ (UIColor *)titlebarBottomColor { return [self _colorLight:kTokTitleBotLight  dark:kTokTitleBotDark]; }
++ (UIColor *)titlebarTextColor   { return [self _colorLight:kTokTitleTextLight dark:kTokTitleTextDark]; }
++ (UIColor *)titlebarBorderColor { return [self _colorLight:kTokTitleBorderL   dark:kTokTitleBorderD]; }
++ (UIColor *)sidebarTopColor     { return [self _colorLight:kTokSideTopLight   dark:kTokSideTopDark]; }
++ (UIColor *)sidebarBottomColor  { return [self _colorLight:kTokSideBotLight   dark:kTokSideBotDark]; }
++ (UIColor *)sidebarTextColor    { return [self _colorLight:kTokSideTextLight  dark:kTokSideTextDark]; }
++ (UIColor *)sidebarSubColor     { return [self _colorLight:kTokSideSubLight   dark:kTokSideSubDark]; }
++ (UIColor *)sidebarLineColor    { return [self _colorLight:kTokSideLineLight  dark:kTokSideLineDark]; }
++ (UIColor *)avatarAITopColor    { return [self _colorLight:kTokAvatarAITopL   dark:kTokAvatarAITopD]; }
++ (UIColor *)avatarAIBottomColor { return [self _colorLight:kTokAvatarAIBotL   dark:kTokAvatarAIBotD]; }
++ (UIColor *)avatarAITextColor   { return [self _colorLight:kTokAvatarAITextL  dark:kTokAvatarAITextD]; }
++ (UIColor *)avatarUserTopColor  { return [self _colorLight:kTokAvatarUsrTopL  dark:kTokAvatarUsrTopD]; }
++ (UIColor *)avatarUserBottomColor { return [self _colorLight:kTokAvatarUsrBotL dark:kTokAvatarUsrBotD]; }
++ (UIColor *)avatarUserTextColor { return [self _colorLight:kTokAvatarUsrTextL dark:kTokAvatarUsrTextD]; }
++ (UIColor *)aluminumTopColor    { return [self _colorLight:kTokAluTopLight    dark:kTokAluTopDark]; }
++ (UIColor *)aluminumBottomColor { return [self _colorLight:kTokAluBotLight    dark:kTokAluBotDark]; }
++ (UIColor *)aluminumBorderColor { return [self _colorLight:kTokAluBorderLight dark:kTokAluBorderDark]; }
 
 // accent 当前主题的「深一档」——用于工具名/强调文字，在浅底上更清晰。
 // 深色模式下概念稿用更亮的那一档（accentDeep=#7fd9ba），故切换取值方向。

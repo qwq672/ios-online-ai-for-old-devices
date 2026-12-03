@@ -294,6 +294,30 @@ typedef enum {
 // accent 的深浅两档（工具名、状态灯、强调文字）
 + (UIColor *)accentDeepColor;
 
+// === v261204: 结构层 token（概念稿三栏 / 头像 / 材质）====================
+// 金属标题栏（iOS5/6 拟物；iOS7+ 走系统扁平，不用这组）
++ (UIColor *)titlebarTopColor;
++ (UIColor *)titlebarBottomColor;
++ (UIColor *)titlebarTextColor;
++ (UIColor *)titlebarBorderColor;
+// 深色侧栏（会话列表 / 抽屉）
++ (UIColor *)sidebarTopColor;
++ (UIColor *)sidebarBottomColor;
++ (UIColor *)sidebarTextColor;
++ (UIColor *)sidebarSubColor;
++ (UIColor *)sidebarLineColor;
+// 头像铭牌（AI 固定青瓷语义色，用户固定暖橙；均不随 accent）
++ (UIColor *)avatarAITopColor;
++ (UIColor *)avatarAIBottomColor;
++ (UIColor *)avatarAITextColor;
++ (UIColor *)avatarUserTopColor;
++ (UIColor *)avatarUserBottomColor;
++ (UIColor *)avatarUserTextColor;
+// 阳极氧化铝结构件（区别于 accent 主题色 —— 换主题≠换材质）
++ (UIColor *)aluminumTopColor;
++ (UIColor *)aluminumBottomColor;
++ (UIColor *)aluminumBorderColor;
+
 // Type scale（pt，已乘字体缩放）
 + (CGFloat)typeH1;
 + (CGFloat)typeH2;

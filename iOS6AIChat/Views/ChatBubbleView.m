@@ -110,6 +110,17 @@
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
 
+    // v261205 防回归：iOS5 上超高 rect（数千 pt）做渐变/裁剪时，CoreGraphics
+    // 在 libRIP 光栅化阶段曾触发 SIGSEGV（真机日志 1201/1130 的
+    // _drawDocumentPanelInRect + CGContextDrawImage）。当前已是纯 vector，
+    // 但仍对异常超高做护栏：超过 8192pt 时只画纯色底，跳过渐变/gloss/rim，
+    // 保证极端长回答不会因绘制复杂度崩在同一处。
+    if (CGRectGetHeight(rect) > 8192.0f) {
+        [[iOS6Theme chatBackgroundColor] setFill];
+        CGContextFillRect(ctx, rect);
+        return;
+    }
+
     CGRect body = CGRectInset(rect, 1.0f, 1.0f);
     CGFloat r = _cornerRadius;
     CGFloat maxR = MIN(CGRectGetWidth(body), CGRectGetHeight(body)) / 2.0f;

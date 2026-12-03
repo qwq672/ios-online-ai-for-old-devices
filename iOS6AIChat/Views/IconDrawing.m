@@ -7,6 +7,7 @@
 //
 
 #import "IconDrawing.h"
+#import "iOS6Theme.h"   // v261204: 头像铭牌/品牌锚点取主题 token
 
 @implementation IconDrawing
 
@@ -63,6 +64,7 @@
         case IconTypeDoc:          [self _drawDoc:ctx cx:cx cy:cy w:w h:h]; break;
         case IconTypeExport:       [self _drawExport:ctx cx:cx cy:cy w:w h:h]; break;
         case IconTypeImageGen:      [self _drawImageGen:ctx cx:cx cy:cy w:w h:h]; break;
+        case IconTypeSparkle:       [self _drawSparkle:ctx cx:cx cy:cy w:w h:h]; break;
     }
 
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
@@ -625,6 +627,108 @@
     // Right vertical.
     CGContextAddLineToPoint(ctx, trayRight, trayTop);
     CGContextStrokePath(ctx);
+}
+
+#pragma mark - v261204: brand sparkle / avatar plate / chevron
+
+// 四角星光（品牌锚点 / AI 身份符）。用两条收腰的四角星叠加，纯剪影填充。
++ (void)_drawSparkle:(CGContextRef)ctx cx:(CGFloat)cx cy:(CGFloat)cy w:(CGFloat)w h:(CGFloat)h
+{
+    CGFloat R = MIN(w, h) * 0.46f;   // 长轴半径
+    CGFloat r = R * 0.16f;           // 收腰半径
+    // 四角：上/右/下/左 尖；中间收腰形成星形。用 8 点路径。
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, cx, cy - R);          // 上尖
+    CGContextAddCurveToPoint(ctx, cx + r, cy - r, cx + R - r, cy - r, cx + R, cy); // 到右尖
+    CGContextAddCurveToPoint(ctx, cx + R - r, cy + r, cx + r, cy + r, cx, cy + R); // 到下尖
+    CGContextAddCurveToPoint(ctx, cx - r, cy + r, cx - (R - r), cy + r, cx - R, cy); // 到左尖
+    CGContextAddCurveToPoint(ctx, cx - (R - r), cy - r, cx - r, cy - r, cx, cy - R); // 回上尖
+    CGContextClosePath(ctx);
+    CGContextFillPath(ctx);
+    // 中心小菱形挖空一点质感（同色半透明点，靠 alpha 层叠，不用异色）
+    CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:1.0f alpha:0.35f].CGColor);
+    CGFloat s = R * 0.20f;
+    CGContextFillEllipseInRect(ctx, CGRectMake(cx - s * 0.5f, cy - s * 0.5f, s, s));
+}
+
+// 头像铭牌底板：圆角方 + 上下渐变 + 描边 + 顶部内高光（拟物）；flat 时纯色。
+// 中央 glyph 由调用方用 UIImage+文字合成（此处只出板）。
++ (UIImage *)avatarPlateImageForAI:(BOOL)isAI size:(CGSize)size flat:(BOOL)flat
+{
+    if (size.width <= 0 || size.height <= 0) return nil;
+    UIGraphicsBeginImageContextWithOptions(size, NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGRect r = CGRectMake(0.5f, 0.5f, size.width - 1.0f, size.height - 1.0f);
+    CGFloat radius = size.width * 0.24f;
+
+    UIColor *top, *bot, *border;
+    if (isAI) {
+        top = [iOS6Theme avatarAITopColor];
+        bot = [iOS6Theme avatarAIBottomColor];
+        border = [iOS6Theme avatarAIBottomColor];
+    } else {
+        top = [iOS6Theme avatarUserTopColor];
+        bot = [iOS6Theme avatarUserBottomColor];
+        border = [iOS6Theme avatarUserBottomColor];
+    }
+
+    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:radius];
+    CGContextSaveGState(ctx);
+    [path addClip];
+
+    if (flat) {
+        // iOS7+ 全扁平：纯色填充，无渐变无高光
+        CGContextSetFillColorWithColor(ctx, top.CGColor);
+        CGContextFillRect(ctx, r);
+    } else {
+        // iOS5/6 拟物：上下渐变 + 顶部内高光
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGFloat locs[2] = {0.0f, 1.0f};
+        CGFloat comps[8];
+        [top getRed:&comps[0] green:&comps[1] blue:&comps[2] alpha:&comps[3]];
+        [bot getRed:&comps[4] green:&comps[5] blue:&comps[6] alpha:&comps[7]];
+        CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, 2);
+        CGContextDrawLinearGradient(ctx, grad,
+                                    CGPointMake(0, r.origin.y),
+                                    CGPointMake(0, CGRectGetMaxY(r)), 0);
+        CGGradientRelease(grad);
+        CGColorSpaceRelease(cs);
+        // 顶部内高光（上半部一道白光）
+        CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:1.0f alpha:0.28f].CGColor);
+        CGContextFillRect(ctx, CGRectMake(r.origin.x, r.origin.y, r.size.width, r.size.height * 0.42f));
+    }
+    CGContextRestoreGState(ctx);
+
+    // 描边（描边色是 retained token UIColor，CGColor 在上下文生命周期内有效）
+    CGContextSetStrokeColorWithColor(ctx, border.CGColor);
+    CGContextSetLineWidth(ctx, 1.0f);
+    [path stroke];
+
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
+
+// 右指 chevron（展开时调用方自行旋转 90°）。
++ (UIImage *)chevronImageWithColor:(UIColor *)color size:(CGSize)size
+{
+    if (!color) color = [UIColor grayColor];
+    UIGraphicsBeginImageContextWithOptions(size, NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextSetStrokeColorWithColor(ctx, color.CGColor);
+    CGFloat lw = MAX(1.5f, size.width * 0.14f);
+    CGContextSetLineWidth(ctx, lw);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGFloat x0 = size.width * 0.36f, x1 = size.width * 0.64f;
+    CGFloat y0 = size.height * 0.24f, yc = size.height * 0.5f, y1 = size.height * 0.76f;
+    CGContextMoveToPoint(ctx, x0, y0);
+    CGContextAddLineToPoint(ctx, x1, yc);
+    CGContextAddLineToPoint(ctx, x0, y1);
+    CGContextStrokePath(ctx);
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
 }
 
 @end

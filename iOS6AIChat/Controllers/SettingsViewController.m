@@ -1102,16 +1102,21 @@ titleForFooterInSection:(NSInteger)section
     numLabel.tag = 999;
     numLabel.textAlignment = NSTextAlignmentRight;
     [cell.contentView addSubview:numLabel];
-    [numLabel release];
+    // v261205 CRASH FIX: numLabel 在下方 1148-1154 仍被使用（sizeToFit/frame/
+    // autoresizingMask）。原代码在此处提前 release，iOS5 上 autorelease pool
+    // 提前排空后成为野指针，与真机 -[__NSCFString count] unrecognized selector
+    // 崩溃同签名。把 release 推迟到所有使用完成之后。
 
     UIStepper *sp = [[[UIStepper alloc] initWithFrame:CGRectMake(0, 0, 94, 29)] autorelease];
     sp.minimumValue = 1;
     sp.maximumValue = 8;
     sp.value = max;
-    // Dark mode tint — on iOS 6 the stepper background is white by default
-    // which looks washed out in dark mode. Wrap it in a container view
-    // with a dark background so it's at least visible.
-    sp.tintColor = [iOS6Theme tintColor];
+    // v261205 CRASH FIX: UIStepper.tintColor 是 iOS6.0+ 属性，iOS5 上
+    // 调用会抛 unrecognized selector（真机日志 1201 21:28/21:29 两次）。
+    // iOS5 跳过 tint，用容器底色保证可见即可。
+    if (IsIOS7OrLater() || [UIStepper instancesRespondToSelector:@selector(setTintColor:)]) {
+        sp.tintColor = [iOS6Theme tintColor];
+    }
     [sp addTarget:self action:@selector(_tavilyMaxChanged:)
      forControlEvents:UIControlEventValueChanged];
     sp.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
@@ -1150,6 +1155,7 @@ titleForFooterInSection:(NSInteger)section
     nlF.size.height = kRowH;
     numLabel.frame = nlF;
     numLabel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [numLabel release];  // v261205: 推迟到这里，所有使用之后
     return cell;
 }
 

@@ -29,6 +29,7 @@ typedef enum {
     IconTypeDoc,              // Log viewer (document with lines)
     IconTypeExport,           // v261025-6: Export conversations (downward arrow into tray)
     IconTypeImageGen,         // v261025-8: Image generation (photo frame + mountain + sun)
+    IconTypeSparkle,          // v261204: Brand anchor / AI identity (four-point sparkle)
 } IconType;
 
 @interface IconDrawing : NSObject
@@ -38,5 +39,14 @@ typedef enum {
 + (UIImage *)imageForType:(IconType)type
                      size:(CGSize)size
                     color:(UIColor *)color;
+
+// v261204: 头像铭牌（双色渐变 + 描边 + 内高光，iOS5/6 拟物；iOS7+ 传 flat=YES 走纯色）。
+// glyph 用单字（AI 用 "✦" 概念，用户用首字）由调用方在中央绘制，此方法只出底板。
++ (UIImage *)avatarPlateImageForAI:(BOOL)isAI
+                              size:(CGSize)size
+                              flat:(BOOL)flat;
+
+// v261204: 展开/收起 chevron（右指，展开时调用方旋转 90°）。
++ (UIImage *)chevronImageWithColor:(UIColor *)color size:(CGSize)size;
 
 @end
