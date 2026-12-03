@@ -308,7 +308,10 @@ static NSDateFormatter *gTimeFormatter = nil;
     if (cached) return cached;
     UIFont *base = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
     NSAttributedString *attr = nil;
-    if (content.length > 10000) {
+    // v261205: 阈值与 IncrementalRenderer 的 12000 统一 —— 旧值 10000 会让
+    // 10001-12000 字消息流式是彩色富文本、完成瞬间突变纯文本（用户 zero-tolerance
+    // 的"全是白色分不清"）。两边必须同值，完成态不降级。
+    if (content.length > 12000) {
         attr = [[[NSAttributedString alloc] initWithString:content
                                                 attributes:@{NSFontAttributeName: base,
                                                               NSForegroundColorAttributeName: [iOS6Theme textColor]}] autorelease];

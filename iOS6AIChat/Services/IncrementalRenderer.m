@@ -256,7 +256,13 @@ static NSCache *gIRStateCache = nil;
     }
     [stableSnapshot release];
 
-    // 追加尾部未闭合行（每次重解析，通常只有一行，O(单行)）。
+    // v261205 FIX（文字重复）：result 现在只含稳定前缀（到 newStableLen）。
+    // 先把这份"纯前缀"快照存为新的 _stableAttr —— 绝不能含尾部未闭合行，
+    // 否则下一 chunk 的 stableSnapshot 带着旧尾部，incAttr 又从 oldStableCount
+    // 重解析同一段 → 尾部文字重复（如 "partialpartial"）高频出现。
+    NSAttributedString *stableOnlySnapshot = [result copy];
+
+    // 追加尾部未闭合行到"返回值"（不入缓存），每次重解析，通常只有一行 O(单行)。
     if (newStableLen < content.length) {
         NSString *tailText = [content substringFromIndex:newStableLen];
         NSAttributedString *tailAttr = [MarkdownParser attributedStringFromMarkdown:tailText
@@ -277,14 +283,15 @@ static NSCache *gIRStateCache = nil;
             st->_content = [newStableText copy];
             [oldContent release];
             NSAttributedString *oldStable = st->_stableAttr;
-            st->_stableAttr = [result copy];
+            st->_stableAttr = [stableOnlySnapshot retain];  // 只存前缀，不含尾部（st +1）
             [oldStable release];
             st->_stableCharCount = newStableLen;
             NSAttributedString *oldAttr = st->_attr;
-            st->_attr = [result copy];
+            st->_attr = [result copy];  // _attr 存完整结果（含尾部）供同内容命中
             [oldAttr release];
         }
     }
+    [stableOnlySnapshot release];  // 平衡 line 263 的 copy（st 接收时已额外 retain）
     [st release];  // v261205: 释放锁内 retain
     return result;
 }
