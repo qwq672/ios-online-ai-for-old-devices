@@ -262,6 +262,8 @@ typedef enum {
 + (UIColor *)chatBackgroundColor;
 + (UIColor *)chatTextColor;
 + (UIColor *)chatTextSubColor;
++ (UIColor *)quoteTextColor;   // v261203-7: 引用块正文（比 sub 亮一档）
++ (UIColor *)badgeColor;       // v261203-9: 未读/待发角标（固定橙，不随 accent）
 
 // 深色终端代码块（无论深浅主题，代码窗都是深底浅字，像概念稿）
 + (UIColor *)codeTerminalBgColor;

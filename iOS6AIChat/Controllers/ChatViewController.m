@@ -554,10 +554,11 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
 
     // v261103-1: 2-line welcome message — time-based prefix on line 1,
     // greeting phrase on line 2. Centered in the upper-middle of the chat.
-    // Layout: both labels anchored at y = height * 0.25 (a bit higher
-    // than the old 0.30 to leave room for suggestion chips below).
+    // v261203-8: 空态问候下移到视觉中心区 —— 截图 IMG_0821 与 AI 建议
+    // （"补上中部留白…把问候整体下移到视觉中心约 40% 高度，让空态更像
+    // 呈现、不像缺失"）。旧 0.22 太靠上、下方大片空白像加载失败。
     CGFloat labelW = frame.size.width - 32;
-    CGFloat baseY = frame.size.height * 0.22;
+    CGFloat baseY = frame.size.height * 0.34;
     _greetingLine1Label = [[UILabel alloc] initWithFrame:CGRectMake(16, baseY, labelW, 32)];
     _greetingLine1Label.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:22]];
     _greetingLine1Label.textColor = [iOS6Theme textColor];
@@ -663,7 +664,7 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     if (!_emptyPlaceholderView) return;
     CGRect frame = self.view.bounds;
     CGFloat labelW = frame.size.width - 32;
-    CGFloat baseY = frame.size.height * 0.22;
+    CGFloat baseY = frame.size.height * 0.34;  // v261203-8: 与 build 同源（原 0.22）
     if (_greetingLine1Label) {
         _greetingLine1Label.frame = CGRectMake(16, baseY, labelW, 32);
         _greetingLine1Label.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:22]];

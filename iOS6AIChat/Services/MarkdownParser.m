@@ -310,7 +310,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 [toolLines addObject:blockType];
             } else {
                 // Close current block, start new one (shouldn't happen)
-                [self _appendToolStatus:toolLines to:out baseFont:baseFont];
+                [self _appendToolStatus:toolLines to:out baseFont:baseFont width:width];
                 inToolBlock = NO;
                 [toolLines removeAllObjects];
                 [toolLines addObject:blockType];
@@ -320,7 +320,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             continue;
         }
         if (inToolBlock && [line isEqualToString:@":::"]) {
-            [self _appendToolStatus:toolLines to:out baseFont:baseFont];
+            [self _appendToolStatus:toolLines to:out baseFont:baseFont width:width];
             inToolBlock = NO;
             [toolLines removeAllObjects];
             i++;
@@ -501,12 +501,26 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             if (body.length > 0 && [body characterAtIndex:0] == ' ') {
                 body = [body substringFromIndex:1];
             }
-            // v261202: 概念稿引用 —— 强调色竖条 + 淡底色块 + 次要文字
+            // v261203-7: 概念稿引用 —— 强调色竖条 + 淡底色块 + 内联标记解析。
+            // 旧代码用 plain AppendAttrString 直接输出 body → **粗体** 等标记不解析
+            // （真机 IMG_0819 星号裸露），且文字色偏暗。改走 _appendInlineMarkup
+            // 并传 quoteColor，让 **bold**/`code`/*italic* 在引用块内正常工作。
             UIColor *barColor = [iOS6Theme quoteBarColor];
-            UIColor *quoteColor = [iOS6Theme chatTextSubColor];
+            UIColor *quoteColor = [iOS6Theme quoteTextColor];
             UIColor *quoteBG = [iOS6Theme quoteBackgroundColor];
             AppendAttrString(out, @"▎ ", baseFont, barColor, quoteBG, 0, 0);
-            AppendAttrString(out, body, baseFont, quoteColor, quoteBG, 0, 0);
+            NSUInteger quoteStart = [out length];
+            [self _appendInlineMarkup:body
+                                   to:out
+                             baseFont:baseFont
+                                prefix:nil
+                           quoteColor:quoteColor];
+            // 内联解析出的文字默认无底色 —— 给整行补引用底色，保持色块连续。
+            if ([out length] > quoteStart) {
+                [out addAttribute:NSBackgroundColorAttributeName
+                            value:quoteBG
+                            range:NSMakeRange(quoteStart, [out length] - quoteStart)];
+            }
             AppendAttrString(out, @"\n", baseFont, quoteColor, quoteBG, 0, 0);
             i++;
             continue;
@@ -581,7 +595,8 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             [self _appendInlineMarkup:unorderedBody
                                    to:out
                              baseFont:baseFont
-                              prefix:unorderedPrefix];
+                              prefix:unorderedPrefix
+                          quoteColor:nil];
             // v261025-13: list items need explicit trailing newline.
             [out appendAttributedString:[[[NSAttributedString alloc]
                                             initWithString:@"\n"] autorelease]];
@@ -651,7 +666,8 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             [self _appendInlineMarkup:orderedBody
                                    to:out
                              baseFont:baseFont
-                              prefix:orderedPrefix];
+                              prefix:orderedPrefix
+                          quoteColor:nil];
             [out appendAttributedString:[[[NSAttributedString alloc]
                                             initWithString:@"\n"] autorelease]];
             i++;
@@ -662,7 +678,8 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         [self _appendInlineMarkup:line
                                to:out
                          baseFont:baseFont
-                          prefix:nil];
+                          prefix:nil
+                       quoteColor:nil];
         [out appendAttributedString:[[[NSAttributedString alloc]
                                         initWithString:@"\n"] autorelease]];
         inParagraph = YES;
@@ -686,7 +703,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     // → agent 形态下思考卡片"回退成纯文字"甚至整段消失。这里按已收集
     // 的内容补渲染（thinking 生成 THINK 标记→卡片，tool 生成灰色旁白）。
     if (inToolBlock) {
-        [self _appendToolStatus:toolLines to:out baseFont:baseFont];
+        [self _appendToolStatus:toolLines to:out baseFont:baseFont width:width];
     }
 
     [lines release];
@@ -709,12 +726,16 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                          to:(NSMutableAttributedString *)out
                    baseFont:(UIFont *)baseFont
                     prefix:(NSString *)prefix
+                 quoteColor:(UIColor *)quoteColor
 {
+    // v261203-7: quoteColor 非 nil 时（引用块）普通文字用它，否则用主题正文色。
+    // 解决引用块内容走 plain 分支、粗体星号不解析的问题（真机 IMG_0819）。
+    UIColor *baseText = quoteColor ? quoteColor : [iOS6Theme textColor];
     if (prefix) {
-        AppendAttrString(out, prefix, baseFont, [iOS6Theme textColor], nil, 0, 0);
+        AppendAttrString(out, prefix, baseFont, baseText, nil, 0, 0);
     }
     if (!line || line.length == 0) {
-        AppendAttrString(out, @"\n", baseFont, [iOS6Theme textColor], nil, 0, 0);
+        AppendAttrString(out, @"\n", baseFont, baseText, nil, 0, 0);
         return;
     }
 
@@ -752,10 +773,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 NSString *content = [line substringWithRange:
                                      NSMakeRange(i + 3, close.location - (i + 3))];
                 if (buf.length > 0) {
-                    AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                    AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
-                AppendAttrString(out, content, boldItalic, [iOS6Theme textColor], nil, 0, 0);
+                AppendAttrString(out, content, boldItalic, baseText, nil, 0, 0);
                 i = close.location + 3;
                 continue;
             }
@@ -769,7 +790,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 NSString *content = [line substringWithRange:
                                      NSMakeRange(i + 2, close.location - (i + 2))];
                 if (buf.length > 0) {
-                    AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                    AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
                 // v261202: 概念稿 .md strong 用 accent-deep
@@ -787,10 +808,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 NSString *content = [line substringWithRange:
                                      NSMakeRange(i + 2, close.location - (i + 2))];
                 if (buf.length > 0) {
-                    AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                    AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
-                AppendAttrString(out, content, baseFont, [iOS6Theme textColor],
+                AppendAttrString(out, content, baseFont, baseText,
                                  [UIColor colorWithRed:1.0f green:0.92f blue:0.55f alpha:0.45f],
                                  0, 0);
                 i = close.location + 2;
@@ -807,7 +828,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 NSString *content = [line substringWithRange:
                                      NSMakeRange(i + 2, close.location - (i + 2))];
                 if (buf.length > 0) {
-                    AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                    AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
                 // v261202: 概念稿 .md strong 用 accent-deep
@@ -836,10 +857,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                     // Don't match if content contains underscore (snake_case)
                     if ([content rangeOfString:@"_"].location == NSNotFound) {
                         if (buf.length > 0) {
-                            AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                            AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                             [buf setString:@""];
                         }
-                        AppendAttrString(out, content, italic, [iOS6Theme textColor], nil, 0, 0);
+                        AppendAttrString(out, content, italic, baseText, nil, 0, 0);
                         i = close.location + 1;
                         continue;
                     }
@@ -855,10 +876,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 NSString *content = [line substringWithRange:
                                      NSMakeRange(i + 2, close.location - (i + 2))];
                 if (buf.length > 0) {
-                    AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                    AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
-                AppendAttrString(out, content, baseFont, [iOS6Theme textColor], nil, 0, 2);
+                AppendAttrString(out, content, baseFont, baseText, nil, 0, 2);
                 i = close.location + 2;
                 continue;
             }
@@ -872,7 +893,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 NSString *content = [line substringWithRange:
                                      NSMakeRange(i + 1, close.location - (i + 1))];
                 if (buf.length > 0) {
-                    AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                    AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
                 AppendAttrString(out, content, mono,
@@ -891,7 +912,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 NSString *content = [line substringWithRange:
                                      NSMakeRange(i + 1, close.location - (i + 1))];
                 if (buf.length > 0) {
-                    AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                    AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
                 // v261202: 行内代码 chip —— accent 色，概念稿 .inline-code
@@ -911,10 +932,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 NSString *content = [line substringWithRange:
                                      NSMakeRange(i + 1, close.location - (i + 1))];
                 if (buf.length > 0) {
-                    AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                    AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
-                AppendAttrString(out, content, italic, [iOS6Theme textColor], nil, 0, 0);
+                AppendAttrString(out, content, italic, baseText, nil, 0, 0);
                 i = close.location + 1;
                 continue;
             }
@@ -928,10 +949,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 NSString *content = [line substringWithRange:
                                      NSMakeRange(i + 3, close.location - (i + 3))];
                 if (buf.length > 0) {
-                    AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                    AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
-                AppendAttrString(out, content, underlineFont, [iOS6Theme textColor], nil, 1, 0);
+                AppendAttrString(out, content, underlineFont, baseText, nil, 1, 0);
                 i = close.location + 4;
                 continue;
             }
@@ -956,7 +977,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                                      NSMakeRange(close.location + 2,
                                                    endParen.location - (close.location + 2))];
                     if (buf.length > 0) {
-                        AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                        AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                         [buf setString:@""];
                     }
                     // data: URL → 同步解码
@@ -1039,7 +1060,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                                       NSMakeRange(close.location + 2,
                                                     endParen.location - (close.location + 2))];
                     if (buf.length > 0) {
-                        AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+                        AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                         [buf setString:@""];
                     }
                     NSMutableAttributedString *linkAttr = [[NSMutableAttributedString alloc]
@@ -1082,7 +1103,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     }
 
     if (buf.length > 0) {
-        AppendAttrString(out, buf, baseFont, [iOS6Theme textColor], nil, 0, 0);
+        AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
     }
     [buf setString:@""];
 }
@@ -1116,6 +1137,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
 + (void)_appendToolStatus:(NSArray *)lines
                        to:(NSMutableAttributedString *)out
                  baseFont:(UIFont *)baseFont
+                    width:(CGFloat)width
 {
     if ([lines count] == 0) return;
     // v261103-8: first element is the block type (:::tool or :::thinking)
@@ -1168,18 +1190,75 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         UIColor *statusColor = done ? okGreen : accent;
         NSString *statusText = done ? @"done" : @"calling";
 
+        // v261203-6: 重绘为「整行卡片底 + 状态右对齐」。旧实现把 toolName/args/
+        // status 分段 append，每段各自带底色 → 底色只铺在文字宽度上，且长参数
+        // 让 UITextView 自动折行把 calling 挤到第二行（真机 IMG_0817/0818 碎片
+        // chip）。改为：按等宽字体算出整行字符列数，先铺一整行带 cardBG 的空格，
+        // 再用 replaceCharactersInRange 把工具名/参数/状态写进固定列位，状态
+        // 落在行尾右对齐。全程纯字符 + attribute，iOS5 兼容、行数固定 → 高度同源。
         AppendAttrString(out, @"\n", mono, sub, nil, 0, 0);
-        // 卡片底：整行铺底色（纯色块，不用字符画边框）
-        AppendAttrString(out, @" ", mono, sub, cardBG, 0, 0);
-        AppendAttrString(out, toolName, monoBold, accent, cardBG, 0, 0);  // 等宽工具名
-        if (args.length > 0) {
-            AppendAttrString(out, args, mono, sub, cardBG, 0, 0);
+
+        CGFloat charW = [@" " sizeWithFont:mono].width;
+        if (charW <= 0) charW = 6.0f;
+        // 卡片可用列数（留 2 列左右内边距），防御 width 未传(<=0)时给默认值。
+        CGFloat availW = (width > 0 ? width : 280.0f) - 2.0f;
+        NSUInteger cols = (NSUInteger)floorf(availW / charW);
+        if (cols < 16) cols = 16;
+        if (cols > 80) cols = 80;   // 防止异常 width 撑出超长行
+
+        // 1) 铺整行底色空格
+        NSMutableString *row = [NSMutableString string];
+        for (NSUInteger k = 0; k < cols; k++) [row appendString:@" "];
+        NSMutableAttributedString *cardLine = [[[NSMutableAttributedString alloc]
+            initWithString:row
+                attributes:[NSDictionary dictionaryWithObjectsAndKeys:
+                    mono, NSFontAttributeName,
+                    sub, NSForegroundColorAttributeName,
+                    cardBG, NSBackgroundColorAttributeName, nil]] autorelease];
+
+        // 2) 状态标签放最后（右对齐），截断过长状态
+        NSUInteger statusLen = MIN([statusText length], cols);
+        NSString *statusClipped = [statusText substringToIndex:statusLen];
+        NSUInteger statusLoc = cols - statusLen - 1;
+        if (statusLoc < 1) statusLoc = 1;
+        [cardLine replaceCharactersInRange:NSMakeRange(statusLoc, statusLen)
+                                 withString:statusClipped];
+        [cardLine addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
+            mono, NSFontAttributeName,
+            statusColor, NSForegroundColorAttributeName,
+            cardBG, NSBackgroundColorAttributeName, nil]
+                          range:NSMakeRange(statusLoc, statusLen)];
+
+        // 3) 工具名放最左（accent 加粗）
+        NSUInteger nameLen = MIN([toolName length], (statusLoc - 2));
+        NSString *nameClipped = [toolName substringToIndex:nameLen];
+        [cardLine replaceCharactersInRange:NSMakeRange(1, nameLen)
+                                 withString:nameClipped];
+        [cardLine addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
+            monoBold, NSFontAttributeName,
+            accent, NSForegroundColorAttributeName,
+            cardBG, NSBackgroundColorAttributeName, nil]
+                          range:NSMakeRange(1, nameLen)];
+
+        // 4) 参数跟在工具名后（灰色），截断以避免覆盖状态列
+        NSUInteger argsStart = 1 + nameLen + 1;
+        NSUInteger argsCap = (argsStart < statusLoc - 1) ? (statusLoc - 1 - argsStart) : 0;
+        if (args.length > 0 && argsCap > 0) {
+            NSUInteger argsLen = MIN([args length], argsCap);
+            NSString *argsClipped = [args substringToIndex:argsLen];
+            [cardLine replaceCharactersInRange:NSMakeRange(argsStart, argsLen)
+                                     withString:argsClipped];
+            [cardLine addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
+                mono, NSFontAttributeName,
+                sub, NSForegroundColorAttributeName,
+                cardBG, NSBackgroundColorAttributeName, nil]
+                              range:NSMakeRange(argsStart, argsLen)];
         }
-        AppendAttrString(out, @"  ", mono, sub, cardBG, 0, 0);
-        AppendAttrString(out, statusText, mono, statusColor, cardBG, 0, 0); // 状态标签
-        AppendAttrString(out, @" ", mono, sub, cardBG, 0, 0);
-        AppendAttrString(out, @"\n", mono, sub, nil, 0, 0);
-        AppendAttrString(out, @"\n", mono, sub, nil, 0, 0);
+        // replace 后长度不变（等长替换空格），cardLineLen 仍有效
+        [out appendAttributedString:cardLine];
+        [out appendAttributedString:[[[NSAttributedString alloc]
+            initWithString:@"\n" attributes:[NSDictionary dictionaryWithObjectsAndKeys:
+                mono, NSFontAttributeName, sub, NSForegroundColorAttributeName, nil]] autorelease]];
     }
 }
 

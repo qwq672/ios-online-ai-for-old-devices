@@ -131,6 +131,9 @@ static NSString * const kTokChatTextLight   = @"#2E3238";
 static NSString * const kTokChatTextDark    = @"#D7DDE4";
 static NSString * const kTokChatSubLight    = @"#6B7178";
 static NSString * const kTokChatSubDark     = @"#8D97A3";
+// v261203-7: 引用块正文专用 —— 比 sub 亮一档，解决截图 IMG_0819 引用文字偏暗。
+static NSString * const kTokQuoteTextLight  = @"#4A5058";
+static NSString * const kTokQuoteTextDark   = @"#A8B2BF";
 
 // 深色终端代码块（概念稿：无论深浅主题，代码窗都深底浅字）
 static NSString * const kTokCodeBGLight     = @"#20242B";
@@ -356,6 +359,9 @@ static NSString * const kTokToolBorderD    = @"#3A414B";
 + (UIColor *)chatBackgroundColor{ return [self _colorLight:kTokChatBGLight     dark:kTokChatBGDark]; }
 + (UIColor *)chatTextColor      { return [self _colorLight:kTokChatTextLight   dark:kTokChatTextDark]; }
 + (UIColor *)chatTextSubColor   { return [self _colorLight:kTokChatSubLight    dark:kTokChatSubDark]; }
++ (UIColor *)quoteTextColor     { return [self _colorLight:kTokQuoteTextLight  dark:kTokQuoteTextDark]; }
+// v261203-9: 角标固定橙 —— 截图 0822 建议"红色角标改橙色/去掉，色彩限制 2 个"。
++ (UIColor *)badgeColor         { return [self _colorLight:@"#E8862A" dark:@"#FF9A3C"]; }
 
 // 深色终端代码块：iOS6 拟物 + iOS7+ 扁平都用深底（概念稿两种主题都是深色代码窗）
 + (UIColor *)codeTerminalBgColor     { return [self _colorLight:kTokCodeBGLight     dark:kTokCodeBGDark]; }

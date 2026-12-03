@@ -59,6 +59,9 @@ static UIImage *sCachedPlusDark  = nil;
     // v261202-4: iPad 上 UIImagePickerController(PhotoLibrary) 必须以 popover
     // 呈现，否则模态呈现会抛异常崩溃。iOS5/6 用 UIPopoverController。
     UIPopoverController *_imagePopover;
+    // v261203-9: 输入框 placeholder（UITextView 无原生 placeholder）——
+    // 空文本时显示"发消息…"，有文本/生图模式时隐藏。
+    UILabel *_placeholderLabel;
 }
 @end
 
@@ -113,6 +116,17 @@ static UIImage *sCachedPlusDark  = nil;
         }
         [self addSubview:_textView];
 
+        // v261203-9: placeholder label（截图 0822 建议"输入框加 placeholder 发消息…"）
+        _placeholderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _placeholderLabel.text = @"发消息…";
+        _placeholderLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
+        _placeholderLabel.textColor = [iOS6Theme isDarkMode]
+            ? [UIColor colorWithWhite:0.55f alpha:1.0f]
+            : [UIColor colorWithWhite:0.65f alpha:1.0f];
+        _placeholderLabel.backgroundColor = [UIColor clearColor];
+        _placeholderLabel.userInteractionEnabled = NO;  // 不拦截点击，透传给 textView
+        [self addSubview:_placeholderLabel];
+
         // v261025-10: plus button (replaces 4 old toggle buttons).
         // buttonWithType: returns autorelease(+0); retain per ivar — the
         // v261025-7 root-cause writeup (over-release crash) applies here.
@@ -130,7 +144,7 @@ static UIImage *sCachedPlusDark  = nil;
         _plusBadge = [[UILabel alloc] initWithFrame:CGRectZero];
         _plusBadge.font = [UIFont boldSystemFontOfSize:10];
         _plusBadge.textColor = [UIColor whiteColor];
-        _plusBadge.backgroundColor = [UIColor colorWithRed:0.85f green:0.15f blue:0.15f alpha:1.0f];
+        _plusBadge.backgroundColor = [iOS6Theme badgeColor];  // v261203-9: 深红→橙
         _plusBadge.textAlignment = NSTextAlignmentCenter;
         _plusBadge.layer.cornerRadius = 9.0f;
         _plusBadge.layer.masksToBounds = YES;
@@ -363,8 +377,11 @@ static UIImage *sCachedPlusDark  = nil;
         _plusButton.layer.cornerRadius = 0.0f;
         _plusButton.layer.masksToBounds = NO;
     }
-    // Badge sits at the top-right corner of the plus button.
-    _plusBadge.frame = CGRectMake(x + btnW - 10, btnY - 4, 16, 16);
+    // v261203-5: 角标收回按钮内右上角 —— 旧 frame(x+btnW-10,w16)右缘到 x+40，
+    // 输入框左缘仅 x+46（gap≈12），加 iOS6 白影外扩 2pt 后压到输入栏首字，
+    // 真机 IMG_0823/0824 显示角标数字与"正在执行搜索…"文字重叠。
+    // 新 frame 右缘 = x+34（不越按钮），y 略上移 2pt 保持"角标"观感。
+    _plusBadge.frame = CGRectMake(x + btnW - 15, btnY - 2, 15, 15);
     x += btnW + gap;
 
     // Send button (right).
@@ -406,6 +423,10 @@ static UIImage *sCachedPlusDark  = nil;
     if (tvH < btnH) tvH = btnH;
     CGFloat tvY = topInset + (contentH - tvH) / 2.0f;
     _textView.frame = CGRectMake(tvX, tvY, tvW, tvH);
+    // v261203-9: placeholder 贴合输入框内边距（textContainerInset top5,left9）。
+    if (_placeholderLabel) {
+        _placeholderLabel.frame = CGRectMake(tvX + 9, tvY + 5, tvW - 18, MIN(tvH - 10, 22));
+    }
     // v261126-2: 单行保持胶囊（两端半圆，经典 iMessage 风格）；
     // 多行时改为固定圆角的圆角矩形 —— 若继续用 tvH/2，输入框长高后
     // 两端会被拉成大半圆"长胶囊"，视觉突兀。固定圆角让高度增长时
@@ -517,6 +538,14 @@ static UIImage *sCachedPlusDark  = nil;
     } else {
         _textView.backgroundColor = [iOS6Theme composerFieldBackgroundColor];
         _textView.layer.borderColor = [_fieldBorderUIColor CGColor];
+    }
+    // v261203-9: placeholder 文案随生图模式切换、颜色随主题、显隐随文本。
+    if (_placeholderLabel) {
+        _placeholderLabel.text = ig ? @"输入生图提示…" : @"发消息…";
+        _placeholderLabel.textColor = [iOS6Theme isDarkMode]
+            ? [UIColor colorWithWhite:0.55f alpha:1.0f]
+            : [UIColor colorWithWhite:0.65f alpha:1.0f];
+        _placeholderLabel.hidden = (_textView.text.length > 0) || ig;
     }
 }
 
@@ -780,10 +809,9 @@ static UIImage *sCachedPlusDark  = nil;
                 if (imgCount > 0) {
                     _plusBadge.hidden = NO;
                     _plusBadge.text = [NSString stringWithFormat:@"%d", (int)imgCount];
-                    // v261202-4: 与初始化徽标色一致（深红拟物球），旧代码纯红
-                    // [UIColor redColor] 在深浅主题下都突兀且 refresh 不还原。
-                    _plusBadge.backgroundColor = [UIColor colorWithRed:0.85f green:0.15f
-                                                                 blue:0.15f alpha:1.0f];
+                    // v261203-9: 与初始化徽标色一致（主题橙），旧代码深红-
+                    // 纯红混用，截图 0822 建议统一到橙色主操作色。
+                    _plusBadge.backgroundColor = [iOS6Theme badgeColor];
                 }
             });
         }
@@ -914,6 +942,11 @@ static UIImage *sCachedPlusDark  = nil;
 
 - (void)textViewDidChange:(UITextView *)textView
 {
+    // v261203-9: 空文本且非生图模式才显示 placeholder。
+    if (_placeholderLabel) {
+        BOOL imageGen = [[self class] imageGenEnabled];
+        _placeholderLabel.hidden = (textView.text.length > 0) || imageGen;
+    }
     CGSize measured = [_textView sizeThatFits:CGSizeMake(_textView.frame.size.width, CGFLOAT_MAX)];
     // v261103-53: 向上取整防止底部 1px 空白（sizeThatFits 返回小数高度）
     measured.height = (CGFloat)(NSInteger)(measured.height + 0.5f);
@@ -960,6 +993,7 @@ static UIImage *sCachedPlusDark  = nil;
         _imagePopover = nil;
     }
     [_textView release];
+    [_placeholderLabel release];  // v261203-9
     [_sendButton release];
     [_plusButton release];
     [_plusBadge release];

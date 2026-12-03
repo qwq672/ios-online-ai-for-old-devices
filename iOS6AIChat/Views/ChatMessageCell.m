@@ -230,7 +230,13 @@ static NSMutableSet *gStreamingMessageIDs = nil;
 + (CGFloat)aiTextWidthForOuterWidth:(CGFloat)outerWidth
 {
     CGFloat contentW = [self contentMaxWidthForOuterWidth:outerWidth];
-    CGFloat w = contentW - 2 - 6 - 4 - 8 - 10;  // = contentW - 30
+    // v261203-4: 旧公式 contentW-30 比 UITextView 真实可用宽度宽 12pt。
+    // 真实链路：bubbleWidth=contentMaxWidth → contentW_框=bubbleWidth-12；
+    // 框内文字可用 = 框宽 - textContainerInset左右(10+10) - lineFragmentPadding(5+5)
+    //             = contentMaxWidth - 12 - 20 - 10 = contentMaxWidth - 42。
+    // 测量按 -30 换行（行数偏少），渲染按 -42（行数偏多）→ 多出的行画出框外
+    // 压到下方按钮/下一条。改为 -42 与渲染严格同源。
+    CGFloat w = contentW - 12.0f - 20.0f - 10.0f;  // = contentW - 42
     if (w < 60) w = 60;
     return w;
 }
@@ -1575,13 +1581,13 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     CGFloat genImgH = 0;
     BOOL isGenImage = [_message isImageGenResult];
     if (isGenImage) {
-        // v261202-4: 与渲染 frame、heightForMessage 同源，修 iPad 图片框错配。
+        // v261203-3: 固定正方形框，与 heightForMessage 的 square estimate 严格同源。
+        // 旧代码这里按解码后的真实宽高比算 genImgH（竖图可达 476pt），但行高
+        // 测量端永远是 gimgW(272) 的方形估算 → 竖图高出 200pt 压到下一条消息、
+        // 底部被输入栏裁。UIImageView.contentMode=AspectFit 已保证非方形图
+        // 在方形框内等比缩放居中、不裁切，所以固定方形是零风险同源方案。
         CGFloat gimgW = [ChatMessageCell genImageDisplayWidthForOuterWidth:self.bounds.size.width];
         genImgH = gimgW;
-        UIImage *gimg = _generatedImageView.image;
-        if (gimg && gimg.size.width > 0 && gimg.size.height > 0) {
-            genImgH = floorf(gimgW * gimg.size.height / gimg.size.width);
-        }
     }
 
     BOOL thinkingLive = [ChatMessageCell _isThinkingLive:_message];
@@ -1800,22 +1806,28 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     CGFloat textFrameY = yOffset;
     CGFloat textFrameH = textH;
     if (!_textView.hidden && hasVisibleText) {
-        // v261202-4: 按实际 textContainerInset 取上下内边距 —— 旧代码硬编码
-        // 7+7（用户气泡值），但 AI 面板 inset 是 (4,4,4,4)，多估 6pt → AI 文字
-        // 的垂直居中位置与用户气泡规则不一致（用户抱怨文字偏上/偏下残余）。
-        CGFloat insetV = useBubble ? 7.0f : 4.0f;
-        CGFloat naturalH = textRect.size.height + insetV + insetV + 4.0f;
-        CGFloat slack = textH - naturalH;
-        if (slack > 1.0f) {
-            textFrameY = yOffset + floorf(slack / 2.0f);
-            textFrameH = naturalH;
+        // v261203-1: 撤销 v261202-4 的 naturalH shrink —— 那是末行被裁的元凶。
+        // 旧代码把 frame 缩成 textRect+inset+4，把 _coreBubbleHeight 里专门防
+        // boundingRectWithSize 低估一行(~17pt)的 safety(26/30pt) 整个丢掉，
+        // scrollEnabled=NO 时末行画出 frame 被裁（真机 IMG_0813/0815/0820 确认）。
+        // 修复：保持完整 textH（含 safety），仅当富余很多时最多下移 3pt 改善
+        // "偏上"观感，绝不缩小框高 —— 宁可略偏上，也绝不裁最后一行。
+        // 注：真实 textContainerInset 上下均为 7（与 useBubble 无关，见 init）。
+        CGFloat minNeeded = textRect.size.height + 14.0f;
+        CGFloat slack = textH - minNeeded;
+        if (slack > 6.0f) {
+            textFrameY = yOffset + MIN(3.0f, floorf((slack - 6.0f) / 2.0f));
         }
     }
     _textView.frame = CGRectMake(contentX, textFrameY, contentW, textFrameH);
 
-    // Images at bottom of bubble.
+    // Images: v261203-2 紧随实际文字底，不再钉在气泡底部 —— 修 IMG_0812/0813
+    // 文字与缩略图之间 100+pt 的巨大空隙。
     if (imgCount > 0) {
-        CGFloat imgY = bubbleHeight - imagesH - 4;
+        CGFloat imgY = (hasVisibleText && !_textView.hidden)
+            ? textFrameY + textRect.size.height + 14.0f + 6.0f
+            : bubbleHeight - imagesH - 4;
+        if (imgY + imagesH > bubbleHeight - 4) imgY = bubbleHeight - imagesH - 4;
         for (NSUInteger i = 0; i < imgCount; i++) {
             UIView *iv = [_imageViews objectAtIndex:i];
             CGRect f = iv.frame;
