@@ -168,18 +168,20 @@ static NSCache *gIRStateCache = nil;
         return fast ?: [[[NSAttributedString alloc] initWithString:content] autorelease];
     }
 
+    // v261205 线程安全修复：NSCache 会自动驱逐（countLimit/costLimit/内存压力），
+    // 且完成回调与流式回调可能在同 mid 重叠。把 st 的取出、ivar 读写、state
+    // 更新全部放进同一把 @synchronized 锁，并在锁内 retain 住 st，杜绝 UAF。
+    // 解析本身（MarkdownParser/boundingRect）放锁外执行以避免长时间持锁。
     IRState *st = nil;
-    @synchronized(self) {
-        st = [gIRStateCache objectForKey:mid];
-    }
-
     BOOL canIncremental = NO;
-    if (st && st->_stableAttr && st->_width == width) {
-        // 前缀比对：新 content 必须以已稳定前缀对应原文开头（纯追加）。
-        if (content.length > st->_stableCharCount &&
-            st->_stableCharCount > 0 &&
-            [content hasPrefix:[st->_content substringToIndex:st->_stableCharCount]]) {
-            canIncremental = YES;
+    @synchronized(self) {
+        st = [[gIRStateCache objectForKey:mid] retain];  // 锁内 retain，防驱逐
+        if (st && st->_stableAttr && st->_width == width) {
+            if (content.length > st->_stableCharCount &&
+                st->_stableCharCount > 0 &&
+                [content hasPrefix:[st->_content substringToIndex:st->_stableCharCount]]) {
+                canIncremental = YES;
+            }
         }
     }
 
@@ -221,42 +223,38 @@ static NSCache *gIRStateCache = nil;
             [gIRStateCache setObject:newState forKey:mid cost:content.length * 2];
         }
         [newState release];
+        [st release];  // v261205: 释放锁内 retain
         return full;
     }
 
     // ============ 增量快路径 ============
-    // 稳定区间 = [旧 stableCharCount, 新 stablePrefixLength)
+    // 先读取旧稳定前缀的快照（锁内，st 已被 retain 住，安全）。
+    NSUInteger oldStableCount = 0;
+    NSAttributedString *stableSnapshot = nil;
+    @synchronized(self) {
+        oldStableCount = st->_stableCharCount;
+        stableSnapshot = [st->_stableAttr retain];  // 快照 retain，锁外解析用
+    }
+
     NSUInteger newStableLen = [self _stablePrefixLength:content];
     NSMutableAttributedString *result = nil;
 
-    if (newStableLen > st->_stableCharCount) {
-        // 有新的完整行稳定下来了：只解析这段增量，追加到 stableAttr。
+    if (newStableLen > oldStableCount) {
+        // 有新的完整行稳定下来了：只解析这段增量，追加到 stableSnapshot。
         NSString *incrementalText = [content substringWithRange:
-                                     NSMakeRange(st->_stableCharCount,
-                                                 newStableLen - st->_stableCharCount)];
+                                     NSMakeRange(oldStableCount, newStableLen - oldStableCount)];
         NSAttributedString *incAttr = [MarkdownParser attributedStringFromMarkdown:incrementalText
                                                                            baseFont:baseFont
                                                                               width:width
                                                                                fast:YES];
         if (!incAttr) incAttr = [[[NSAttributedString alloc] initWithString:incrementalText] autorelease];
 
-        result = [[[NSMutableAttributedString alloc] initWithAttributedString:st->_stableAttr] autorelease];
+        result = [[[NSMutableAttributedString alloc] initWithAttributedString:stableSnapshot] autorelease];
         [result appendAttributedString:incAttr];
-
-        // 更新稳定前缀（含刚追加的增量）。
-        NSString *newStableText = [content substringToIndex:newStableLen];
-        @synchronized(self) {
-            NSString *oldContent = st->_content;
-            st->_content = [newStableText copy];
-            [oldContent release];
-            NSAttributedString *oldStable = st->_stableAttr;
-            st->_stableAttr = [result copy];
-            [oldStable release];
-            st->_stableCharCount = newStableLen;
-        }
     } else {
-        result = [[[NSMutableAttributedString alloc] initWithAttributedString:st->_stableAttr] autorelease];
+        result = [[[NSMutableAttributedString alloc] initWithAttributedString:stableSnapshot] autorelease];
     }
+    [stableSnapshot release];
 
     // 追加尾部未闭合行（每次重解析，通常只有一行，O(单行)）。
     if (newStableLen < content.length) {
@@ -269,12 +267,25 @@ static NSCache *gIRStateCache = nil;
         [result appendAttributedString:tailAttr];
     }
 
-    // 保存完整渲染结果供复用（下一次同内容命中）。
+    // 更新 state（锁内，st 仍被 retain 住）。重新校验前缀仍匹配 —— 期间若完成
+    // 回调改过 st，则放弃本次增量写回，仅返回结果，避免覆盖完成态。
     @synchronized(self) {
-        NSAttributedString *oldAttr = st->_attr;
-        st->_attr = [result copy];
-        [oldAttr release];
+        if (st->_stableAttr && st->_stableCharCount == oldStableCount &&
+            st->_width == width) {
+            NSString *newStableText = [content substringToIndex:newStableLen];
+            NSString *oldContent = st->_content;
+            st->_content = [newStableText copy];
+            [oldContent release];
+            NSAttributedString *oldStable = st->_stableAttr;
+            st->_stableAttr = [result copy];
+            [oldStable release];
+            st->_stableCharCount = newStableLen;
+            NSAttributedString *oldAttr = st->_attr;
+            st->_attr = [result copy];
+            [oldAttr release];
+        }
     }
+    [st release];  // v261205: 释放锁内 retain
     return result;
 }
 
