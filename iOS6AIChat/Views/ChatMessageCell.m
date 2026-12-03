@@ -37,6 +37,11 @@ static NSMutableDictionary *gExpandedThinking = nil;  // messageID -> @"1"
 // path runs once on completion.
 static NSMutableSet *gStreamingMessageIDs = nil;
 
+// v261204/261205: AI 面板顶部铭牌头像 header 高度（用户气泡/错误气泡为 0）。
+// 必须在文件顶部定义 —— measurement(_heightForMessageInternal) 与
+// 布局(_layoutInternal) 都引用它，且 layout 出现在旧定义位置之前。
+static CGFloat const kAvatarHeaderH = 34.0f;
+
 @interface ChatMessageCell () {
     BOOL _thinkingCollapsed;
     NSMutableArray *_imageViews;
@@ -50,6 +55,9 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     UIColor *_thumbHairlineUIColor;
     UIView *_accentLine;
     UIColor *_accentLineColor;
+    // v261205: AI 面板顶部铭牌头像（用户消息不加）
+    UIImageView *_avatarPlate;
+    UILabel *_avatarNameLabel;
     // v261103-33: 穿插思考卡片 — 从 content 解析出的 section 数组
     // 每个 section = NSMutableDictionary: {type, title, content, toggle, label, sep, collapsed, height}
     // type: "thinking" / "text" / "tool"
@@ -446,6 +454,20 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         _accentLine.backgroundColor = [UIColor clearColor];
         _accentLine.hidden = YES;
         [self.contentView addSubview:_accentLine];
+
+        // v261205: AI 面板铭牌头像（青瓷绿矢量底 + 角色名）。用户消息不用。
+        // 加在 _bubble 内，位于文字上方 header 区。
+        _avatarPlate = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _avatarPlate.contentMode = UIViewContentModeScaleAspectFit;
+        _avatarPlate.hidden = YES;
+        [_bubble addSubview:_avatarPlate];
+        _avatarNameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _avatarNameLabel.backgroundColor = [UIColor clearColor];
+        _avatarNameLabel.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
+        _avatarNameLabel.textColor = [iOS6Theme secondaryTextColor];
+        _avatarNameLabel.text = @"AI";
+        _avatarNameLabel.hidden = YES;
+        [_bubble addSubview:_avatarNameLabel];
 
         _textView = [[UITextView alloc] initWithFrame:CGRectZero];
         _textView.backgroundColor = [UIColor clearColor];
@@ -1706,8 +1728,28 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     CGFloat contentX = useBubble ? 4 : 8;
     CGFloat contentW = useBubble ? (bubbleWidth - 8) : (bubbleWidth - 12);
 
+    // v261205: AI 面板顶部铭牌头像 —— 占据 headerH，文字内容整体下移。
+    // 用户气泡/错误气泡不显示头像（headerH=0），yOffset 保持 4 不变。
+    BOOL showAvatar = (isAI && !useBubble);
+    _avatarPlate.hidden = !showAvatar;
+    _avatarNameLabel.hidden = !showAvatar;
+    if (showAvatar) {
+        CGFloat plateSide = headerH - 6.0f;  // 28pt 铭牌
+        CGFloat plateX = contentX + 2.0f;
+        CGFloat plateY = 5.0f;
+        _avatarPlate.frame = CGRectMake(plateX, plateY, plateSide, plateSide);
+        UIImage *plate = [IconDrawing avatarPlateImageForAI:YES
+                                                       size:CGSizeMake(plateSide, plateSide)
+                                                       flat:[iOS6Theme isFlatUI]];
+        if (_avatarPlate.image != plate) _avatarPlate.image = plate;
+        _avatarNameLabel.frame = CGRectMake(plateX + plateSide + 6.0f,
+                                            plateY + (plateSide - 16.0f) / 2.0f,
+                                            contentW - plateSide - 10.0f, 16.0f);
+    }
+
     // Place thinking block at top of bubble.
-    CGFloat yOffset = 4;
+    // v261205: AI 面板内容从头像 header 之下开始（同源：headerH 已计入 bubbleHeight）。
+    CGFloat yOffset = 4.0f + (showAvatar ? headerH : 0.0f);
     if (!_sectionsContainer.hidden) {
         // v261103-40: 穿插布局 — 遍历 _inlineSections 按 type 堆叠
         // type=text: UILabel 文字段
@@ -1907,8 +1949,7 @@ static NSMutableSet *gStreamingMessageIDs = nil;
  *
  * 改 safety/insetV/vPad/tailH 只改这里一处，两处自动同步。
  */
-// v261204: AI 面板顶部铭牌头像 header 高度（用户气泡/错误气泡传 0）。
-static CGFloat const kAvatarHeaderH = 34.0f;
+// v261204: AI 面板顶部铭牌头像 header 高度 —— 定义已上移至文件顶部。
 
 + (CGFloat)_coreBubbleHeightWithTextHeight:(CGFloat)textHeight
                                 textHidden:(BOOL)hidden
@@ -2180,9 +2221,11 @@ static CGFloat const kAvatarHeaderH = 34.0f;
         CGFloat genImgH = gimgW;   // square estimate
         CGFloat captionH = textRect.size.height;
         if (captionH < 20) captionH = 20;
+        CGFloat genHeaderH = (!message.isUser && !useBubble) ? kAvatarHeaderH : 0;
         CGFloat coreH = [self _coreBubbleHeightWithTextHeight:captionH
                                                   textHidden:NO
-                                                   useBubble:useBubble];
+                                                   useBubble:useBubble
+                                                     headerH:genHeaderH];
         CGFloat genBubbleHeight = coreH + genImgH;
         CGFloat genResult = genBubbleHeight + 2 * verticalPad + buttonH;
         if (genResult < 50) genResult = 50;
@@ -2275,6 +2318,9 @@ static CGFloat const kAvatarHeaderH = 34.0f;
     UILabel *vil = _variantIndexLabel;      _variantIndexLabel = nil;
     // v261025-8: 生图 result view.
     UIImageView *giv = _generatedImageView; _generatedImageView = nil;
+    // v261205: AI 铭牌头像（bubble subview，snapshot 后先置 nil 防重入）
+    UIImageView *avp = _avatarPlate;        _avatarPlate = nil;
+    UILabel *avn = _avatarNameLabel;        _avatarNameLabel = nil;
 
     // Release the VIEWS first (so each view's layer.dealloc can do its
     // CGColorRelease cleanly), THEN release the retained UIColor ivars
@@ -2283,6 +2329,8 @@ static CGFloat const kAvatarHeaderH = 34.0f;
     // dangling ref → SIGSEGV in QuartzCore. The layer's CGColorRelease
     // brings RC 2→1 (we still hold one), then our release 1→0.
     [bubble release];
+    [avp release];  // v261205: 铭牌头像（在 bubble 之后，视图层已 tear down）
+    [avn release];
     [tv release];
     [msg release];
     [attr release];

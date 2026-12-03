@@ -240,7 +240,7 @@ static NSCache *gIRStateCache = nil;
                                                                                fast:YES];
         if (!incAttr) incAttr = [[[NSAttributedString alloc] initWithString:incrementalText] autorelease];
 
-        result = [NSMutableAttributedString attributedStringWithAttributedString:st->_stableAttr];
+        result = [[[NSMutableAttributedString alloc] initWithAttributedString:st->_stableAttr] autorelease];
         [result appendAttributedString:incAttr];
 
         // 更新稳定前缀（含刚追加的增量）。
@@ -255,7 +255,7 @@ static NSCache *gIRStateCache = nil;
             st->_stableCharCount = newStableLen;
         }
     } else {
-        result = [NSMutableAttributedString attributedStringWithAttributedString:st->_stableAttr];
+        result = [[[NSMutableAttributedString alloc] initWithAttributedString:st->_stableAttr] autorelease];
     }
 
     // 追加尾部未闭合行（每次重解析，通常只有一行，O(单行)）。
