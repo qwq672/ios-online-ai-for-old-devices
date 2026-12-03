@@ -626,6 +626,13 @@ cleanup:
     [self performSelectorOnMainThread:@selector(_deliverError:)
                            withObject:error
                         waitUntilDone:NO];
+    // v261204: 早期失败（no URL / no scheme / no host 等，见 :112-153）直接 return，
+    // 跳过 cleanup 段末尾的 _clearNetworkThread → NSThread(target:self) 与
+    // self.networkThread 互持的环永不打破，client+thread 永久泄漏。此处统一补上
+    // （幂等，cleanup 段重复调用置 nil 无害），覆盖所有失败路径。
+    [self performSelectorOnMainThread:@selector(_clearNetworkThread)
+                           withObject:nil
+                        waitUntilDone:NO];
 }
 
 - (void)_deliverError:(NSError *)error

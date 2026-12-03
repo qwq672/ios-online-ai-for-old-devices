@@ -47,6 +47,12 @@ NSString *const ChatViewControllerConversationIDKey               = @"conversati
 
 static NSString *const kCellReuseID = @"ChatMessageCell";
 
+// v261204: 搜索状态横幅高度常量。v261203 及更早版本在 _adjustForComposerHeight
+// 里隐藏横幅时把 frame.size.height 写成 0，下次显示 _showSearchStatus 读到 0 →
+// 横幅塌成 0 高、label 溢出盖住 composer 加号徽标（真机截图 0823/0824
+// "正在执行搜索"被红色角标遮挡）。改为恒定高度，只切 hidden 与 origin.y。
+static CGFloat const kSearchStatusHeight = 24.0f;
+
 #pragma mark - v261025-8: full-screen generated-image viewer
 
 // Minimal tap-to-dismiss image viewer (iOS 6 compatible, MRC). Presented
@@ -559,8 +565,10 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     // 呈现、不像缺失"）。旧 0.22 太靠上、下方大片空白像加载失败。
     CGFloat labelW = frame.size.width - 32;
     CGFloat baseY = frame.size.height * 0.34;
-    _greetingLine1Label = [[UILabel alloc] initWithFrame:CGRectMake(16, baseY, labelW, 32)];
-    _greetingLine1Label.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:22]];
+    _greetingLine1Label = [[UILabel alloc] initWithFrame:CGRectMake(16, baseY, labelW, 38)];
+    // v261204: 问候语 22→26pt（截图 IMG_0822 AI 建议"放大问候语…让空态更像呈现"），
+    // 高度 32→38 容得下大字；_relayoutEmptyPlaceholder 同步同源。
+    _greetingLine1Label.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:26]];
     _greetingLine1Label.textColor = [iOS6Theme textColor];
     _greetingLine1Label.textAlignment = NSTextAlignmentCenter;
     _greetingLine1Label.backgroundColor = [UIColor clearColor];
@@ -575,7 +583,7 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                                             UIViewAutoresizingFlexibleBottomMargin);
     [_emptyPlaceholderView addSubview:_greetingLine1Label];
 
-    _greetingLine2Label = [[UILabel alloc] initWithFrame:CGRectMake(16, baseY + 36, labelW, 24)];
+    _greetingLine2Label = [[UILabel alloc] initWithFrame:CGRectMake(16, baseY + 44, labelW, 26)];
     _greetingLine2Label.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
     _greetingLine2Label.textColor = [iOS6Theme secondaryTextColor];
     _greetingLine2Label.textAlignment = NSTextAlignmentCenter;
@@ -594,7 +602,7 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
         showSuggestions = [[NSUserDefaults standardUserDefaults] boolForKey:@"showSuggestions"];
     }
     if (showSuggestions) {
-        CGFloat chipsY = baseY + 80;
+        CGFloat chipsY = baseY + 92;  // v261204: 问候语放大后同步下移（与 relayout 同源）
         CGFloat chipsH = 44;
         // The scroll view is full-width but chips are laid out side-by-side.
         // visible chips count = 3 (per user spec). Each chip is
@@ -656,6 +664,35 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     return presets;
 }
 
+// v261204: chip 短标签（平行数组，与 _suggestionPresets 一一对应）。
+// 真机截图 IMG_0820 三个 chip 全部被截成"最近发生了什…""写一封关于春…"，
+// 观感粗糙。chip 上只显示 ≤7 字的短标签，点击仍填入下方完整 prompt，
+// 兼顾观感与功能（不改用户实际发送内容）。
++ (NSArray *)_suggestionShortLabels
+{
+    static NSArray *labels = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        labels = [@[
+            @"最近新鲜事",
+            @"哪家 AI 最强",
+            @"写春天诗",
+            @"快速排序",
+            @"量子纠缠",
+            @"3GS 亮点",
+            @"推荐好书",
+            @"今天吃啥",
+            @"讲个笑话",
+            @"学编程",
+            @"天空为何蓝",
+            @"介绍你自己",
+            @"翻译示例",
+            @"现在几点"
+        ] retain];
+    });
+    return labels;
+}
+
 // v261202-4: iPad 旋转 / 字号改变后按当前 bounds 重排空态欢迎语与建议 chip。
 // 旧代码只在 _buildEmptyPlaceholder 里算一次 frame，旋转后 autoresizing 改了
 // 宽度但 y 仍按旧 heights*0.22、chip 宽度按旧 bounds → 位置比例错乱。
@@ -666,15 +703,16 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     CGFloat labelW = frame.size.width - 32;
     CGFloat baseY = frame.size.height * 0.34;  // v261203-8: 与 build 同源（原 0.22）
     if (_greetingLine1Label) {
-        _greetingLine1Label.frame = CGRectMake(16, baseY, labelW, 32);
-        _greetingLine1Label.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:22]];
+        // v261204: 与 _buildEmptyPlaceholder 同源（26pt 大字/38 高，见 build 处注释）。
+        _greetingLine1Label.frame = CGRectMake(16, baseY, labelW, 38);
+        _greetingLine1Label.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:26]];
     }
     if (_greetingLine2Label) {
-        _greetingLine2Label.frame = CGRectMake(16, baseY + 36, labelW, 24);
+        _greetingLine2Label.frame = CGRectMake(16, baseY + 44, labelW, 26);
         _greetingLine2Label.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
     }
     if (_suggestionScrollView) {
-        _suggestionScrollView.frame = CGRectMake(0, baseY + 80, frame.size.width, 44);
+        _suggestionScrollView.frame = CGRectMake(0, baseY + 92, frame.size.width, 44);
         [self _populateSuggestionChips];
     }
 }
@@ -687,6 +725,7 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
         [v removeFromSuperview];
     }
     NSArray *presets = [ChatViewController _suggestionPresets];
+    NSArray *shortLabels = [ChatViewController _suggestionShortLabels];
     CGFloat gap = 8.0f;
     CGFloat padX = 12.0f;
     // Visible chip width: 3 chips fit in the viewport. Compute as
@@ -702,7 +741,10 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
     // Lay out all chips horizontally.
     CGFloat x = padX;
     for (NSUInteger i = 0; i < [presets count]; i++) {
-        NSString *text = [presets objectAtIndex:i];
+        // v261204: 显示短标签，避免长文案被截成"…"（IMG_0820）；点击填入仍用完整 prompt。
+        NSString *text = (i < [shortLabels count])
+            ? [shortLabels objectAtIndex:i]
+            : [presets objectAtIndex:i];
         // v261103-8: FIX CRASH — was UIButtonTypeRoundedRect which has its
         // own internal background on iOS 6. Setting custom backgroundColor +
         // cornerRadius on top of it caused crashes when the button was tapped
@@ -710,7 +752,7 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
         // no default background, our custom styling works cleanly.
         UIButton *chip = [UIButton buttonWithType:UIButtonTypeCustom];
         chip.frame = CGRectMake(x, 0, chipW, chipH);
-        chip.titleLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:13]];
+        chip.titleLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:14]];
         chip.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         chip.titleLabel.textAlignment = NSTextAlignmentCenter;
         [chip setTitle:text forState:UIControlStateNormal];
@@ -989,7 +1031,8 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
 - (void)_adjustForComposerHeight
 {
     CGFloat composerH = _composer.frame.size.height;
-    CGFloat statusH = _searchStatusView.hidden ? 0 : _searchStatusView.frame.size.height;
+    // v261204: 用常量高度，绝不从可能被写 0 的 frame 读回（塌缩 bug 根因）。
+    CGFloat statusH = _searchStatusView.hidden ? 0 : kSearchStatusHeight;
     // v261103-21 bug fix: 感知键盘高度。之前 _adjustForComposerHeight 漏减 kbH,
     // 导致多行输入时 tableView 延伸到键盘底下，最后一条消息被键盘盖住。
     CGFloat kbH = self.lastKeyboardHeight;
@@ -1003,9 +1046,11 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                                       self.view.bounds.size.height - kbH - composerH,
                                       self.view.bounds.size.width,
                                       composerH);
+        // v261204: 高度恒为 kSearchStatusHeight，隐藏时只把它移出布局计算，
+        // 不写 0 —— 否则下次 _showSearchStatus 读到 0 高度导致横幅塌缩。
         _searchStatusView.frame = CGRectMake(0,
                                              self.view.bounds.size.height - kbH - composerH - statusH,
-                                             self.view.bounds.size.width, statusH);
+                                             self.view.bounds.size.width, kSearchStatusHeight);
     }];
     [self _scrollToBottomAnimated:YES];
 }
@@ -1189,8 +1234,12 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
                         withIntermediateDirectories:YES
                          attributes:nil
                               error:NULL];
-                    NSString *fileName = [NSString stringWithFormat:@"gen-%@.png",
-                                           [[NSUUID UUID] UUIDString]];
+                    // v261204: NSUUID 是 iOS6+ 类，iOS5 验证版生图必崩。改用 CFUUIDCreate。
+                    CFUUIDRef _genUuid = CFUUIDCreate(kCFAllocatorDefault);
+                    CFStringRef _genUuidStr = CFUUIDCreateString(kCFAllocatorDefault, _genUuid);
+                    CFRelease(_genUuid);
+                    NSString *_genUid = [(NSString *)_genUuidStr autorelease];
+                    NSString *fileName = [NSString stringWithFormat:@"gen-%@.png", _genUid];
                     NSString *path = [genDir stringByAppendingPathComponent:fileName];
                     if ([pngData writeToFile:path atomically:YES]) {
                         capturedMsg.generatedImagePath = fileName;
@@ -2196,6 +2245,10 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
         self.pendingEditOriginalText = nil;
         return;
     }
+    // v261204: 截断前先拷出 images —— 下方 removeAllObjects 会释放 targetMsg
+    // （若其仅被 messages 数组持有），之后读 targetMsg.images 就是 use-after-free，
+    // 靠可见 cell 偶然 retain 才没崩。copy 一份 autorelease 快照，安全。
+    NSArray *editImages = targetMsg.images ? [[targetMsg.images copy] autorelease] : nil;
     // Truncate the conversation from targetIdx onward (drop the user msg + AI
     // reply + everything after).
     NSMutableArray *kept = [NSMutableArray array];
@@ -2212,7 +2265,7 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     [[ConversationStore sharedStore] saveConversation:_conversation];
     // Re-send the edited text as a fresh user message + AI placeholder.
     [self _sendUserMessage:editedText
-                   images:targetMsg.images
+                   images:editImages
              deepThinking:[ComposerView deepThinkingEnabled]
                webSearch:[ComposerView webSearchEnabled]
                  imageGen:[ComposerView imageGenEnabled]];
@@ -2232,7 +2285,8 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     self.lastKeyboardHeight = kbH;
     // v261025-1: account for the search-status banner — with the banner
     // visible the old math dropped it behind the keyboard.
-    CGFloat statusH = _searchStatusView.hidden ? 0 : _searchStatusView.frame.size.height;
+    // v261204: 用常量高度，绝不从可能被写 0 的 frame 读回（塌缩 bug 根因）。
+    CGFloat statusH = _searchStatusView.hidden ? 0 : kSearchStatusHeight;
 
     [UIView animateWithDuration:0.25 animations:^{
         _composer.frame = CGRectMake(0,
@@ -2255,7 +2309,8 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     // 会用旧值（键盘已收起但 kbH 还是之前的高度）。
     self.lastKeyboardHeight = 0;
     // v261025-1: keep the status banner above the composer on hide too.
-    CGFloat statusH = _searchStatusView.hidden ? 0 : _searchStatusView.frame.size.height;
+    // v261204: 用常量高度，绝不从可能被写 0 的 frame 读回（塌缩 bug 根因）。
+    CGFloat statusH = _searchStatusView.hidden ? 0 : kSearchStatusHeight;
     [UIView animateWithDuration:0.25 animations:^{
         _composer.frame = CGRectMake(0,
                                      self.view.bounds.size.height - _composer.bounds.size.height,

@@ -18,7 +18,11 @@
     m.role = role;
     m.content = content;
     m.createdAt = [NSDate date];
-    m.messageID = [[NSUUID UUID] UUIDString];
+    // v261204: NSUUID 是 iOS6+ 类，iOS5 验证版首次发消息即崩溃。CFUUIDCreate 全版本可用。
+    CFUUIDRef _uuid = CFUUIDCreate(kCFAllocatorDefault);
+    CFStringRef _uuidStr = CFUUIDCreateString(kCFAllocatorDefault, _uuid);
+    CFRelease(_uuid);
+    m.messageID = [(NSString *)_uuidStr autorelease];
     // v261025-6: default — no variants, live (currentVariantIndex = -1).
     m.variants = @[];
     m.currentVariantIndex = -1;
@@ -113,19 +117,22 @@
 {
     Message *copy = [[[self class] allocWithZone:zone] init];
     copy.role        = _role;
-    copy.content     = [_content copy];
-    copy.contentHTML = [_contentHTML copy];
-    copy.createdAt   = [_createdAt copy];
-    copy.messageID   = [_messageID copy];
+    // v261204: copy 属性的 setter 自身会 copy 一次；此前 [_xxx copy] 再赋值会
+    // 多产生一个 +1 且无人释放 —— ConversationStore 每次异步归档快照都泄漏。
+    // retain 属性（images/variants）同理，setter 已 retain，不再额外 copy。
+    copy.content     = _content;
+    copy.contentHTML = _contentHTML;
+    copy.createdAt   = _createdAt;
+    copy.messageID   = _messageID;
     // v261122-2: 补齐 thinking / images —— 旧实现漏拷，任何"按值拷贝"
     // （尤其 ConversationStore 异步落盘的快照）都会静默丢失思考内容和图片，
     // 归档后重新加载会丢思考块与聊天图片。
-    copy.thinking    = [_thinking copy];
-    copy.images      = [_images copy];
+    copy.thinking    = _thinking;
+    copy.images      = _images;
     // v261025-6: copy variants + index too.
-    copy.variants = [_variants copy];
+    copy.variants = _variants;
     copy.currentVariantIndex = _currentVariantIndex;
-    copy.generatedImagePath = [_generatedImagePath copy];
+    copy.generatedImagePath = _generatedImagePath;
     return copy;
 }
 

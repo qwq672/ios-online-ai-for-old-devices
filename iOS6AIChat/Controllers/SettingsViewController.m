@@ -236,7 +236,10 @@ enum {
         SettingsKeyBaseURL:             [d stringForKey:SettingsKeyBaseURL]    ?: @"https://api.openai.com",
         SettingsKeyAPIKey:              [d stringForKey:SettingsKeyAPIKey]     ?: @"",
         SettingsKeyModel:               [d stringForKey:SettingsKeyModel]      ?: [self defaultModelForProvider:[d stringForKey:SettingsKeyProvider] ?: ProviderIDOpenAI],
-        SettingsKeyTemperature:         @([d objectForKey:SettingsKeyTemperature] ? [[d stringForKey:SettingsKeyTemperature] floatValue] : 0.7f),
+        // v261204: saveSettings 用 setFloat: 存的是 NSNumber(float)，stringForKey:
+        // 对 NSNumber 返回 nil → 用户调的温度恒被重置为 0.7。改 floatForKey:
+        // 但需区分"未设置"（返回 0）与"确实设为 0"，故先判 objectForKey。
+        SettingsKeyTemperature:         @([d objectForKey:SettingsKeyTemperature] ? [d floatForKey:SettingsKeyTemperature] : 0.7f),
         SettingsKeySystemPrompt:        [d stringForKey:SettingsKeySystemPrompt] ?: NSLocalizedString(@"You are a helpful assistant.", nil),
         SettingsKeyWebSearchEnabled:    @([d boolForKey:SettingsKeyWebSearchEnabled]),
         SettingsKeyTavilyAPIKey:        [d stringForKey:SettingsKeyTavilyAPIKey] ?: @"",

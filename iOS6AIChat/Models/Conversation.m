@@ -13,7 +13,12 @@
 + (Conversation *)newConversation
 {
     Conversation *c = [[[Conversation alloc] init] autorelease];
-    c.conversationID = [[NSUUID UUID] UUIDString];
+    // v261204: NSUUID 是 iOS6+ 类，iOS5 验证版首次建会话即 unrecognized selector 崩溃。
+    // CFUUIDCreate 是 iOS2.0+ API，生成的字符串格式与 NSUUID.UUIDString 一致。
+    CFUUIDRef _uuid = CFUUIDCreate(kCFAllocatorDefault);
+    CFStringRef _uuidStr = CFUUIDCreateString(kCFAllocatorDefault, _uuid);
+    CFRelease(_uuid);
+    c.conversationID = [(NSString *)_uuidStr autorelease];
     c.title = NSLocalizedString(@"New Chat", nil);
     c.messages = [NSMutableArray array];
     c.createdAt = [NSDate date];
@@ -118,8 +123,9 @@
 - (id)copyWithZone:(NSZone *)zone
 {
     Conversation *c = [[[self class] allocWithZone:zone] init];
-    c.conversationID = [_conversationID copy];
-    c.title           = [_title copy];
+    // v261204: copy 属性 setter 自身会 copy；此前 [_xxx copy] 再赋值多一次 +1 泄漏。
+    c.conversationID = _conversationID;
+    c.title           = _title;
     // v261122-2: 深拷贝每条 Message —— 旧实现 arrayWithArray 只拷数组壳，
     // Message 对象仍与原 conversation 共享。ConversationStore 把快照丢到
     // 后台 serial queue 用 NSKeyedArchiver 归档时，主线程正在 didReceiveChunk
@@ -130,8 +136,8 @@
         [msgCopies addObject:[[m copy] autorelease]];
     }
     c.messages        = msgCopies;
-    c.createdAt       = [_createdAt copy];
-    c.updatedAt       = [_updatedAt copy];
+    c.createdAt       = _createdAt;
+    c.updatedAt       = _updatedAt;
     return c;
 }
 
