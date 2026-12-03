@@ -30,6 +30,10 @@
     // 后台 block 捕获发起时的代次，回到主线程重启流前比对：若已变（用户
     // 点了停止或切换会话），则放弃本次 relaunch，避免"停止无效/串台"。
     NSUInteger _streamGeneration;
+    // v261205: 当前在途连接对应的代次。终止回调(didFinish/didFail)入口比对，
+    // 防止 stopGenerating 后同会话重发时，旧连接的迟到回调用新流半截文本
+    // 提前终结新流（markMessageDone/落盘截断）。
+    NSUInteger _connectionGeneration;
     // v261122-1: 当前请求是否允许思考（解析层总闸）
     BOOL _requestThinkingAllowed;
 }

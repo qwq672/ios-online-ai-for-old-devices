@@ -2045,12 +2045,17 @@ static NSDateFormatter *gTimeFormatter = nil;
     CGFloat bubbleInnerVPad = 5.0f;   // v261025-11: 7->5
     CGFloat verticalPad = 3.0f;       // v261025-11: 6->3
     // v261112-4: 提前定义 useBubble/buttonH（genImage 分支需要）
-    BOOL useBubble = message.isUser || [message.content hasPrefix:@"⚠️"];
-    BOOL hasActionButtons = (message.content.length > 0);
+    // v261205 FIX: 与 _applyMessageInternal 同源 —— 用 displayedContentForMessage
+    // 而非 message.content。变体消息查看旧快照时，displayedContent 可能是错误卡
+    // (⚠️) 而 content 是正文，旧代码两处判断不一致 → useBubble 一边 YES 一边 NO
+    // → headerH 一处 34 一处 0 → 34pt 空白/重叠。
+    NSString *dispContentForMeasure = [Message displayedContentForMessage:message];
+    BOOL useBubble = message.isUser || [dispContentForMeasure hasPrefix:@"⚠️"];
+    BOOL hasActionButtons = (dispContentForMeasure.length > 0);
     CGFloat buttonH = hasActionButtons ? 26 : 0;
     // v261024-16: unified width — MUST match _applyMessageInternal and
     // _layoutInternal so the row height reflects the rendered wrap.
-    CGFloat availTextWidth = (message.isUser || [message.content hasPrefix:@"⚠️"])
+    CGFloat availTextWidth = (message.isUser || [dispContentForMeasure hasPrefix:@"⚠️"])
         ? [ChatMessageCell unifiedTextWidthForOuterWidth:width]
         : [ChatMessageCell aiTextWidthForOuterWidth:width];  // v261025-33
     if (availTextWidth < 60) availTextWidth = 60;

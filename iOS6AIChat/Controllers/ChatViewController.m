@@ -958,6 +958,12 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     if (_imageGenInProgress) {
         [[Logger sharedLogger] info:@"CHAT ⊘ image-gen cancelled by user"];
         _imageGenCancelled = YES;
+        // v261205: 立即复位生图状态（不只是 isStreaming）。旧代码只置
+        // cancelled + isStreaming=NO，_imageGenInProgress/_imageGenAssistantMessage
+        // 残留；用户接着发文本或再生图时状态错乱，迟到回调的 cleanup 还会
+        // 强行解锁新流。此处一次性清干净，过期回调仅释放资源不碰全局状态。
+        _imageGenInProgress = NO;
+        self.imageGenAssistantMessage = nil;
         // v261202-4: 立即复位发送按钮 —— 后台生图最长 240s 才回调 cleanup，
         // 旧逻辑点停止后"停止"形态会卡住数分钟且无法再发消息。幂等复位安全。
         _composer.isStreaming = NO;
@@ -1183,6 +1189,13 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            // v261205 FIX: 判断本回调是否仍属于"当前"生图请求。若期间用户
+            // 点了停止（_imageGenCancelled）或切会话/被新请求取代
+            // （imageGenAssistantMessage != capturedMsg），则这是过期回调：
+            // 资源照常释放，但绝不复位 isStreaming/清空消息指针 —— 否则
+            // 用户在生图A飞行中发的文本流会被迟到的 cleanup 强行解锁。
+            BOOL stillCurrent = (!self->_imageGenCancelled &&
+                                 self->_imageGenAssistantMessage == capturedMsg);
             // v261129-fix: 统一的 captured* 释放 + 进度复位块。所有早退
             // 路径（取消 / 非法格式 / 正常完成）都必须走这里，避免泄漏或
             // 卡在"正在生成图片…"永久转圈。用 __block bool 防重复执行。
@@ -1197,12 +1210,15 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                 [capturedAPIKey release];
                 [capturedTransitURL release];
                 [capturedMsg release];
-                self->_imageGenInProgress = NO;
-                self->_composer.isStreaming = NO;
-                // v261202-4: 所有早退路径统一清空生图消息指针。旧代码只在
-                // 成功/非法格式两处置 nil，取消/superseded 路径残留旧指针，
-                // 让下一次生图的 superseded 判断错乱 → 结果写盘后不刷新气泡。
-                self.imageGenAssistantMessage = nil;
+                // v261205: 仅"当前请求"才复位全局状态。过期回调（停止/切会话/
+                // 被取代）不得触碰 isStreaming —— 用户可能已经开始了新的文本流。
+                if (stillCurrent) {
+                    self->_imageGenInProgress = NO;
+                    self->_composer.isStreaming = NO;
+                    // v261202-4: 清空生图消息指针，让下一次生图的 superseded
+                    // 判断不因残留旧指针而错乱。
+                    self.imageGenAssistantMessage = nil;
+                }
             };
             // USER-CANCELLED (stop button) → discard the result entirely.
             // SUPERSEDED (user switched conversations / new chat while the

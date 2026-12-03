@@ -269,6 +269,8 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
 {
     // v261122-3: 新用户消息 —— 递增流代次，作废旧流的所有后台工具回调。
     _streamGeneration++;
+    // v261205: 记录在途连接代次，供终止回调比对（防旧流迟到回调串台）。
+    _connectionGeneration = _streamGeneration;
 
     // Save context for multi-turn tool use.
     self.useTransit = useTransit;
@@ -1079,6 +1081,13 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
 
 - (void)connectionDidFinishLoading:(NSURLConnection *)connection
 {
+    // v261205: 代次校验 —— stopGenerating/cancel/切会话后，旧连接的迟到
+    // didFinish 必须丢弃，否则会用新流的半截文本提前 markMessageDone + 落盘。
+    // stopGenerating 已同步投递 capturedText，丢弃重复回调是正确行为。
+    if (_connectionGeneration != _streamGeneration) {
+        [[Logger sharedLogger] info:@"NET ⊘ didFinish 丢弃（流代次已变）"];
+        return;
+    }
     NSTimeInterval dur = [NSDate timeIntervalSinceReferenceDate] - self.streamStartTs;
     // Non-2xx HTTP status → surface the REAL error instead of an empty
     // reply. Extract the upstream error message from the JSON body when
@@ -1157,6 +1166,12 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
 
 - (void)connection:(NSURLConnection *)connection didFailWithError:(NSError *)error
 {
+    // v261205: 代次校验 —— 停止/切会话后旧连接的迟到失败回调不得再 surface
+    // 到新会话（否则新流被误报错误）。
+    if (_connectionGeneration != _streamGeneration) {
+        [[Logger sharedLogger] info:@"NET ⊘ didFail 丢弃（流代次已变）"];
+        return;
+    }
     // v261103-2: removed the transit TLS fallback (https → http retry).
     // Chat no longer goes through a transit proxy, so there's no transit
     // URL to downgrade. Direct connections stay https — if iOS 6 TLS
