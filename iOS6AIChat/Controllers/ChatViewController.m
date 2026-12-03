@@ -124,6 +124,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 @property (nonatomic, retain) UILabel *greetingLine1Label;
 @property (nonatomic, retain) UILabel *greetingLine2Label;
 @property (nonatomic, retain) UIScrollView *suggestionScrollView;
+// v261205: 空态品牌锚点（CoreGraphics 矢量，非字符）
+@property (nonatomic, retain) UIImageView *brandAnchorView;
 // v261025-6: pending user-message-edit alert state. The alert (tag 600)
 // asks the user to edit their original message; on save, the conv is
 // truncated from this message onward and the (possibly edited) text is
@@ -158,6 +160,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             greetingLine1Label=_greetingLine1Label,
             greetingLine2Label=_greetingLine2Label,
             suggestionScrollView=_suggestionScrollView,
+            brandAnchorView=_brandAnchorView,
             pendingEditMessageID=_pendingEditMessageID,
             pendingEditOriginalText=_pendingEditOriginalText,
             imageGenInProgress=_imageGenInProgress,
@@ -219,6 +222,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     [_greetingLine1Label release];
     [_greetingLine2Label release];
     [_suggestionScrollView release];
+    [_brandAnchorView release];  // v261205
     // v261025-6: pending edit alert state.
     [_pendingEditMessageID release];
     [_pendingEditOriginalText release];
@@ -565,6 +569,25 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // 呈现、不像缺失"）。旧 0.22 太靠上、下方大片空白像加载失败。
     CGFloat labelW = frame.size.width - 32;
     CGFloat baseY = frame.size.height * 0.34;
+
+    // v261205: 品牌锚点 —— 问候语上方的 CoreGraphics 矢量星光图形（非字符）。
+    // 位置随问候语同源：中心 x，底部距 baseY 约 22pt。图标走 IconDrawing 缓存。
+    CGFloat anchorSide = 56.0f;
+    _brandAnchorView = [[UIImageView alloc] initWithFrame:
+        CGRectMake((frame.size.width - anchorSide) / 2.0f,
+                   baseY - anchorSide - 16.0f, anchorSide, anchorSide)];
+    _brandAnchorView.contentMode = UIViewContentModeScaleAspectFit;
+    _brandAnchorView.backgroundColor = [UIColor clearColor];
+    UIColor *anchorColor = [iOS6Theme isDarkMode]
+        ? [iOS6Theme accentDeepColor] : [iOS6Theme tintColor];
+    _brandAnchorView.image = [IconDrawing imageForType:IconTypeSparkle
+                                                   size:CGSizeMake(anchorSide, anchorSide)
+                                                  color:anchorColor];
+    _brandAnchorView.autoresizingMask = (UIViewAutoresizingFlexibleLeftMargin |
+                                         UIViewAutoresizingFlexibleRightMargin |
+                                         UIViewAutoresizingFlexibleBottomMargin);
+    [_emptyPlaceholderView addSubview:_brandAnchorView];
+
     _greetingLine1Label = [[UILabel alloc] initWithFrame:CGRectMake(16, baseY, labelW, 38)];
     // v261204: 问候语 22→26pt（截图 IMG_0822 AI 建议"放大问候语…让空态更像呈现"），
     // 高度 32→38 容得下大字；_relayoutEmptyPlaceholder 同步同源。
@@ -702,6 +725,18 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     CGRect frame = self.view.bounds;
     CGFloat labelW = frame.size.width - 32;
     CGFloat baseY = frame.size.height * 0.34;  // v261203-8: 与 build 同源（原 0.22）
+    // v261205: 品牌锚点与 build 同源，并随主题重建颜色
+    if (_brandAnchorView) {
+        CGFloat anchorSide = 56.0f;
+        _brandAnchorView.frame = CGRectMake((frame.size.width - anchorSide) / 2.0f,
+                                            baseY - anchorSide - 16.0f,
+                                            anchorSide, anchorSide);
+        UIColor *anchorColor = [iOS6Theme isDarkMode]
+            ? [iOS6Theme accentDeepColor] : [iOS6Theme tintColor];
+        _brandAnchorView.image = [IconDrawing imageForType:IconTypeSparkle
+                                                      size:CGSizeMake(anchorSide, anchorSide)
+                                                     color:anchorColor];
+    }
     if (_greetingLine1Label) {
         // v261204: 与 _buildEmptyPlaceholder 同源（26pt 大字/38 高，见 build 处注释）。
         _greetingLine1Label.frame = CGRectMake(16, baseY, labelW, 38);
@@ -767,6 +802,13 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         UIImage *chipBg = [iOS6Theme stretchableGlassChipImage];
         if (chipBg) {
             [chip setBackgroundImage:chipBg forState:UIControlStateNormal];
+            // v261205: chip 按下态物理下沉（预渲染 highlighted 图）
+            UIImage *chipPressed = [iOS6Theme pressedImageFromNormalImage:chipBg
+                                                                     size:CGSizeMake(chipW, chipH)
+                                                                   accent:NO];
+            if (chipPressed) {
+                [chip setBackgroundImage:chipPressed forState:UIControlStateHighlighted];
+            }
             chip.backgroundColor = [UIColor clearColor];
         } else {
             chip.backgroundColor = [iOS6Theme isDarkMode]

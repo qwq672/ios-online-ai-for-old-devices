@@ -308,6 +308,15 @@ static UIImage *sCachedPlusDark  = nil;
         }
         [_sendButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     }
+    // v261205: 按下态物理反馈 —— 由当前 normal 底图生成"下沉"highlighted 图。
+    // 用户强调"不能只是变暗"，这里用预渲染的压暗+顶部内阴影+底部反光模拟按键沉入。
+    UIImage *normalBg = [_sendButton backgroundImageForState:UIControlStateNormal];
+    UIImage *pressedBg = [iOS6Theme pressedImageFromNormalImage:normalBg
+                                                           size:CGSizeMake(40, 30)
+                                                         accent:NO];
+    if (pressedBg) {
+        [_sendButton setBackgroundImage:pressedBg forState:UIControlStateHighlighted];
+    }
 }
 
 // v261025-3: draw an inline stop icon. Cached as a static (identical to
@@ -501,9 +510,17 @@ static UIImage *sCachedPlusDark  = nil;
     UIImage *plusBg = [iOS6Theme glassButtonImageOfSize:plusSize accent:NO];
     if (plusBg) {
         [_plusButton setBackgroundImage:plusBg forState:UIControlStateNormal];
+        // v261205: 按下态物理下沉（非单纯变暗）
+        UIImage *plusPressed = [iOS6Theme pressedImageFromNormalImage:plusBg
+                                                                 size:plusSize
+                                                               accent:NO];
+        if (plusPressed) {
+            [_plusButton setBackgroundImage:plusPressed forState:UIControlStateHighlighted];
+        }
     } else {
         // iOS 7: flat — no background image, light tint.
         [_plusButton setBackgroundImage:nil forState:UIControlStateNormal];
+        [_plusButton setBackgroundImage:nil forState:UIControlStateHighlighted];
         _plusButton.backgroundColor = [UIColor clearColor];
     }
     // Draw a "+" glyph directly (avoids Helvetica glyph gaps at small sizes).

@@ -318,6 +318,16 @@ typedef enum {
 + (UIColor *)aluminumBottomColor;
 + (UIColor *)aluminumBorderColor;
 
+// v261205: 按下态物理反馈 —— 把 normal 图转成"下沉"的 highlighted 图。
+// 预渲染一次并缓存（按 size+是否accent 分键）；iOS7+ 返回 nil（用系统扁平 alpha）。
+// 效果：整体压暗 + 顶部内阴影（高光翻转）+ 底部微弱反光，模拟物理按下。
++ (UIImage *)pressedImageFromNormalImage:(UIImage *)normal
+                                    size:(CGSize)size
+                                  accent:(BOOL)accent;
+// 把一个 view 的按下变换参数（内容下沉 1pt + 阴影收缩）应用到 layer；
+// highlight=YES 按下，NO 复位。iOS5/6 拟物才生效，iOS7+ 空操作。
++ (void)applyPressedTransformToView:(UIView *)view highlighted:(BOOL)highlighted;
+
 // Type scale（pt，已乘字体缩放）
 + (CGFloat)typeH1;
 + (CGFloat)typeH2;

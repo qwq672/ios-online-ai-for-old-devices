@@ -1867,4 +1867,95 @@ static const uint8_t kNoiseCells[24] = {
     return img;  // autoreleased
 }
 
+#pragma mark - v261205: 按下态物理反馈
+
++ (UIImage *)pressedImageFromNormalImage:(UIImage *)normal
+                                    size:(CGSize)size
+                                  accent:(BOOL)accent
+{
+    // iOS7+ 走系统扁平（alpha 变暗），不生成拟物按下图。
+    if (IsIOS7OrLater()) return nil;
+    if (!normal || size.width < 2 || size.height < 2) return nil;
+
+    static NSCache *sPressedCache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sPressedCache = [[NSCache alloc] init];
+        [sPressedCache setCountLimit:48];
+    });
+    NSString *key = [NSString stringWithFormat:@"%.0fx%.0f_%d",
+                     size.width, size.height, accent ? 1 : 0];
+    UIImage *cached = [sPressedCache objectForKey:key];
+    if (cached) return cached;
+
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale < 1) scale = 1;
+    CGRect bounds = CGRectMake(0, 0, size.width, size.height);
+    UIGraphicsBeginImageContextWithOptions(bounds.size, NO, scale);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) { UIGraphicsEndImageContext(); return nil; }
+
+    // 1) 画原图（normal 玻璃/铝质底）
+    [normal drawInRect:bounds];
+
+    // 2) 整体压暗一层（模拟按键沉入阴影）
+    CGContextSetBlendMode(ctx, kCGBlendModeMultiply);
+    [[UIColor colorWithWhite:0.72f alpha:1.0f] setFill];
+    CGContextFillRect(ctx, bounds);
+
+    // 3) 顶部内阴影（高光翻转：原来的顶部高光变成凹陷暗影）
+    CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (cs) {
+        CGColorRef c0 = CGColorRetain([UIColor colorWithWhite:0.0f alpha:0.34f].CGColor);
+        CGColorRef c1 = CGColorRetain([UIColor colorWithWhite:0.0f alpha:0.0f].CGColor);
+        if (c0 && c1) {
+            const void *vals[] = { c0, c1 };
+            CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 2,
+                                              &kCFTypeArrayCallBacks);
+            if (colors) {
+                CGFloat locs[] = { 0.0f, 1.0f };
+                CGGradientRef grad = CGGradientCreateWithColors(cs, colors, locs);
+                if (grad) {
+                    // 只取顶部 12pt 的内阴影带
+                    CGFloat bandH = MIN(12.0f, size.height * 0.5f);
+                    CGContextSaveGState(ctx);
+                    CGContextClipToRect(ctx, CGRectMake(0, 0, size.width, bandH));
+                    CGContextDrawLinearGradient(ctx, grad,
+                        CGPointMake(0, 0), CGPointMake(0, bandH), 0);
+                    CGContextRestoreGState(ctx);
+                    CGGradientRelease(grad);
+                }
+                CFRelease(colors);
+            }
+        }
+        if (c1) CGColorRelease(c1);
+        if (c0) CGColorRelease(c0);
+        CGColorSpaceRelease(cs);
+    }
+
+    // 4) 底部一条微弱反光（凹陷下缘接光）
+    CGContextSetFillColorWithColor(ctx,
+        [UIColor colorWithWhite:1.0f alpha:0.10f].CGColor);
+    CGContextFillRect(ctx, CGRectMake(0, size.height - 1.0f, size.width, 1.0f));
+
+    UIImage *pressed = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    if (pressed) [sPressedCache setObject:pressed forKey:key];
+    return pressed;  // autoreleased
+}
+
++ (void)applyPressedTransformToView:(UIView *)view highlighted:(BOOL)highlighted
+{
+    // iOS7+ 系统扁平：不做位移，交给调用方 alpha 处理。
+    if (IsIOS7OrLater() || !view) return;
+    // 内容下沉 1pt + 阴影收缩。用 transform 而非改 frame，避免影响布局。
+    CGAffineTransform t = highlighted
+        ? CGAffineTransformMakeTranslation(0.0f, 1.0f)
+        : CGAffineTransformIdentity;
+    if (!CGAffineTransformEqualToTransform(view.transform, t)) {
+        view.transform = t;
+    }
+}
+
 @end

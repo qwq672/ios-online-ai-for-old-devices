@@ -41,6 +41,8 @@ static NSMutableSet *gStreamingMessageIDs = nil;
 // 必须在文件顶部定义 —— measurement(_heightForMessageInternal) 与
 // 布局(_layoutInternal) 都引用它，且 layout 出现在旧定义位置之前。
 static CGFloat const kAvatarHeaderH = 34.0f;
+// v261205: 时间格式化器（单例，NSDateFormatter 创建昂贵）
+static NSDateFormatter *gTimeFormatter = nil;
 
 @interface ChatMessageCell () {
     BOOL _thinkingCollapsed;
@@ -58,6 +60,7 @@ static CGFloat const kAvatarHeaderH = 34.0f;
     // v261205: AI 面板顶部铭牌头像（用户消息不加）
     UIImageView *_avatarPlate;
     UILabel *_avatarNameLabel;
+    UILabel *_timeLabel;  // v261205: 消息时间 meta（AI 放 header 右，用户放按钮行）
     // v261103-33: 穿插思考卡片 — 从 content 解析出的 section 数组
     // 每个 section = NSMutableDictionary: {type, title, content, toggle, label, sep, collapsed, height}
     // type: "thinking" / "text" / "tool"
@@ -87,6 +90,20 @@ static CGFloat const kAvatarHeaderH = 34.0f;
             variantPrevButton=_variantPrevButton,
             variantNextButton=_variantNextButton,
             variantIndexLabel=_variantIndexLabel;
+
+#pragma mark - 时间 meta
+
++ (NSString *)_timeStringForMessage:(Message *)message
+{
+    NSDate *d = message ? message.createdAt : nil;
+    if (!d) return @"";
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gTimeFormatter = [[NSDateFormatter alloc] init];
+        [gTimeFormatter setDateFormat:@"HH:mm"];
+    });
+    return [gTimeFormatter stringFromDate:d] ?: @"";
+}
 
 #pragma mark - Cache management (class methods)
 
@@ -468,6 +485,15 @@ static CGFloat const kAvatarHeaderH = 34.0f;
         _avatarNameLabel.text = @"AI";
         _avatarNameLabel.hidden = YES;
         [_bubble addSubview:_avatarNameLabel];
+
+        // v261205: 消息时间 meta（弱显示，AI header 右侧 / 用户气泡按钮行）
+        _timeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _timeLabel.backgroundColor = [UIColor clearColor];
+        _timeLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:10]];
+        _timeLabel.textColor = [iOS6Theme secondaryTextColor];
+        _timeLabel.textAlignment = NSTextAlignmentRight;
+        _timeLabel.hidden = YES;
+        [_bubble addSubview:_timeLabel];
 
         _textView = [[UITextView alloc] initWithFrame:CGRectZero];
         _textView.backgroundColor = [UIColor clearColor];
@@ -1733,6 +1759,7 @@ static CGFloat const kAvatarHeaderH = 34.0f;
     BOOL showAvatar = (isAI && !useBubble);
     _avatarPlate.hidden = !showAvatar;
     _avatarNameLabel.hidden = !showAvatar;
+    if (!showAvatar) _timeLabel.hidden = YES;  // v261205: cell 复用时复位
     if (showAvatar) {
         CGFloat plateSide = headerH - 6.0f;  // 28pt 铭牌
         CGFloat plateX = contentX + 2.0f;
@@ -1744,7 +1771,13 @@ static CGFloat const kAvatarHeaderH = 34.0f;
         if (_avatarPlate.image != plate) _avatarPlate.image = plate;
         _avatarNameLabel.frame = CGRectMake(plateX + plateSide + 6.0f,
                                             plateY + (plateSide - 16.0f) / 2.0f,
-                                            contentW - plateSide - 10.0f, 16.0f);
+                                            40.0f, 16.0f);
+        // 时间放 header 右侧（弱显示）
+        _timeLabel.hidden = NO;
+        _timeLabel.text = [ChatMessageCell _timeStringForMessage:_message];
+        _timeLabel.frame = CGRectMake(plateX + contentW - 56.0f,
+                                      plateY + (plateSide - 16.0f) / 2.0f,
+                                      54.0f, 16.0f);
     }
 
     // Place thinking block at top of bubble.
@@ -2321,6 +2354,7 @@ static CGFloat const kAvatarHeaderH = 34.0f;
     // v261205: AI 铭牌头像（bubble subview，snapshot 后先置 nil 防重入）
     UIImageView *avp = _avatarPlate;        _avatarPlate = nil;
     UILabel *avn = _avatarNameLabel;        _avatarNameLabel = nil;
+    UILabel *timel = _timeLabel;            _timeLabel = nil;
 
     // Release the VIEWS first (so each view's layer.dealloc can do its
     // CGColorRelease cleanly), THEN release the retained UIColor ivars
@@ -2331,6 +2365,7 @@ static CGFloat const kAvatarHeaderH = 34.0f;
     [bubble release];
     [avp release];  // v261205: 铭牌头像（在 bubble 之后，视图层已 tear down）
     [avn release];
+    [timel release];
     [tv release];
     [msg release];
     [attr release];
