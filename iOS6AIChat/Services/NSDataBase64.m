@@ -30,7 +30,8 @@ static const char base64Chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrs
     NSUInteger srcLen = strlen(src);
     
     // Strip non-base64 characters (whitespace, newlines, etc).
-    char *clean = (char *)malloc(srcLen + 1);
+    // v261205: 多留 4 字节余量，供 unpadded base64 补 '=' 用
+    char *clean = (char *)malloc(srcLen + 5);
     NSUInteger cleanLen = 0;
     for (NSUInteger i = 0; i < srcLen; i++) {
         unsigned char c = src[i];
@@ -40,10 +41,32 @@ static const char base64Chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrs
     }
     clean[cleanLen] = 0;
     
-    // Calculate output length.
+    // v261205 崩溃修复：合法 base64 的 cleanLen 必须是 4 的倍数。
+    // 非 4 倍数（如 AI 截断的 data URI / 导入的 "A=="）会导致下面 padding
+    // 减法把 NSUInteger 减成巨大值 → malloc(NULL) → dataWithBytes 空指针崩溃。
+    // 兼容策略：余数 2/3 是标准 unpadded base64，补 '=' 到 4 的倍数再解；
+    // 余数 1 是非法长度，直接拒绝。补完还要保证有至少一组完整 4 字符。
+    NSUInteger remainder = cleanLen % 4;
+    if (cleanLen == 0 || remainder == 1) {
+        free(clean);
+        return nil;
+    }
+    if (remainder != 0) {
+        NSUInteger need = 4 - remainder;
+        for (NSUInteger k = 0; k < need; k++) clean[cleanLen++] = '=';
+        clean[cleanLen] = 0;
+    }
+    // Calculate output length（先算满值，再按 padding 个数减，不会下溢：
+    // 4 字符一组最少产出 1 字节，最多 2 个 '=' padding）。
     NSUInteger outLen = (cleanLen / 4) * 3;
-    if (cleanLen >= 1 && clean[cleanLen-1] == '=') outLen--;
-    if (cleanLen >= 2 && clean[cleanLen-2] == '=') outLen--;
+    NSUInteger padding = 0;
+    if (clean[cleanLen-1] == '=') padding++;
+    if (clean[cleanLen-2] == '=') padding++;
+    if (padding >= outLen) {  // 防御：如 "====" 这类畸形串
+        free(clean);
+        return nil;
+    }
+    outLen -= padding;
     
     if (outLen == 0) {
         free(clean);
@@ -51,6 +74,10 @@ static const char base64Chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrs
     }
     
     unsigned char *out = (unsigned char *)malloc(outLen);
+    if (!out) {  // v261205: malloc 失败守卫
+        free(clean);
+        return nil;
+    }
     NSUInteger outIdx = 0;
     
     NSUInteger i = 0;

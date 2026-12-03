@@ -40,10 +40,17 @@ static NSString * const kConvFileExtension     = @"conv";
                                                                 NSUserDomainMask,
                                                                 YES) lastObject];
         _conversationsDir = [[docs stringByAppendingPathComponent:kConversationsDirName] retain];
-        [[NSFileManager defaultManager] createDirectoryAtPath:_conversationsDir
+        // v261205: 检查目录创建结果 —— 失败时归档会静默失败导致重启后全丢，
+        // 至少记录日志便于诊断（不阻断启动）。
+        NSError *dirErr = nil;
+        BOOL dirOK = [[NSFileManager defaultManager] createDirectoryAtPath:_conversationsDir
                                   withIntermediateDirectories:YES
                                                    attributes:nil
-                                                        error:NULL];
+                                                        error:&dirErr];
+        if (!dirOK) {
+            NSLog(@"[ConversationStore] WARN create dir failed: %@ — conversations may not persist",
+                  dirErr.localizedDescription ?: @"unknown");
+        }
         // v261116-3: serial queue 异步落盘，保序避免并发写同一文件竞态
         self.saveQueue = dispatch_queue_create("com.aianywhere.convsave", DISPATCH_QUEUE_SERIAL);
         [self _loadAll];

@@ -1450,7 +1450,10 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath
         return;
     }
     NSInteger imported = 0;
-    for (NSDictionary *c in convs) {
+    for (id c in convs) {
+        // v261205 崩溃修复：畸形/粘贴的 JSON 里 convs 元素可能是字符串/数字，
+        // 直接 [c objectForKey:] 会抛 unrecognized selector。先判类型。
+        if (![c isKindOfClass:[NSDictionary class]]) continue;
         NSString *b64 = [c objectForKey:@"data"];
         if (![b64 isKindOfClass:[NSString class]]) continue;
         NSData *data = [NSData dataFromBase64String:b64];
