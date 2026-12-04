@@ -508,10 +508,14 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             [ChatMessageCell markMessageDone:last.messageID];
         }
     }
-    // v261025-8: also cancel a pending image generation — its completion
-    // block checks the flag and discards the result.
+    // v261206-FIX7: 切会话/销毁时的生图处理。
+    // 旧代码置 _imageGenCancelled=YES → 完成回调(:1236)走"用户点停止"分支
+    // 直接丢弃结果，旧消息的「正在生成图片…」占位永久停留（违背 :1230-1235
+    // "切会话仍写入旧会话、切回可见"的承诺）。
+    // 正解：_imageGenCancelled 只表示"用户主动点停止"，切会话不设它；
+    // 只清指针 → 回调发现 imageGenAssistantMessage != capturedMsg →
+    // superseded=YES → 结果写进旧会话并保存，且不碰当前 UI 的 isStreaming。
     if (_imageGenInProgress) {
-        _imageGenCancelled = YES;
         _imageGenInProgress = NO;
         self.imageGenAssistantMessage = nil;
     }
@@ -1282,7 +1286,13 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                     [ChatMessageCell invalidateHeightCache];
                     [self->_tableView reloadData];
                     [self _scrollToBottomAnimated:YES];
-                    self.imageGenAssistantMessage = nil;
+                    // v261206-FIX6: 与 :1357 正常成功分支同源 —— 过期回调
+                    // (superseded) 不得清空"当前"请求的 imageGenAssistantMessage，
+                    // 否则 A 被 B 取代后 A 返回畸形数据会把 B 的指针抹掉 → B
+                    // 完成时 stillCurrent=NO → cleanup 不复位 isStreaming → 卡死。
+                    if (!superseded) {
+                        self.imageGenAssistantMessage = nil;
+                    }
                     cleanup();
                     return;
                 }

@@ -38,6 +38,15 @@
 #import <CFNetwork/CFNetwork.h>   // v261103-20: CFReadStreamCreateForStreamedHTTPRequest
 #import <dlfcn.h>                  // v261103-20: dlsym 动态加载 CFHTTPMessageSetHeaderField (iOS 6 SDK stub)
 
+// v261206-FIX4: 安全解析 JSON 对象 —— AI 工具参数/上游响应可能是 NSArray/
+// NSNull/字符串，直接强转 NSDictionary 再 objectForKey 会抛异常崩后台线程。
+// 统一走这里：非字典一律返回 nil，调用方按 nil 处理（argsDict[@"x"] 等价 nil）。
+static NSDictionary *_JSONObjectOrNil(NSData *data) {
+    if (!data || data.length == 0) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
+}
+
 // v261103-20: iOS 6 SDK 的 CFNetwork.framework 可能是 stub，CFHTTPMessageSetHeaderField
 // 符号链接时找不到。用 dlsym 动态加载，运行时从系统 dylib 解析。
 typedef void (*CFHTTPMessageSetHeaderFieldFunc)(CFHTTPMessageRef, CFStringRef, CFStringRef);
@@ -1013,13 +1022,28 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     // 之前 iOS 7+ (NSURLSession) / iOS 6 (CFNetwork) 路径 _connection 为 nil,
     // 用户点停止直接 return → 不取消流、composer 卡在 streaming 状态。
     // v261103-35 fix #2: 加 _mbedtlsClient 检查 — mbedTLS 是首选传输
-    if (!_connection && !_dataTask && !_cfReadStream && !_mbedtlsClient) {
-        // Nothing in flight — no-op (defensive; UI shouldn't allow this).
-        return;
-    }
     NSString *capturedConvID = [_conversationID retain];
     NSString *capturedText = [_accumulated copy];
     NSString *capturedThinking = [_thinkingAccumulated copy];
+
+    // v261206-FIX5: 工具执行窗口内四种 transport 都为空 —— 旧代码在这里直接
+    // return，不发 didFinish；VC 侧 compositor 的 isStreaming 只能靠 didFinish
+    // 复位，而工具回调又因代次已废放弃重启流 → 发送按钮永久卡在"停止"。
+    // 正解：无在途 transport 时也要同步投递 didFinish（带上已累积的部分文本），
+    // 让 VC 解锁；代次已递增，工具回调自然作废。
+    if (!_connection && !_dataTask && !_cfReadStream && !_mbedtlsClient) {
+        [[Logger sharedLogger] info:@"NET ⊘ stop during tool window — delivering partial to unlock composer"];
+        if ([_delegate respondsToSelector:@selector(networkService:didFinishForConversationID:fullText:)]) {
+            [_delegate networkService:self
+                  didFinishForConversationID:capturedConvID
+                                  fullText:capturedText ?: @""];
+        }
+        self.conversationID = nil;
+        [capturedConvID release];
+        [capturedText release];
+        [capturedThinking release];
+        return;
+    }
 
     [_connection cancel];
     self.connection = nil;
@@ -1611,7 +1635,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             NSString *fnName = [tc objectForKey:@"name"] ?: @"";
             NSString *args = [tc objectForKey:@"arguments"] ?: @"{}";
             NSData *argsData = [args dataUsingEncoding:NSUTF8StringEncoding];
-            NSDictionary *argsDict = [NSJSONSerialization JSONObjectWithData:argsData options:0 error:NULL] ?: @{};
+            NSDictionary *argsDict = _JSONObjectOrNil(argsData) ?: @{};  // v261206-FIX4: 类型守卫
             // v261102-1: NEW marker syntax — wrapped in :::tool fences so
             // MarkdownParser renders them as a gray box. Per-tool status
             // text follows the user's spec:
@@ -1796,9 +1820,12 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                                                               returningResponse:&locResp
                                                                           error:&reqErr];
                     if (respData && !reqErr) {
-                        NSDictionary *loc = [NSJSONSerialization JSONObjectWithData:respData
-                                                                            options:0
-                                                                              error:nil];
+                        id locRaw = [NSJSONSerialization JSONObjectWithData:respData
+                                                                    options:0
+                                                                      error:nil];
+                        // v261206-FIX4: 顶层类型守卫 —— 异常响应可能是 NSArray,
+                        // 直接 objectForKey 会抛 unrecognized selector 崩后台线程。
+                        NSDictionary *loc = [locRaw isKindOfClass:[NSDictionary class]] ? locRaw : nil;
                         if (loc && [[loc objectForKey:@"status"] isEqualToString:@"success"]) {
                             NSString *city = [loc objectForKey:@"city"] ?: @"unknown";
                             NSString *country = [loc objectForKey:@"country"] ?: @"unknown";
@@ -1831,7 +1858,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             // AI 模型如果有 vision 能力，能直接看到图片内容
             if ([fnName isEqualToString:@"get_image"]) {
                 NSData *argsData = [args dataUsingEncoding:NSUTF8StringEncoding];
-                NSDictionary *argsDict = [NSJSONSerialization JSONObjectWithData:argsData options:0 error:NULL] ?: @{};
+                NSDictionary *argsDict = _JSONObjectOrNil(argsData) ?: @{};  // v261206-FIX4: 类型守卫
                 NSString *imgURL = [argsDict objectForKey:@"url"];
                 if (![imgURL isKindOfClass:[NSString class]] || imgURL.length == 0) {
                     @synchronized(toolResults) {
@@ -1916,9 +1943,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             // message's images array (image displays in the chat).
             if ([fnName isEqualToString:@"generate_image"]) {
                 NSData *argsData = [args dataUsingEncoding:NSUTF8StringEncoding];
-                NSDictionary *argsDict = [NSJSONSerialization JSONObjectWithData:argsData
-                                                                          options:0
-                                                                            error:NULL];
+                NSDictionary *argsDict = _JSONObjectOrNil(argsData);  // v261206-FIX4: 类型守卫
                 // Defensive: prompt/size might be NSNull.
                 id promptRaw = [argsDict objectForKey:@"prompt"];
                 NSString *prompt = [promptRaw isKindOfClass:[NSString class]] ? promptRaw : nil;
@@ -2003,9 +2028,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             // using autonomousSearchKey or the chat's own apiKey.
             if ([fnName isEqualToString:@"web_search"]) {
                 NSData *argsData = [args dataUsingEncoding:NSUTF8StringEncoding];
-                NSDictionary *argsDict = [NSJSONSerialization JSONObjectWithData:argsData
-                                                                          options:0
-                                                                            error:NULL];
+                NSDictionary *argsDict = _JSONObjectOrNil(argsData);  // v261206-FIX4: 类型守卫
                 id queryRaw = [argsDict objectForKey:@"query"];
                 NSString *query = [queryRaw isKindOfClass:[NSString class]] ? queryRaw : nil;
                 // Some models may emit "search_query" (Zhipu schema).
@@ -2052,9 +2075,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             // base URL) with {"url": "..."} body.
             if ([fnName isEqualToString:@"fetch_url"]) {
                 NSData *argsData = [args dataUsingEncoding:NSUTF8StringEncoding];
-                NSDictionary *argsDict = [NSJSONSerialization JSONObjectWithData:argsData
-                                                                          options:0
-                                                                            error:NULL];
+                NSDictionary *argsDict = _JSONObjectOrNil(argsData);  // v261206-FIX4: 类型守卫
                 id urlRaw = [argsDict objectForKey:@"url"];
                 NSString *urlStr = [urlRaw isKindOfClass:[NSString class]] ? urlRaw : nil;
                 if (!urlStr || urlStr.length == 0) {
@@ -2103,9 +2124,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                 continue;
             }
             NSData *argsData = [args dataUsingEncoding:NSUTF8StringEncoding];
-            NSDictionary *argsDict = [NSJSONSerialization JSONObjectWithData:argsData
-                                                                      options:0
-                                                                        error:NULL];
+            NSDictionary *argsDict = _JSONObjectOrNil(argsData);  // v261206-FIX4: 类型守卫
             // Defensive: query might be NSNull if AI emits "query": null.
             id queryRaw = [argsDict objectForKey:@"query"];
             NSString *query = [queryRaw isKindOfClass:[NSString class]] ? queryRaw : nil;
@@ -2210,7 +2229,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                 NSString *fnName = [tc objectForKey:@"name"] ?: @"";
                 NSString *args = [tc objectForKey:@"arguments"] ?: @"{}";
                 NSData *argsData = [args dataUsingEncoding:NSUTF8StringEncoding];
-                NSDictionary *argsDict = [NSJSONSerialization JSONObjectWithData:argsData options:0 error:NULL] ?: @{};
+                NSDictionary *argsDict = _JSONObjectOrNil(argsData) ?: @{};  // v261206-FIX4: 类型守卫
                 NSString *m = nil;
                 if ([fnName isEqualToString:@"tavily_search"] ||
                     [fnName isEqualToString:@"web_search"]) {
@@ -2865,7 +2884,9 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         return nil;
     }
 
-    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    id jsonRaw = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    // v261206-FIX4: 顶层类型守卫（异常响应可能是 NSArray/NSNull）。
+    NSDictionary *json = [jsonRaw isKindOfClass:[NSDictionary class]] ? jsonRaw : nil;
     NSArray *results = [json objectForKey:@"results"];
     if (![results isKindOfClass:[NSArray class]]) {
         NSString *bodyHead = [[[NSString alloc] initWithData:data
@@ -2959,7 +2980,9 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         [[Logger sharedLogger] error:@"MODELS ✗ zero-byte response"];
         return nil;
     }
-    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    id jsonRaw = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    // v261206-FIX4: 顶层类型守卫。
+    NSDictionary *json = [jsonRaw isKindOfClass:[NSDictionary class]] ? jsonRaw : nil;
     NSArray *models = [json objectForKey:@"data"];
     if (![models isKindOfClass:[NSArray class]]) {
         [[Logger sharedLogger] error:@"MODELS ✗ 200 OK but no 'data' array"];

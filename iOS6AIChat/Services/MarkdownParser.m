@@ -1183,30 +1183,19 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         NSString *args = (cut != NSNotFound && cut < body.length)
             ? [body substringFromIndex:cut] : @"";
 
-        // v261206-FIX1: 工具状态判定重写。旧实现只认 done/✓/完成 三个英文/词，
-        // 而真实 AI 输出是「已搜索…」「已获取时间」「API 返回 401 错误」——
-        // 全部判不出完成，整条消息从头到尾卡在 calling（用户截图 IMG_0848/0851
-        // 实锤：正文都出来了工具行还挂 calling）。新规则：
-        //   ① 进行态优先：含「正在/调用中/…中/searching/loading」→ calling；
-        //   ② 完成态：含 done/✓/完成/已/成功/返回/失败/错误/结束 → done；
-        //   ③ 两者都没有 → 保守判 calling（不误报完成）。
-        // 状态文字改中文（中文界面里的英文 calling 很突兀，用户明确嫌弃）。
-        BOOL inProgress = ([body rangeOfString:@"正在"].location != NSNotFound ||
-                           [body rangeOfString:@"调用中"].location != NSNotFound ||
-                           [body rangeOfString:@"中…"].location != NSNotFound ||
-                           [body rangeOfString:@"中..."].location != NSNotFound ||
-                           [body rangeOfString:@"searching"].location != NSNotFound ||
-                           [body rangeOfString:@"loading"].location != NSNotFound);
-        BOOL finished = ([body rangeOfString:@"done"].location != NSNotFound ||
-                         [body rangeOfString:@"✓"].location != NSNotFound ||
-                         [body rangeOfString:@"完成"].location != NSNotFound ||
-                         [body rangeOfString:@"已"].location != NSNotFound ||
-                         [body rangeOfString:@"成功"].location != NSNotFound ||
-                         [body rangeOfString:@"返回"].location != NSNotFound ||
-                         [body rangeOfString:@"失败"].location != NSNotFound ||
-                         [body rangeOfString:@"错误"].location != NSNotFound ||
-                         [body rangeOfString:@"结束"].location != NSNotFound);
-        BOOL done = finished && !inProgress;
+        // v261206-FIX1c: 工具状态判定 —— 只看状态行的「前缀」，不扫全文。
+        // 教训链：①旧版只认 done/✓/完成，真实输出「已搜索…」全判 calling；
+        // ②round1 改成全文扫「已/成功/错误」，但 body 拼接了用户查询原文
+        // （正在搜索“已完成的项目”…）—— 查询词含"已"就被误标已完成。
+        // 正解：状态词固定在行首 —— NetworkService 的 marker 格式是
+        //   calling: 「正在搜索…」「获取时间中…」「正在读取…」「正在解析图片…」
+        //   done:    「已搜索…」「已获取时间」「已读取…」「已完成工具调用…」
+        // 只看开头最多 10 个字符（状态词在引号/URL 之前），查询/URL 原文不参与。
+        NSString *statusHead = [body substringToIndex:MIN((NSUInteger)10, [body length])];
+        BOOL done = ([statusHead hasPrefix:@"已"] ||
+                     [statusHead hasPrefix:@"done"] ||
+                     [statusHead hasPrefix:@"✓"] ||
+                     [statusHead hasPrefix:@"完成"]);
         UIColor *statusColor = done ? okGreen : accent;
         NSString *statusText = done ? @"已完成" : @"调用中";
 
