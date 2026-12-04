@@ -731,4 +731,48 @@
     return img;
 }
 
+// v261206: 预渲染圆角图片 —— 滚动离屏渲染根治。
+// 把圆角裁剪+描边烘焙进位图，调用方只需 UIImageView.image，
+// 不再设 layer.cornerRadius/clipsToBounds（那会在每帧触发离屏渲染）。
++ (UIImage *)roundedImage:(UIImage *)img
+               targetSize:(CGSize)targetSize
+                   radius:(CGFloat)radius
+              borderColor:(UIColor *)borderColor
+              borderWidth:(CGFloat)borderWidth
+{
+    if (!img) return nil;
+    CGSize src = img.size;
+    if (src.width <= 0 || src.height <= 0) return img;
+    if (targetSize.width <= 0 || targetSize.height <= 0) targetSize = src;
+    if (radius > targetSize.width / 2.0f) radius = targetSize.width / 2.0f;
+    if (radius > targetSize.height / 2.0f) radius = targetSize.height / 2.0f;
+
+    UIGraphicsBeginImageContextWithOptions(targetSize, NO, [img scale]);
+    CGRect rect = CGRectMake(0, 0, targetSize.width, targetSize.height);
+    // 圆角路径裁剪
+    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:radius];
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextSaveGState(ctx);
+    [path addClip];
+    // AspectFill 裁切到目标框（居中裁，不拉伸变形）
+    CGFloat scale = MAX(targetSize.width / src.width, targetSize.height / src.height);
+    CGFloat dw = src.width * scale, dh = src.height * scale;
+    CGRect drawRect = CGRectMake((targetSize.width - dw) / 2.0f,
+                                 (targetSize.height - dh) / 2.0f, dw, dh);
+    [img drawInRect:drawRect];
+    CGContextRestoreGState(ctx);
+    // 描边（内缩半个线宽，避免越界被裁）
+    if (borderColor && borderWidth > 0) {
+        CGRect strokeRect = CGRectInset(rect, borderWidth / 2.0f, borderWidth / 2.0f);
+        UIBezierPath *sp = [UIBezierPath bezierPathWithRoundedRect:strokeRect
+                                                      cornerRadius:MAX(0, radius - borderWidth / 2.0f)];
+        [borderColor setStroke];
+        [sp setLineWidth:borderWidth];
+        [sp stroke];
+    }
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out ?: img;
+}
+
 @end

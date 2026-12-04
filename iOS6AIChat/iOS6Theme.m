@@ -20,6 +20,14 @@ static NSString * const kUDKeyDarkMode  = @"theme.darkMode";
 static NSString * const kUDKeyFontSize = @"theme.fontSize";
 static NSString * const kUDKeyAccentColor = @"theme.accentColor";  // v261116-5
 
+// v261206-PERF: isDarkMode/fontSize 静态缓存 —— 这俩在滚动每一帧的
+// 颜色/字号 getter 里被调用几十次，老设备 NSUserDefaults(带锁+plist 懒加载)
+// 是实打实的主线程热点。首次读取后缓存，setter 里同步更新。
+static BOOL sDarkModeCached = NO;
+static BOOL sDarkModeInitialized = NO;
+static iOS6ThemeFontSize sFontSizeCached = iOS6ThemeFontSizeMedium;
+static BOOL sFontSizeInitialized = NO;
+
 // v261116-5: 6 预设主题色 — 亮色 / 暗色提亮
 // 默认蓝沿用原 kHexLightTint/kHexDarkTint 值，其他 5 色为新加
 static NSString * const kAccentLight[] = {
@@ -121,12 +129,12 @@ static NSString * const kHexDarkThinkingBorder   = @"#3A3A3C";   // v261103-39�
 // 纸卡 / 聊天面板
 static NSString * const kTokPaperTopLight   = @"#FFFEFB";
 static NSString * const kTokPaperBotLight   = @"#F4F1EA";
-static NSString * const kTokPaperTopDark    = @"#282E37";
-static NSString * const kTokPaperBotDark    = @"#20252D";
+static NSString * const kTokPaperTopDark    = @"#333A45";  // v261206-UI: 深色重新打光 —— 纸卡抬亮，从背景里浮起来
+static NSString * const kTokPaperBotDark    = @"#282F39";
 static NSString * const kTokPaperBorderLight = @"#C4B9A0";  // rgba(120,110,90,.22) over paper
-static NSString * const kTokPaperBorderDark  = @"#3C4A47";
+static NSString * const kTokPaperBorderDark  = @"#495655";
 static NSString * const kTokChatBGLight     = @"#ECE8E0";
-static NSString * const kTokChatBGDark      = @"#1C2027";
+static NSString * const kTokChatBGDark      = @"#20252C";  // v261206-UI: 近黑→炭灰，重新打光而非纯黑（概念稿）
 static NSString * const kTokChatTextLight   = @"#2E3238";
 static NSString * const kTokChatTextDark    = @"#D7DDE4";
 static NSString * const kTokChatSubLight    = @"#6B7178";
@@ -224,7 +232,12 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 
 + (BOOL)isDarkMode
 {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:kUDKeyDarkMode];
+    // v261206-PERF: 缓存命中零 NSUserDefaults 读（滚动热路径）。
+    if (!sDarkModeInitialized) {
+        sDarkModeCached = [[NSUserDefaults standardUserDefaults] boolForKey:kUDKeyDarkMode];
+        sDarkModeInitialized = YES;
+    }
+    return sDarkModeCached;
 }
 
 + (BOOL)isFlatUI
@@ -259,6 +272,9 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 
 + (void)setDarkMode:(BOOL)enabled
 {
+    // v261206-PERF: 同步更新缓存，避免下次读回旧值。
+    sDarkModeCached = enabled;
+    sDarkModeInitialized = YES;
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kUDKeyDarkMode];
     [[NSUserDefaults standardUserDefaults] synchronize];
     // v261025-4: drop every cached texture FIRST — pattern colors and
@@ -275,17 +291,25 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 
 + (iOS6ThemeFontSize)fontSize
 {
-    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    // On first launch (no stored value), default to Medium (1.0x).
-    // Otherwise: clamp to valid range.
-    if (![d objectForKey:kUDKeyFontSize]) return iOS6ThemeFontSizeMedium;
-    NSInteger v = [d integerForKey:kUDKeyFontSize];
-    if (v < 0 || v > 4) return iOS6ThemeFontSizeMedium;
-    return (iOS6ThemeFontSize)v;
+    // v261206-PERF: 缓存命中零 NSUserDefaults 读。
+    if (!sFontSizeInitialized) {
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        if (![d objectForKey:kUDKeyFontSize]) {
+            sFontSizeCached = iOS6ThemeFontSizeMedium;
+        } else {
+            NSInteger v = [d integerForKey:kUDKeyFontSize];
+            sFontSizeCached = (v < 0 || v > 4) ? iOS6ThemeFontSizeMedium : (iOS6ThemeFontSize)v;
+        }
+        sFontSizeInitialized = YES;
+    }
+    return sFontSizeCached;
 }
 
 + (void)setFontSize:(iOS6ThemeFontSize)size
 {
+    // v261206-PERF: 同步更新缓存。
+    sFontSizeCached = size;
+    sFontSizeInitialized = YES;
     [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)size forKey:kUDKeyFontSize];
     [[NSUserDefaults standardUserDefaults] synchronize];
     // Same notification — fontSize change should refresh all visible views.

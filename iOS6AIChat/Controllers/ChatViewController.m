@@ -118,6 +118,9 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 @property (nonatomic, retain) UIView *emptyPlaceholderView;
 @property (nonatomic, retain) UILabel *emptyTitleLabel;
 @property (nonatomic, retain) UILabel *emptyHintLabel;
+// v261206-FIX2: 键盘弹起时隐藏空态引导（品牌锚点/欢迎语/chip），
+// 否则输入时残影从输入框与键盘之间透出（用户截图 IMG_0843/0844）。
+@property (nonatomic, assign) BOOL keyboardVisible;
 // v261103-1: welcome message (2-line time-based greeting) + suggestion
 // chips strip. Shown ONLY on new (empty) conversations, not on history
 // or in-progress conversations.
@@ -157,6 +160,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             emptyPlaceholderView=_emptyPlaceholderView,
             emptyTitleLabel=_emptyTitleLabel,
             emptyHintLabel=_emptyHintLabel,
+            keyboardVisible=_keyboardVisible,
             greetingLine1Label=_greetingLine1Label,
             greetingLine2Label=_greetingLine2Label,
             suggestionScrollView=_suggestionScrollView,
@@ -890,8 +894,10 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 - (void)_updateEmptyPlaceholder
 {
     BOOL hasMessages = (_conversation && [_conversation.messages count] > 0);
+    // v261206-FIX2: 键盘弹起时一并隐藏空态引导，避免残影透出。
+    BOOL hide = hasMessages || _keyboardVisible;
     if (_emptyPlaceholderView) {
-        _emptyPlaceholderView.hidden = hasMessages;
+        _emptyPlaceholderView.hidden = hide;
     }
     // Bring the placeholder ABOVE the table view when shown (so it's
     // tappable for the hint area), but BELOW the composer + status bar.
@@ -2341,6 +2347,9 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     kbRect = [self.view convertRect:kbRect fromView:nil];
     CGFloat kbH = kbRect.size.height;
     self.lastKeyboardHeight = kbH;
+    // v261206-FIX2: 键盘弹起 → 隐藏空态引导，杜绝残影透出。
+    self.keyboardVisible = YES;
+    [self _updateEmptyPlaceholder];
     // v261025-1: account for the search-status banner — with the banner
     // visible the old math dropped it behind the keyboard.
     // v261204: 用常量高度，绝不从可能被写 0 的 frame 读回（塌缩 bug 根因）。
@@ -2366,6 +2375,9 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     // v261103-21 bug fix: 重置 lastKeyboardHeight，否则下次 _adjustForComposerHeight
     // 会用旧值（键盘已收起但 kbH 还是之前的高度）。
     self.lastKeyboardHeight = 0;
+    // v261206-FIX2: 键盘收起 → 空态时恢复引导。
+    self.keyboardVisible = NO;
+    [self _updateEmptyPlaceholder];
     // v261025-1: keep the status banner above the composer on hide too.
     // v261204: 用常量高度，绝不从可能被写 0 的 frame 读回（塌缩 bug 根因）。
     CGFloat statusH = _searchStatusView.hidden ? 0 : kSearchStatusHeight;

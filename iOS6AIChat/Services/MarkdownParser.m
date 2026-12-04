@@ -1183,12 +1183,32 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         NSString *args = (cut != NSNotFound && cut < body.length)
             ? [body substringFromIndex:cut] : @"";
 
-        // 状态：正文含 done/✓/完成 → 绿色短标签；否则 accent 色"调用中"
-        BOOL done = ([body rangeOfString:@"done"].location != NSNotFound ||
-                     [body rangeOfString:@"✓"].location != NSNotFound ||
-                     [body rangeOfString:@"完成"].location != NSNotFound);
+        // v261206-FIX1: 工具状态判定重写。旧实现只认 done/✓/完成 三个英文/词，
+        // 而真实 AI 输出是「已搜索…」「已获取时间」「API 返回 401 错误」——
+        // 全部判不出完成，整条消息从头到尾卡在 calling（用户截图 IMG_0848/0851
+        // 实锤：正文都出来了工具行还挂 calling）。新规则：
+        //   ① 进行态优先：含「正在/调用中/…中/searching/loading」→ calling；
+        //   ② 完成态：含 done/✓/完成/已/成功/返回/失败/错误/结束 → done；
+        //   ③ 两者都没有 → 保守判 calling（不误报完成）。
+        // 状态文字改中文（中文界面里的英文 calling 很突兀，用户明确嫌弃）。
+        BOOL inProgress = ([body rangeOfString:@"正在"].location != NSNotFound ||
+                           [body rangeOfString:@"调用中"].location != NSNotFound ||
+                           [body rangeOfString:@"中…"].location != NSNotFound ||
+                           [body rangeOfString:@"中..."].location != NSNotFound ||
+                           [body rangeOfString:@"searching"].location != NSNotFound ||
+                           [body rangeOfString:@"loading"].location != NSNotFound);
+        BOOL finished = ([body rangeOfString:@"done"].location != NSNotFound ||
+                         [body rangeOfString:@"✓"].location != NSNotFound ||
+                         [body rangeOfString:@"完成"].location != NSNotFound ||
+                         [body rangeOfString:@"已"].location != NSNotFound ||
+                         [body rangeOfString:@"成功"].location != NSNotFound ||
+                         [body rangeOfString:@"返回"].location != NSNotFound ||
+                         [body rangeOfString:@"失败"].location != NSNotFound ||
+                         [body rangeOfString:@"错误"].location != NSNotFound ||
+                         [body rangeOfString:@"结束"].location != NSNotFound);
+        BOOL done = finished && !inProgress;
         UIColor *statusColor = done ? okGreen : accent;
-        NSString *statusText = done ? @"done" : @"calling";
+        NSString *statusText = done ? @"已完成" : @"调用中";
 
         // v261203-6: 重绘为「整行卡片底 + 状态右对齐」。旧实现把 toolName/args/
         // status 分段 append，每段各自带底色 → 底色只铺在文字宽度上，且长参数

@@ -285,6 +285,14 @@ static NSDateFormatter *gTimeFormatter = nil;
     [self _initializeCaches];
     if (!message) return nil;
     NSString *content = message.content ?: @"";
+    // v261206-FIX3: 流式占位消息内容是「…」，渲染成近乎不可见的字形 →
+    // 屏幕上只剩一个空灰大面板（用户截图 IMG_0846 实锤）。在唯一的渲染 choke
+    // point 把它换成可见的「正在思考…」提示；cell 与 height 都走这里，天然同源。
+    // 只改渲染用字符串，不动 message.content（流式前缀比对仍以「…」为基准）。
+    BOOL placeholderHint = (!message.isUser && [content isEqualToString:@"…"]);
+    if (placeholderHint) {
+        content = @"正在思考…";
+    }
     BOOL streaming = [ChatMessageCell isMessageStreaming:message.messageID];
 
     // v261205 性能重构：流式内容走增量渲染器 —— 只对新增的稳定行做解析，
@@ -1438,22 +1446,21 @@ static NSDateFormatter *gTimeFormatter = nil;
         // v261103-52: 去掉 "\n 张图片" 文字（缩略图本身能看出，文字多余）;
         self.renderedAttr = [withImages autorelease];
 
-        // v261103-52: 缩略图 80→90，cornerRadius 6→10，加边框
-        // v261202-4: retain 边框宿主色，循环外取一次 CGColor，避免每张图
-        // 都拿 autoreleased UIColor 的悬空 CGColorRef。
+        // v261206-PERF: 圆角/描边改为在后台预烘焙进位图，主线程不再设
+        // layer.cornerRadius/clipsToBounds/border —— 彻底消除缩略图离屏渲染。
+        // 边框宿主色仍在回调里取，保留 ivar 以维持 dealloc 平衡（无害）。
         [_thumbHairlineUIColor release];
         _thumbHairlineUIColor = [[iOS6Theme hairlineColor] retain];
-        CGColorRef thumbHairlineCG = [_thumbHairlineUIColor CGColor];
         CGFloat imgW = 90, imgH = 90;
         NSUInteger imgCount = MIN([message.images count], 3);
         for (NSUInteger i = 0; i < imgCount; i++) {
             NSString *dataUrl = [message.images objectAtIndex:i];
             UIImageView *iv = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
             iv.contentMode = UIViewContentModeScaleAspectFill;
-            iv.clipsToBounds = YES;
-            iv.layer.cornerRadius = 10.0f;
-            iv.layer.borderWidth = 1.0f;
-            iv.layer.borderColor = thumbHairlineCG;
+            // v261206-PERF: 去掉 layer.cornerRadius/clipsToBounds/border ——
+            // 三者叠加让每个缩略图每帧走离屏渲染，是"滑到用户消息就卡一下"的元凶。
+            // 圆角+描边改为在后台解码回调里烘焙进位图（见下方 roundedImage）。
+            // 只用占位底色，等预渲染图回调赋值。
             iv.backgroundColor = [iOS6Theme codeBackgroundColor];  // placeholder bg
             iv.tag = 9000 + (NSInteger)i;
             [_bubble addSubview:iv];
@@ -1481,13 +1488,23 @@ static NSDateFormatter *gTimeFormatter = nil;
                     return;
                 }
                 if (img) {
-                    capturedIV.image = img;
+                    // v261206-PERF: 圆角+描边已在后台烘焙进位图，
+                    // 主线程直接赋值，滚动零离屏渲染。
+                    UIColor *border = [iOS6Theme hairlineColor];
+                    UIImage *rounded = [IconDrawing roundedImage:img
+                                                     targetSize:CGSizeMake(90, 90)
+                                                         radius:10.0f
+                                                    borderColor:border
+                                                    borderWidth:1.0f];
+                    capturedIV.image = rounded ?: img;
                 } else {
                     capturedIV.backgroundColor = [iOS6Theme secondaryTextColor];
                 }
                 [capturedIV release];
                 [capturedMsgID release];
-                [self setNeedsLayout];
+                // v261206-PERF: 3 张图回调各触发一次整 cell _layoutInternal
+                // (内含多次 boundingRect) —— 图尺寸固定 90x90、frame 已在
+                // layout 时算好，赋值 image 后无需重排，直接渲染即可。
             }];
         }
     }
