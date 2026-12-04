@@ -20,7 +20,7 @@ static NSString * const kUDKeyDarkMode  = @"theme.darkMode";
 static NSString * const kUDKeyFontSize = @"theme.fontSize";
 static NSString * const kUDKeyAccentColor = @"theme.accentColor";  // v261116-5
 
-// v261206-PERF: isDarkMode/fontSize 静态缓存 —— 这俩在滚动每一帧的
+// v261204-2-PERF: isDarkMode/fontSize 静态缓存 —— 这俩在滚动每一帧的
 // 颜色/字号 getter 里被调用几十次，老设备 NSUserDefaults(带锁+plist 懒加载)
 // 是实打实的主线程热点。首次读取后缓存，setter 里同步更新。
 static BOOL sDarkModeCached = NO;
@@ -129,12 +129,12 @@ static NSString * const kHexDarkThinkingBorder   = @"#3A3A3C";   // v261103-39�
 // 纸卡 / 聊天面板
 static NSString * const kTokPaperTopLight   = @"#FFFEFB";
 static NSString * const kTokPaperBotLight   = @"#F4F1EA";
-static NSString * const kTokPaperTopDark    = @"#333A45";  // v261206-UI: 深色重新打光 —— 纸卡抬亮，从背景里浮起来
+static NSString * const kTokPaperTopDark    = @"#333A45";  // v261204-2-UI: 深色重新打光 —— 纸卡抬亮，从背景里浮起来
 static NSString * const kTokPaperBotDark    = @"#282F39";
 static NSString * const kTokPaperBorderLight = @"#C4B9A0";  // rgba(120,110,90,.22) over paper
 static NSString * const kTokPaperBorderDark  = @"#495655";
 static NSString * const kTokChatBGLight     = @"#ECE8E0";
-static NSString * const kTokChatBGDark      = @"#20252C";  // v261206-UI: 近黑→炭灰，重新打光而非纯黑（概念稿）
+static NSString * const kTokChatBGDark      = @"#20252C";  // v261204-2-UI: 近黑→炭灰，重新打光而非纯黑（概念稿）
 static NSString * const kTokChatTextLight   = @"#2E3238";
 static NSString * const kTokChatTextDark    = @"#D7DDE4";
 static NSString * const kTokChatSubLight    = @"#6B7178";
@@ -232,7 +232,7 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 
 + (BOOL)isDarkMode
 {
-    // v261206-PERF: 缓存命中零 NSUserDefaults 读（滚动热路径）。
+    // v261204-2-PERF: 缓存命中零 NSUserDefaults 读（滚动热路径）。
     if (!sDarkModeInitialized) {
         sDarkModeCached = [[NSUserDefaults standardUserDefaults] boolForKey:kUDKeyDarkMode];
         sDarkModeInitialized = YES;
@@ -272,7 +272,7 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 
 + (void)setDarkMode:(BOOL)enabled
 {
-    // v261206-PERF: 同步更新缓存，避免下次读回旧值。
+    // v261204-2-PERF: 同步更新缓存，避免下次读回旧值。
     sDarkModeCached = enabled;
     sDarkModeInitialized = YES;
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kUDKeyDarkMode];
@@ -291,7 +291,7 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 
 + (iOS6ThemeFontSize)fontSize
 {
-    // v261206-PERF: 缓存命中零 NSUserDefaults 读。
+    // v261204-2-PERF: 缓存命中零 NSUserDefaults 读。
     if (!sFontSizeInitialized) {
         NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
         if (![d objectForKey:kUDKeyFontSize]) {
@@ -307,7 +307,7 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 
 + (void)setFontSize:(iOS6ThemeFontSize)size
 {
-    // v261206-PERF: 同步更新缓存。
+    // v261204-2-PERF: 同步更新缓存。
     sFontSizeCached = size;
     sFontSizeInitialized = YES;
     [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)size forKey:kUDKeyFontSize];
@@ -1017,7 +1017,7 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 + (UIColor *)composerBarBottomColor { return [self _colorLight:@"#CDCDD1" dark:@"#202022"]; }
 
 // Input field: "inset black glass" — clearly darker than its bar.
-+ (UIColor *)composerFieldBackgroundColor { return [self _colorLight:@"#FCFCFD" dark:@"#262B33"]; }  // v261206-UI: 输入框深色近黑→炭灰, 与背景重新打光一致
++ (UIColor *)composerFieldBackgroundColor { return [self _colorLight:@"#FCFCFD" dark:@"#262B33"]; }  // v261204-2-UI: 输入框深色近黑→炭灰, 与背景重新打光一致
 + (UIColor *)composerFieldBorderColor     { return [self _colorLight:@"#A8A8AD" dark:@"#454548"]; }
 
 // --- Tab bar selection colors (App Store reference) --------------------

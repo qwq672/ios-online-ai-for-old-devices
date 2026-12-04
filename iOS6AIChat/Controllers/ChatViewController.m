@@ -118,7 +118,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 @property (nonatomic, retain) UIView *emptyPlaceholderView;
 @property (nonatomic, retain) UILabel *emptyTitleLabel;
 @property (nonatomic, retain) UILabel *emptyHintLabel;
-// v261206-FIX2: 键盘弹起时隐藏空态引导（品牌锚点/欢迎语/chip），
+// v261204-2-FIX2: 键盘弹起时隐藏空态引导（品牌锚点/欢迎语/chip），
 // 否则输入时残影从输入框与键盘之间透出（用户截图 IMG_0843/0844）。
 @property (nonatomic, assign) BOOL keyboardVisible;
 // v261103-1: welcome message (2-line time-based greeting) + suggestion
@@ -508,7 +508,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             [ChatMessageCell markMessageDone:last.messageID];
         }
     }
-    // v261206-FIX7: 切会话/销毁时的生图处理。
+    // v261204-2-FIX7: 切会话/销毁时的生图处理。
     // 旧代码置 _imageGenCancelled=YES → 完成回调(:1236)走"用户点停止"分支
     // 直接丢弃结果，旧消息的「正在生成图片…」占位永久停留（违背 :1230-1235
     // "切会话仍写入旧会话、切回可见"的承诺）。
@@ -898,7 +898,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 - (void)_updateEmptyPlaceholder
 {
     BOOL hasMessages = (_conversation && [_conversation.messages count] > 0);
-    // v261206-FIX2: 键盘弹起时一并隐藏空态引导，避免残影透出。
+    // v261204-2-FIX2: 键盘弹起时一并隐藏空态引导，避免残影透出。
     BOOL hide = hasMessages || _keyboardVisible;
     if (_emptyPlaceholderView) {
         _emptyPlaceholderView.hidden = hide;
@@ -1286,7 +1286,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                     [ChatMessageCell invalidateHeightCache];
                     [self->_tableView reloadData];
                     [self _scrollToBottomAnimated:YES];
-                    // v261206-FIX6: 与 :1357 正常成功分支同源 —— 过期回调
+                    // v261204-2-FIX6: 与 :1357 正常成功分支同源 —— 过期回调
                     // (superseded) 不得清空"当前"请求的 imageGenAssistantMessage，
                     // 否则 A 被 B 取代后 A 返回畸形数据会把 B 的指针抹掉 → B
                     // 完成时 stillCurrent=NO → cleanup 不复位 isStreaming → 卡死。
@@ -2357,7 +2357,7 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     kbRect = [self.view convertRect:kbRect fromView:nil];
     CGFloat kbH = kbRect.size.height;
     self.lastKeyboardHeight = kbH;
-    // v261206-FIX2: 键盘弹起 → 隐藏空态引导，杜绝残影透出。
+    // v261204-2-FIX2: 键盘弹起 → 隐藏空态引导，杜绝残影透出。
     self.keyboardVisible = YES;
     [self _updateEmptyPlaceholder];
     // v261025-1: account for the search-status banner — with the banner
@@ -2385,7 +2385,7 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     // v261103-21 bug fix: 重置 lastKeyboardHeight，否则下次 _adjustForComposerHeight
     // 会用旧值（键盘已收起但 kbH 还是之前的高度）。
     self.lastKeyboardHeight = 0;
-    // v261206-FIX2: 键盘收起 → 空态时恢复引导。
+    // v261204-2-FIX2: 键盘收起 → 空态时恢复引导。
     self.keyboardVisible = NO;
     [self _updateEmptyPlaceholder];
     // v261025-1: keep the status banner above the composer on hide too.

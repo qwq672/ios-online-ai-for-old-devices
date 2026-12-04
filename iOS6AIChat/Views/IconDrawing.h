@@ -49,7 +49,7 @@ typedef enum {
 // v261204: 展开/收起 chevron（右指，展开时调用方旋转 90°）。
 + (UIImage *)chevronImageWithColor:(UIColor *)color size:(CGSize)size;
 
-// v261206: 预渲染圆角图片（CoreGraphics 裁剪 + 描边，iOS5 兼容）。
+// v261204-2: 预渲染圆角图片（CoreGraphics 裁剪 + 描边，iOS5 兼容）。
 // 用于聊天图片缩略图：把圆角烘焙进位图，滚动时不再layer.cornerRadius
 // +clipsToBounds 触发离屏渲染（老设备滑动卡顿元凶）。返回新图，autorelease。
 + (UIImage *)roundedImage:(UIImage *)img

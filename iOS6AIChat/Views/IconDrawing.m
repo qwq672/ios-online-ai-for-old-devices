@@ -731,7 +731,7 @@
     return img;
 }
 
-// v261206: 预渲染圆角图片 —— 滚动离屏渲染根治。
+// v261204-2: 预渲染圆角图片 —— 滚动离屏渲染根治。
 // 把圆角裁剪+描边烘焙进位图，调用方只需 UIImageView.image，
 // 不再设 layer.cornerRadius/clipsToBounds（那会在每帧触发离屏渲染）。
 + (UIImage *)roundedImage:(UIImage *)img

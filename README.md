@@ -2,7 +2,7 @@
 
 用 Objective-C + 纯代码 UI 写的 AI 聊天 App，为 iPhone 4 / iPod touch 4 这一代老设备设计。UI 复刻 iOS 6 的拟物质感（拉丝铝、纸卡、玻璃交互层、浮雕气泡），同一套源码通过 MRC + Theos 编出 armv7 / armv7s 二进制，并额外提供 iOS 5 验证版。
 
-当前交付版本：**v261206**（详见工作区根目录 `UI设计与体验评估笔记.md` 的 12.12 节；内部 plist / `control` 的版本号尚未同步，以 git tag 与产物文件名为准）。
+当前交付版本：**v261204-2**（详见工作区根目录 `UI设计与体验评估笔记.md` 的 12.12 节；内部 plist / `control` 的版本号尚未同步，以 git tag 与产物文件名为准）。
 
 > 项目名目前仍沿用 **iOS6AIChat**；品牌命名调整会在全部验证通过后统一进行。
 
@@ -149,7 +149,7 @@ ssh root@iphone "dpkg -i /var/mobile/iOS6AIChat_*.deb && killall SpringBoard"
 1. 下载 [Sideloadly](https://sideloadly.io/)（Win / Mac / Linux）
 2. 数据线连 iPhone，打开 Sideloadly
 3. 输入 Apple ID（生成 7 天免费开发者证书）
-4. 拖入 IPA（如 `iOS6AIChat-v261206-mega-universal-ios6-armv7-unsigned.ipa`），点 Start
+4. 拖入 IPA（如 `iOS6AIChat-v261204-2-mega-universal-ios6-armv7-unsigned.ipa`），点 Start
 5. iPhone → **设置 → 通用 → 描述文件与设备管理** → 信任你的 Apple ID
 6. 桌面出现 "AI Chat" 图标
 

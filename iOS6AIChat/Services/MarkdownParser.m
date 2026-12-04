@@ -1183,7 +1183,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         NSString *args = (cut != NSNotFound && cut < body.length)
             ? [body substringFromIndex:cut] : @"";
 
-        // v261206-FIX1c: 工具状态判定 —— 只看状态行的「前缀」，不扫全文。
+        // v261204-2-FIX1c: 工具状态判定 —— 只看状态行的「前缀」，不扫全文。
         // 教训链：①旧版只认 done/✓/完成，真实输出「已搜索…」全判 calling；
         // ②round1 改成全文扫「已/成功/错误」，但 body 拼接了用户查询原文
         // （正在搜索“已完成的项目”…）—— 查询词含"已"就被误标已完成。
@@ -1226,7 +1226,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                     cardBG, NSBackgroundColorAttributeName, nil]] autorelease];
 
         // 2) 状态标签放最后（右对齐），截断过长状态。
-        // v261206-FIX1b: 状态文字改成中文（已完成/调用中）后，中文是全角，
+        // v261204-2-FIX1b: 状态文字改成中文（已完成/调用中）后，中文是全角，
         // 在 Courier 等宽字体下每字约占 2 个 ASCII 列宽。若仍按字符数
         // (statusLen=3) 算 statusLoc，标签会右溢出卡片、与工具名/参数重叠。
         // 按「列宽」预留右侧空间，replace 仍用字符数（长度不变，range 安全）。
