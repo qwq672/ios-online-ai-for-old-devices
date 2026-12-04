@@ -1017,7 +1017,7 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 + (UIColor *)composerBarBottomColor { return [self _colorLight:@"#CDCDD1" dark:@"#202022"]; }
 
 // Input field: "inset black glass" — clearly darker than its bar.
-+ (UIColor *)composerFieldBackgroundColor { return [self _colorLight:@"#FCFCFD" dark:@"#0E0E10"]; }
++ (UIColor *)composerFieldBackgroundColor { return [self _colorLight:@"#FCFCFD" dark:@"#262B33"]; }  // v261206-UI: 输入框深色近黑→炭灰, 与背景重新打光一致
 + (UIColor *)composerFieldBorderColor     { return [self _colorLight:@"#A8A8AD" dark:@"#454548"]; }
 
 // --- Tab bar selection colors (App Store reference) --------------------

@@ -1236,10 +1236,21 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                     sub, NSForegroundColorAttributeName,
                     cardBG, NSBackgroundColorAttributeName, nil]] autorelease];
 
-        // 2) 状态标签放最后（右对齐），截断过长状态
+        // 2) 状态标签放最后（右对齐），截断过长状态。
+        // v261206-FIX1b: 状态文字改成中文（已完成/调用中）后，中文是全角，
+        // 在 Courier 等宽字体下每字约占 2 个 ASCII 列宽。若仍按字符数
+        // (statusLen=3) 算 statusLoc，标签会右溢出卡片、与工具名/参数重叠。
+        // 按「列宽」预留右侧空间，replace 仍用字符数（长度不变，range 安全）。
         NSUInteger statusLen = MIN([statusText length], cols);
         NSString *statusClipped = [statusText substringToIndex:statusLen];
-        NSUInteger statusLoc = cols - statusLen - 1;
+        // 中文字符按 2 列估算，ASCII 按 1 列。
+        NSUInteger statusColumns = 0;
+        for (NSUInteger ci = 0; ci < [statusClipped length]; ci++) {
+            unichar ch = [statusClipped characterAtIndex:ci];
+            statusColumns += (ch > 0x7F) ? 2 : 1;
+        }
+        if (statusColumns >= cols) statusColumns = cols - 1;
+        NSUInteger statusLoc = cols - statusColumns - 1;
         if (statusLoc < 1) statusLoc = 1;
         [cardLine replaceCharactersInRange:NSMakeRange(statusLoc, statusLen)
                                  withString:statusClipped];
