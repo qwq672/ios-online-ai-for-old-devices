@@ -48,8 +48,28 @@ RUN git clone --depth=1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid-src 
     ldid 2>&1 | head -2 || true
 
 # === Theos itself =========================================================
+# v261205: git clone --recursive 在部分网络下会反复 TLS 中断（submodule
+# sideband EOF）。改用 codeload tarball 逐个拉主仓 + 8 个子模块，更抗中断。
 ENV THEOS=/opt/theos
-RUN git clone --recursive --depth=1 https://github.com/theos/theos.git $THEOS && \
+RUN set -eux; \
+    mkdir -p $THEOS/vendor; \
+    fetch() { \
+      repo="$1"; dest="$2"; \
+      curl -fsSL --retry 6 --retry-all-errors --retry-delay 3 \
+           -o /tmp/t.tar.gz "https://codeload.github.com/theos/$repo/tar.gz/refs/heads/master"; \
+      mkdir -p "$dest"; \
+      tar xzf /tmp/t.tar.gz -C "$dest" --strip-components=1; \
+      rm -f /tmp/t.tar.gz; \
+    }; \
+    fetch theos $THEOS; \
+    fetch dm.pl      $THEOS/vendor/dm.pl; \
+    fetch headers    $THEOS/vendor/include; \
+    fetch lib        $THEOS/vendor/lib; \
+    fetch logos      $THEOS/vendor/logos; \
+    fetch nic        $THEOS/vendor/nic; \
+    fetch templates  $THEOS/vendor/templates; \
+    fetch swift-support $THEOS/vendor/swift-support; \
+    fetch orion      $THEOS/vendor/orion; \
     chmod -R a+rX $THEOS
 
 # === iPhoneOS 6.0 SDK =====================================================
