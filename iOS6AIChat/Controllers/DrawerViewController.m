@@ -202,13 +202,22 @@ static NSInteger const kMaxRecent = 6;
 // v261201-3: iPad 横屏时菜单 sheet 限宽靠左（QQ2010 iPad 风格：左侧列表 +
 // 右侧内容），不再粗暴拉伸到全屏宽。iPhone / iPad 竖屏沿用全宽下拉。
 // 用 bounds 宽高比判断横屏，避免 statusBarOrientation 在旋转回调里的时序问题。
+// v261205-REVEAL（笔记13.1/12.5）：菜单=底层厚板（地基，常驻左侧），
+// 界面=上层薄板（可平移）。打开菜单=把薄板右移露出厚板，不是把厚板下拉盖住内容。
+// iPhone 留 60pt peek 给右侧薄板（可点击返回）；iPad 横屏沿用限宽分栏。
 - (CGFloat)_sheetWidthForBounds:(CGRect)bounds
 {
     BOOL landscape = bounds.size.width > bounds.size.height;
     if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad && landscape) {
         return MIN(bounds.size.width, 420.0f);
     }
-    return bounds.size.width;
+    return bounds.size.width - 60.0f;
+}
+
+// 主内容薄板右移后的 x 原点：菜单宽 - 12pt 重叠（压住厚板，非并排两扇门）。
+- (CGFloat)_revealXForBounds:(CGRect)bounds
+{
+    return [self _sheetWidthForBounds:bounds] - 12.0f;
 }
 
 // v261201-1: iOS 5/6 方向授权（iOS 7+ 由 AppDelegate 的
@@ -230,13 +239,15 @@ static NSInteger const kMaxRecent = 6;
         CGRect vb = self.view.bounds;
         CGFloat W = [self _sheetWidthForBounds:vb];
         CGFloat H = vb.size.height;
-        CGFloat y = _open ? 0.0f : -H;
-        _sheetView.frame = CGRectMake(0, y, W, H);
+        // v261205-REVEAL: 厚板常驻左侧；薄板按开关态决定 x。
+        _sheetView.frame = CGRectMake(0, 0, W, H);
+        CGFloat mx = _open ? [self _revealXForBounds:vb] : 0.0f;
+        _mainNav.view.frame = CGRectMake(mx, 0, vb.size.width, H);
         if (!IsIOS7OrLater()) {
-            CGPathRef sheetShadow = CGPathCreateWithRect(
-                CGRectMake(-10.0f, H - 2.0f, W + 20.0f, 12.0f), NULL);
-            _sheetView.layer.shadowPath = sheetShadow;
-            CGPathRelease(sheetShadow);
+            CGPathRef mainShadow = CGPathCreateWithRect(
+                CGRectMake(-2.0f, 0.0f, vb.size.width + 4.0f, H), NULL);
+            _mainNav.view.layer.shadowPath = mainShadow;
+            CGPathRelease(mainShadow);
         }
     }
 }
@@ -245,40 +256,19 @@ static NSInteger const kMaxRecent = 6;
 {
     self.view.backgroundColor = [UIColor blackColor];
 
-    // --- Main content (child VC, full frame, never moved) --------------
-    [self addChildViewController:_mainNav];
-    _mainNav.view.frame = self.view.bounds;
-    _mainNav.view.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
-                                      UIViewAutoresizingFlexibleHeight);
-    [self.view addSubview:_mainNav.view];
-    [_mainNav didMoveToParentViewController:self];
-
-    // --- Menu sheet (parked above the screen) --------------------------
-    // v261201-3: iPad 横屏限宽靠左；其余情况全宽。
+    // --- Menu thick plate (地基，常驻左侧底层，不动) -------------------
+    // v261205-REVEAL：先把菜单厚板加到底层；界面薄板后加、盖在上面。
     CGFloat W = [self _sheetWidthForBounds:self.view.bounds];
     CGFloat H = self.view.bounds.size.height;
     if (H < 200) H = [[UIScreen mainScreen] bounds].size.height;  // bounds-zero guard
 
-    _sheetView = [[UIView alloc] initWithFrame:CGRectMake(0, -H, W, H)];
+    _sheetView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, H)];
     // v261201-7: 移除 FlexibleWidth —— 它会把 iPad 横屏限宽（420pt）在旋转
     // layout 时又拉回屏幕全宽。宽度完全由 _sheetWidthForBounds + didRotate 控制；
     // 高度仍弹性，跟随横竖屏高度变化。
     _sheetView.autoresizingMask = UIViewAutoresizingFlexibleHeight;
     _sheetView.backgroundColor = [iOS6Theme pinstripeBackground];
-    if (!IsIOS7OrLater()) {
-        // iOS 6: one static shadow under the sheet's bottom edge — computed
-        // ONCE via shadowPath (never during scrolling), safe for the 3GS.
-        _sheetView.layer.shadowColor = [UIColor blackColor].CGColor;
-        _sheetView.layer.shadowOpacity = 0.5f;
-        _sheetView.layer.shadowRadius = 8.0f;
-        _sheetView.layer.shadowOffset = CGSizeMake(0.0f, 6.0f);
-        CGPathRef sheetShadow = CGPathCreateWithRect(
-            CGRectMake(-10.0f, H - 2.0f, W + 20.0f, 12.0f), NULL);
-        _sheetView.layer.shadowPath = sheetShadow;
-        CGPathRelease(sheetShadow);
-    }
-    // iOS 7+: flat sheet — no cast shadow.
-    _sheetView.hidden = YES;
+    // v261205-REVEAL: 厚板不投影（投影由上层薄板右缘产生）。厚板常驻可见。
     [self.view addSubview:_sheetView];
 
     // --- v261025-11 (#12): NATIVE iOS 6 UINavigationBar --------------------
@@ -365,6 +355,28 @@ static NSInteger const kMaxRecent = 6;
                                              selector:@selector(_themeChanged)
                                                  name:@"iOS6ThemeDidChangeNotification"
                                                object:nil];
+
+    // --- Interface thin plate (上层薄板，默认盖满，可右移露出厚板) ------
+    // v261205-REVEAL: 主内容后加=视觉在上层。默认 origin.x=0 盖住菜单；
+    // 打开时右移到 revealX → 露出左侧厚板。菜单内容逻辑完全不动。
+    [self addChildViewController:_mainNav];
+    _mainNav.view.frame = self.view.bounds;
+    _mainNav.view.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
+                                      UIViewAutoresizingFlexibleHeight);
+    if (!IsIOS7OrLater()) {
+        // 薄板左缘投影到厚板上（"压住感"），静态 shadowPath 只算一次，3GS 安全。
+        _mainNav.view.layer.shadowColor = [UIColor blackColor].CGColor;
+        _mainNav.view.layer.shadowOpacity = 0.45f;
+        _mainNav.view.layer.shadowRadius = 6.0f;
+        _mainNav.view.layer.shadowOffset = CGSizeMake(-3.0f, 0.0f);
+        CGRect mb = self.view.bounds;
+        CGPathRef mainShadow = CGPathCreateWithRect(
+            CGRectMake(-2.0f, 0.0f, mb.size.width + 4.0f, mb.size.height), NULL);
+        _mainNav.view.layer.shadowPath = mainShadow;
+        CGPathRelease(mainShadow);
+    }
+    [self.view addSubview:_mainNav.view];
+    [_mainNav didMoveToParentViewController:self];
 
     [self _styleSheet];
 }
@@ -486,19 +498,14 @@ static NSInteger const kMaxRecent = 6;
 {
     if (_open) return;
     _open = YES;
-    _sheetView.hidden = NO;
+    // v261205-REVEAL: 厚板常驻可见，不再切 hidden；改为右移上层薄板。
     // v261025-5: refresh the recent-conv snapshot every open + reload the
     // table so the new snapshot shows up in section kMenuSectionRecent.
     [self _rebuildRecentList];
     [_menuTable reloadData];
-    // Status glyphs follow the current flat/skeuomorphic bar palette
-    // (iOS 7+ uses LightContent for dark mode instead of the deprecated
-    // BlackOpaque constant).
     _savedStatusBarStyle = [UIApplication sharedApplication].statusBarStyle;
     [[UIApplication sharedApplication] setStatusBarStyle:[iOS6Theme statusBarStyleForTheme]
                                                 animated:NO];
-    CGFloat H = _sheetView.bounds.size.height;
-    if (H < 200) H = [[UIScreen mainScreen] bounds].size.height;
     // (CI fix: the 4-arg animateWithDuration:delay:options:animations:
     // variant does NOT exist — completion: is mandatory.)
     [UIView animateWithDuration:kSheetAnimDuration
@@ -506,9 +513,10 @@ static NSInteger const kMaxRecent = 6;
                         options:(UIViewAnimationOptionCurveEaseInOut |
                                  UIViewAnimationOptionBeginFromCurrentState)
                      animations:^{
-        // v261201-3: iPad 横屏限宽靠左，避免粗暴拉伸。
-        CGFloat sheetW = [self _sheetWidthForBounds:self.view.bounds];
-        _sheetView.frame = CGRectMake(0, 0, sheetW, H);
+        // 薄板右移到 revealX → 露出左侧厚板，右侧留 peek 边。
+        CGFloat rx = [self _revealXForBounds:self.view.bounds];
+        CGRect mb = self.view.bounds;
+        _mainNav.view.frame = CGRectMake(rx, 0, mb.size.width, mb.size.height);
     }
                      completion:nil];
 }
@@ -523,15 +531,12 @@ static NSInteger const kMaxRecent = 6;
                                                 animated:NO];
     // Drop the keyboard if the search field was focused.
     [_searchField resignFirstResponder];
-    CGFloat H = _sheetView.bounds.size.height;
-    if (H < 200) H = [[UIScreen mainScreen] bounds].size.height;
     void (^slide)(void) = ^{
-        // v261201-3: 关闭时同样用限宽，保持滑出动画的几何一致。
-        CGFloat sheetW = [self _sheetWidthForBounds:self.view.bounds];
-        _sheetView.frame = CGRectMake(0, -H, sheetW, H);
+        // v261205-REVEAL: 薄板滑回 x=0 盖住厚板（不是把厚板推上去）。
+        _mainNav.view.frame = self.view.bounds;
     };
     void (^after)(BOOL) = ^(BOOL finished) {
-        if (!_open) _sheetView.hidden = YES;
+        // 厚板常驻可见，无需隐藏。
     };
     if (animated) {
         [UIView animateWithDuration:kSheetAnimDuration
@@ -542,7 +547,6 @@ static NSInteger const kMaxRecent = 6;
                          completion:after];
     } else {
         slide();
-        _sheetView.hidden = YES;
     }
 }
 

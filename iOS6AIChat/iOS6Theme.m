@@ -109,8 +109,8 @@ static NSString * const kHexLightControlNorm     = @"#E0E0E0";
 static NSString * const kHexLightHairline        = @"#D0D0D0";
 static NSString * const kHexLightButtonBG        = @"#FFFFFF";
 static NSString * const kHexLightButtonSel       = @"#D0D0D0";
-static NSString * const kHexLightThinkingBG      = @"#F0F0F5";  // v261103-32: 淡蓝灰，融入聊天背景
-static NSString * const kHexLightThinkingBorder  = @"#D0D0D8";  // 柔和边框
+static NSString * const kHexLightThinkingBG      = @"#F4EFE1";  // v261205-TRACE（笔记13.7）: 硫酸纸便签——暖米黄、半透感
+static NSString * const kHexLightThinkingBorder  = @"#D8CCAE";  // 暖色描边（非蓝灰，避开磨砂玻璃容器色）
 
 static NSString * const kHexDarkInputBG          = @"#2C2C2E";   // v261103-39（was #111111）
 static NSString * const kHexDarkInputBorder      = @"#3A3A3C";   // v261103-39（was #252525）
@@ -122,8 +122,8 @@ static NSString * const kHexDarkControlNorm      = @"#2C2C2E";   // v261103-39�
 static NSString * const kHexDarkHairline         = @"#3A3A3C";   // v261103-39（was #252525）
 static NSString * const kHexDarkButtonBG         = @"#2C2C2E";   // v261103-39（was #151515）
 static NSString * const kHexDarkButtonSel        = @"#3A5A8A";   // v261103-39: 哑光蓝选中（was #1E3A8A）
-static NSString * const kHexDarkThinkingBG       = @"#2A2A2E";   // v261103-39（was #1A1A22）
-static NSString * const kHexDarkThinkingBorder   = @"#3A3A3C";   // v261103-39（was #2A2A35）
+static NSString * const kHexDarkThinkingBG       = @"#37312A";   // v261205-TRACE（笔记13.7）: 硫酸纸便签——暖褐半透
+static NSString * const kHexDarkThinkingBorder   = @"#5A4E3C";   // 暖色描边（重新打光，非反色）
 
 // v261202: 语义 design token —— 概念稿色板对齐（深浅两套）
 // 纸卡 / 聊天面板
@@ -176,10 +176,16 @@ static NSString * const kTokMetalBorderL   = @"#9AA2AB";
 static NSString * const kTokMetalTopDark   = @"#3A414B";
 static NSString * const kTokMetalBotDark   = @"#22272E";
 static NSString * const kTokMetalBorderD   = @"#12161B";
-static NSString * const kTokToolBGLight    = @"#F2F0EB";
-static NSString * const kTokToolBGDark     = @"#252B33";
-static NSString * const kTokToolBorderL    = @"#CFC8BA";
-static NSString * const kTokToolBorderD    = @"#3A414B";
+// v261205-READOUT（笔记13.8）：工具调用 = 仪器读数窗，不是纸卡/回执。
+// 深凹槽底 + 发光状态：调用中=主题色光带，完成=青瓷定格绿（非反色、色相保持）。
+static NSString * const kTokToolBGLight    = @"#E3E0D6";  // 浅色凹槽（比纸卡深，嵌入台面）
+static NSString * const kTokToolBGDark     = @"#161E1C";  // 深色凹槽（微青，像仪表窗）
+static NSString * const kTokToolBorderL    = @"#B7BAAC";
+static NSString * const kTokToolBorderD    = @"#2E3B37";
+static NSString * const kTokReadoutLiveL   = @"#3A6FA5";  // 调用中光带（浅）
+static NSString * const kTokReadoutLiveD   = @"#7FB8E8";  // 调用中光带（深）
+static NSString * const kTokReadoutDoneL   = @"#2E7D5B";  // 完成定格（浅）
+static NSString * const kTokReadoutDoneD   = @"#5FD3A0";  // 完成定格（深）
 
 // v261204: 结构层 token —— 标题栏 / 侧栏 / 头像 / 铝材（概念稿三栏）
 static NSString * const kTokTitleTopLight  = @"#5B6068";
@@ -452,6 +458,9 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 + (UIColor *)metalBorderColor     { return [self _colorLight:kTokMetalBorderL   dark:kTokMetalBorderD]; }
 + (UIColor *)toolCardBgColor      { return [self _colorLight:kTokToolBGLight    dark:kTokToolBGDark]; }
 + (UIColor *)toolCardBorderColor  { return [self _colorLight:kTokToolBorderL    dark:kTokToolBorderD]; }
+// v261205-READOUT（笔记13.8）：仪器读数发光色——调用中光带 / 完成定格
++ (UIColor *)readoutLiveColor     { return [self _colorLight:kTokReadoutLiveL   dark:kTokReadoutLiveD]; }
++ (UIColor *)readoutDoneColor     { return [self _colorLight:kTokReadoutDoneL   dark:kTokReadoutDoneD]; }
 
 // v261204: 结构层 token
 + (UIColor *)titlebarTopColor    { return [self _colorLight:kTokTitleTopLight  dark:kTokTitleTopDark]; }

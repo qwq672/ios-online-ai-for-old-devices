@@ -290,6 +290,9 @@ typedef enum {
 + (UIColor *)metalBorderColor;
 + (UIColor *)toolCardBgColor;
 + (UIColor *)toolCardBorderColor;
+// v261205-READOUT（笔记13.8）：仪器读数发光色
++ (UIColor *)readoutLiveColor;
++ (UIColor *)readoutDoneColor;
 
 // accent 的深浅两档（工具名、状态灯、强调文字）
 + (UIColor *)accentDeepColor;

@@ -31,10 +31,21 @@ RUN apt-get update && \
         build-essential clang llvm \
         make perl bash \
         rsync fakeroot dpkg-dev \
-        ldid libplist-utils \
+        libplist-utils \
         zip unzip xz-utils \
-        libssl3 zlib1g && \
+        libssl-dev zlib1g-dev && \
     rm -rf /var/lib/apt/lists/*
+
+# === ldid (ad-hoc code signer) ===========================================
+# Not in Ubuntu 22.04 apt repos — build from source (needs libssl-dev).
+RUN git clone --depth=1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid-src && \
+    cd /tmp/ldid-src && \
+    (make 2>/dev/null || ./make.sh 2>/dev/null || \
+     (g++ -O2 -o ldid ldid.cpp -I. -lcrypto -lssl -lz 2>/dev/null || true)) && \
+    (install -m 0755 ldid /usr/local/bin/ldid || cp ldid /usr/local/bin/ldid) && \
+    chmod +x /usr/local/bin/ldid && \
+    rm -rf /tmp/ldid-src && \
+    ldid 2>&1 | head -2 || true
 
 # === Theos itself =========================================================
 ENV THEOS=/opt/theos

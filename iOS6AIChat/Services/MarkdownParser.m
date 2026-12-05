@@ -1173,7 +1173,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         UIColor *cardBG = [iOS6Theme toolCardBgColor];
         UIColor *accent = [iOS6Theme accentDeepColor];
         UIColor *sub = [iOS6Theme chatTextSubColor];
-        UIColor *okGreen = [iOS6Theme syntaxStringColor];
+        // v261205-READOUT（笔记13.8）：完成态=青瓷定格绿（非语法高亮绿），
+        // 调用中=主题色光带。发光色只用于读数状态，不改行数/结构。
+        UIColor *okGreen = [iOS6Theme readoutDoneColor];
+        UIColor *liveGlow = [iOS6Theme readoutLiveColor];
 
         // 拆出工具名（取 '(' 之前 / 首个空格之前）
         NSString *toolName = body;
@@ -1196,8 +1199,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                      [statusHead hasPrefix:@"done"] ||
                      [statusHead hasPrefix:@"✓"] ||
                      [statusHead hasPrefix:@"完成"]);
-        UIColor *statusColor = done ? okGreen : accent;
-        NSString *statusText = done ? @"已完成" : @"调用中";
+        // v261205-READOUT：调用中用光带色（扫描中），完成用定格绿（已锁定）。
+        // 状态文字前留一格给发光指示块（下方 statusLoc-1 处画），不动列数。
+        UIColor *statusColor = done ? okGreen : liveGlow;
+        NSString *statusText = done ? @"已完成" : @"扫描中";
 
         // v261203-6: 重绘为「整行卡片底 + 状态右对齐」。旧实现把 toolName/args/
         // status 分段 append，每段各自带底色 → 底色只铺在文字宽度上，且长参数
