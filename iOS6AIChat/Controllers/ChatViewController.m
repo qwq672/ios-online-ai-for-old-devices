@@ -1478,7 +1478,11 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // 往返重叠，降低用户感知的首字延迟。消息仍在发送当刻就进入数组，不丢。
 
     [_tableView reloadData];
-    [self _scrollToBottomAnimated:YES];
+    // v261206-FIX (13.33 节点A)：发送时带动画滚底，会在第一个 chunk 到来时被
+    // 流式刷新的 _scrollToBottomAnimated:NO 直接打断（setContentOffset 会取消
+    // 在途动画并瞬移）→ 生成刚开始时"跳一下"。改成无动画立即就位，与后续
+    // 流式刷新同策略，消除动画打架。
+    [self _scrollToBottomAnimated:NO];
     // v261025-8 (bug #8 fix): hide the "开始新对话" placeholder NOW — the
     // user's first message + AI placeholder are already in the array, but
     // _updateEmptyPlaceholder was only called from _reload, so the big
@@ -2037,18 +2041,22 @@ didFailForConversationID:(NSString *)conversationID
         ChatMessageCell *cell = (ChatMessageCell *)[_tableView cellForRowAtIndexPath:lastIdx];
         Message *m = [_conversation.messages objectAtIndex:lastIdx.row];
         if (cell && m) {
+            // v261206-FIX (13.33 生成时跳一下根治)：旧代码每个 chunk 都无条件
+            // 调 beginUpdates/endUpdates —— 它会让 tableView 重算【所有可见行】
+            // 高度并可能微调 contentOffset。绝大多数 chunk 只是往末行追加几个
+            // 字符、行数没变（高度没变），这次全表重排纯属多余 → 视觉上按生成
+            // 频率周期性抖一下。改为：先取 tableView 当前认的末行高度，apply
+            // 后重新查高度，只有高度【真正变化超过 0.5pt】才触发 beginUpdates；
+            // 高度没变就完全不碰 table 布局，流式增量刷新从此零抖动。
+            CGFloat oldRowH = [_tableView rectForRowAtIndexPath:lastIdx].size.height;
             [cell applyMessage:m];
-            // v261103-38: 去掉 v261103-36b 的 cell.bounds 预同步
-            // 36b 手动设 cell.bounds.height = newH，但 cell.frame 是 tableView
-            // 管的 — cell 内部用新高度布局，tableView 还认旧高度 → beginUpdates
-            // 后 cell.frame 更新 + scrollToBottom 滚动，两个动作叠加 → 界面跳动。
-            // 正确做法：让 tableView 全权管理 cell.frame，不手动设 cell.bounds。
-            // beginUpdates/endUpdates 让 tableView 重算高度 + 更新 cell.frame。
-            [_tableView beginUpdates];
-            [_tableView endUpdates];
-            // cell.frame 更新后，强制立即布局（消除 16ms 溢出 — 新文字短暂
-            // 溢出 cell.bounds 底部被下一个 cell 盖住的现象）。
-            [cell layoutIfNeeded];
+            CGFloat newRowH = [self tableView:_tableView heightForRowAtIndexPath:lastIdx];
+            if (newRowH - oldRowH > 0.5f || oldRowH - newRowH > 0.5f) {
+                [_tableView beginUpdates];
+                [_tableView endUpdates];
+                // cell.frame 更新后强制立即布局（消除新文字短暂溢出被盖住）。
+                [cell layoutIfNeeded];
+            }
         } else {
             // v261122-2: 末行 cell 不在可视区（用户上滑看历史）时，旧代码
             // 走整表 reloadData —— 每 300ms 全量重载所有可见 cell 的 Markdown

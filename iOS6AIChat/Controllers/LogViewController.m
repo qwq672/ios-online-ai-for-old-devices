@@ -30,6 +30,14 @@
 
 - (void)dealloc
 {
+    // v261206-FIX (13.32 崩溃根治)：_logDidWrite 用 performSelector:afterDelay:
+    // 调度 _reloadLog，而 afterDelay 不 retain target。VC 被 pop 释放后，runloop
+    // 里仍挂着指向已释放 self 的延迟调用 → 0.4s 后触发野指针 → SIGSEGV（真机
+    // 崩溃栈：-[LogViewController _logDidWrite] + 148）。dealloc 里必须撤销
+    // 挂起的延迟调用，光 removeObserver 不够 —— 通知可能已在分发队列里。
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                            selector:@selector(_reloadLog)
+                                              object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_tableView release];
     [_logView release];
@@ -83,6 +91,10 @@
 
 - (void)_logDidWrite
 {
+    // v261206-FIX (13.32 双保险)：VC 已不在视图层级（被 pop / 释放中）时不再
+    // 调度刷新，配合 dealloc 里的 cancelPreviousPerformRequests 彻底消除
+    // afterDelay 打到野指针 self 的窗口。
+    if (!self.isViewLoaded || self.view.window == nil) return;
     // Reload — but throttle to avoid spamming the main thread during
     // heavy logging bursts (e.g. SSE streaming chunks fire many writes).
     [NSObject cancelPreviousPerformRequestsWithTarget:self
