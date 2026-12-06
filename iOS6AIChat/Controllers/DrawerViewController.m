@@ -894,18 +894,18 @@ replacementString:(NSString *)string
     }
     cell.contentView.backgroundColor = [UIColor clearColor];
     // 底部 1px 细分隔线 = QQ 好友列表的明暗分割（紧挨但可辨）。
-    // 先移除上一次配置的线（cell 复用会重复 addSublayer），用 name 标记。
-    CALayer *sep = nil;
-    for (CALayer *sub in cell.contentView.layer.sublayers) {
-        if ([sub.name isEqualToString:@"v261206.sep"]) { sep = sub; break; }
-    }
+    // 用 UIView 而非 CALayer——项目未链接 QuartzCore，直接 [CALayer layer]
+    // 会引入 _OBJC_CLASS_$_CALayer 未定义链接错误（iPhone3GS 老工程）。
+    // 用 tag 标记，复用前先移除，避免重复添加。
+    UIView *sep = [cell.contentView viewWithTag:261206];
     if (!sep) {
-        sep = [CALayer layer];
-        sep.name = @"v261206.sep";
-        [cell.contentView.layer addSublayer:sep];
+        sep = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+        sep.tag = 261206;
+        sep.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [cell.contentView addSubview:sep];
     }
     sep.frame = CGRectMake(0, kRowH - 1.0f, cell.bounds.size.width > 0 ? cell.bounds.size.width : 300.0f, 1.0f);
-    sep.backgroundColor = [iOS6Theme hairlineColor].CGColor;
+    sep.backgroundColor = [iOS6Theme hairlineColor];
 }
 
 #pragma mark - Menu table (data source)
