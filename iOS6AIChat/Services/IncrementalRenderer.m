@@ -51,31 +51,74 @@ static NSCache *gIRStateCache = nil;
     }
 }
 
-// 判断内容是否含跨行块级结构 —— 有则增量不安全（块可能跨 chunk 边界）。
-+ (BOOL)_hasCrossLineStructure:(NSString *)content
+// v261206-FIX (笔记13.27 P0)：旧实现 _hasCrossLineStructure 对"整段内容只要
+// 含 ``` / ::: / |---"就一刀切禁用增量、退化成全文重解析 —— 带代码块/表格/
+// 工具调用的回答因此每 chunk 全额承担旧成本，这就是周期性卡顿的大头。
+//
+// 新策略：块级结构的渲染只依赖块自身的内容（MarkdownParser 逐行解析、块在
+// 闭合时就完成渲染）。因此"已闭合的块"完全可纳入稳定前缀，只有"尾部尚未
+// 闭合的块"需要从块起始处重新解析。本函数逐行追踪三类块开合：
+//   - ``` 代码围栏
+//   - :::tool / :::thinking / ::: 工具与思考围栏
+//   - | 开头的表格行（表格在遇到非表格行时闭合）
+// 返回最后一个"位于已闭合块之后"的换行位置；未闭合块从块起始行起不纳入前缀。
++ (NSUInteger)_blockSafePrefixLength:(NSString *)content
 {
-    if (!content || content.length == 0) return NO;
-    // 代码块围栏
-    if ([content rangeOfString:@"```"].location != NSNotFound) return YES;
-    // 工具/思考围栏
-    if ([content rangeOfString:@":::"].location != NSNotFound) return YES;
-    // 表格分隔行 |---|
-    if ([content rangeOfString:@"|---"].location != NSNotFound ||
-        [content rangeOfString:@"| ---"].location != NSNotFound) return YES;
-    return NO;
+    NSUInteger len = content.length;
+    if (len == 0) return 0;
+
+    NSUInteger safeEnd = 0;        // 当前可安全缓存的前缀末尾（含换行）
+    BOOL inFence = NO;
+    BOOL inTool = NO;
+    BOOL inTable = NO;
+
+    NSUInteger lineStart = 0;
+    while (lineStart <= len) {
+        NSRange nl = [content rangeOfString:@"\n"
+                                    options:0
+                                      range:NSMakeRange(lineStart, len - lineStart)];
+        NSUInteger lineEnd = (nl.location == NSNotFound) ? len : nl.location;
+        BOOL hasNewline = (nl.location != NSNotFound);
+        NSString *line = [content substringWithRange:NSMakeRange(lineStart, lineEnd - lineStart)];
+        NSString *trim = [line stringByTrimmingCharactersInSet:
+                          [NSCharacterSet whitespaceCharacterSet]];
+
+        BOOL isFence = [trim hasPrefix:@"```"];
+        BOOL isToolOpen = [trim hasPrefix:@":::tool"] || [trim hasPrefix:@":::thinking"];
+        BOOL isToolClose = [trim isEqualToString:@":::"];
+        BOOL isTableLine = [trim hasPrefix:@"|"];
+
+        if (inFence) {
+            if (isFence) inFence = NO;
+        } else if (inTool) {
+            if (isToolClose || isToolOpen) inTool = NO;
+        } else if (inTable) {
+            // 表格遇非表格行（含空行）闭合。
+            if (!isTableLine) inTable = NO;
+        } else {
+            // 块外：检测新块开始。
+            if (isFence) inFence = YES;
+            else if (isToolOpen) inTool = YES;
+            else if (isTableLine) inTable = YES;
+        }
+
+        // 只有"块外 + 本行有换行"才推进安全前缀。
+        if (!inFence && !inTool && !inTable && hasNewline) {
+            safeEnd = lineEnd + 1;
+        }
+
+        if (!hasNewline) break;
+        lineStart = lineEnd + 1;
+    }
+    return safeEnd;
 }
 
 // 返回 content 中最后一个换行符之后的位置（即稳定前缀长度）。
 // 若无换行返回 0（整行都还没稳定）。
+// v261206: 改走块安全版本 —— 未闭合块不纳入稳定前缀。
 + (NSUInteger)_stablePrefixLength:(NSString *)content
 {
-    NSUInteger len = content.length;
-    if (len == 0) return 0;
-    NSRange r = [content rangeOfString:@"\n"
-                               options:NSBackwardsSearch
-                                 range:NSMakeRange(0, len)];
-    if (r.location == NSNotFound) return 0;
-    return r.location + 1;  // 包含这个换行符
+    return [self _blockSafePrefixLength:content];
 }
 
 // 全文精确解析（完成态 / 含块结构 / 增量不可用时的兜底）。
@@ -150,23 +193,10 @@ static NSCache *gIRStateCache = nil;
         return full;
     }
 
-    // 流式态：判断能否增量。含跨行块结构 → 全文快解析（fast=YES）。
-    if ([self _hasCrossLineStructure:content]) {
-        NSAttributedString *fast = nil;
-        if (content.length > 12000) {
-            fast = [[[NSAttributedString alloc] initWithString:content
-                                                     attributes:@{
-                NSFontAttributeName: baseFont,
-                NSForegroundColorAttributeName: [iOS6Theme textColor]
-            }] autorelease];
-        } else {
-            fast = [MarkdownParser attributedStringFromMarkdown:content
-                                                        baseFont:baseFont
-                                                           width:width
-                                                            fast:YES];
-        }
-        return fast ?: [[[NSAttributedString alloc] initWithString:content] autorelease];
-    }
+    // v261206-FIX (笔记13.27 P0)：删除"含 ``` / ::: / 表格 → 全文快解析"的
+    // 一刀切降级。所有内容统一走下面的增量快路径，块结构由 _stablePrefixLength
+    // （块安全版本）处理：已闭合块纳入稳定前缀，仅未闭合块尾部重解析。
+    // 这是带代码块/表格/工具调用回答"每 chunk 全文重解析"卡顿的根治。
 
     // v261205 线程安全修复：NSCache 会自动驱逐（countLimit/costLimit/内存压力），
     // 且完成回调与流式回调可能在同 mid 重叠。把 st 的取出、ivar 读写、state

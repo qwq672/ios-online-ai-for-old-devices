@@ -130,8 +130,13 @@ static BOOL _MDSynIsWordChar(unichar c)
 static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                                        NSString *line,
                                        UIFont *font,
-                                       UIColor *baseColor)
+                                       UIColor *baseColor,
+                                       UIColor *bg)
 {
+    // v261206-FIX (笔记13.28): 全部追加必须带同一个 bg —— 原签名无 bg 参数，
+    // 内部 7 处 AppendAttrString 全传 nil → 代码正文没有背景色，为深色终端
+    // 设计的浅色字直接落在浅色 cell 上 → 浅字浅底几乎看不清。行号/换行却带
+    // codeBG，于是形成"深色斑马条与浅色正文割裂"。这里统一补上 bg。
     if (!line) return;
     NSUInteger len = [line length];
     NSUInteger i = 0;
@@ -140,7 +145,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
 
     #define FLUSH_PLAIN() do { \
         if ([plain length] > 0) { \
-            AppendAttrString(out, plain, font, plainColor, nil, 0, 0); \
+            AppendAttrString(out, plain, font, plainColor, bg, 0, 0); \
             [plain setString:@""]; \
         } \
     } while (0)
@@ -152,13 +157,13 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         if (c == '/' && i + 1 < len && [line characterAtIndex:i+1] == '/') {
             FLUSH_PLAIN();
             AppendAttrString(out, [line substringFromIndex:i], font,
-                             [iOS6Theme syntaxCommentColor], nil, 0, 0);
+                             [iOS6Theme syntaxCommentColor], bg, 0, 0);
             break;
         }
         if (c == '#' && (i == 0 || [line characterAtIndex:i-1] == ' ')) {
             FLUSH_PLAIN();
             AppendAttrString(out, [line substringFromIndex:i], font,
-                             [iOS6Theme syntaxCommentColor], nil, 0, 0);
+                             [iOS6Theme syntaxCommentColor], bg, 0, 0);
             break;
         }
         // 块注释 /* ... */
@@ -169,7 +174,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                                         range:NSMakeRange(i + 2, len - (i + 2))];
             NSUInteger stop = (end.location != NSNotFound) ? end.location + 2 : len;
             AppendAttrString(out, [line substringWithRange:NSMakeRange(i, stop - i)],
-                             font, [iOS6Theme syntaxCommentColor], nil, 0, 0);
+                             font, [iOS6Theme syntaxCommentColor], bg, 0, 0);
             i = stop;
             continue;
         }
@@ -186,7 +191,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 if (d == quote) break;
             }
             AppendAttrString(out, [line substringWithRange:NSMakeRange(start, i - start)],
-                             font, [iOS6Theme syntaxStringColor], nil, 0, 0);
+                             font, [iOS6Theme syntaxStringColor], bg, 0, 0);
             continue;
         }
         // 数字
@@ -200,7 +205,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 else break;
             }
             AppendAttrString(out, [line substringWithRange:NSMakeRange(start, i - start)],
-                             font, [iOS6Theme syntaxNumberColor], nil, 0, 0);
+                             font, [iOS6Theme syntaxNumberColor], bg, 0, 0);
             continue;
         }
         // 标识符（关键字 / 类型）
@@ -218,7 +223,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             }
             if (wordColor) {
                 FLUSH_PLAIN();
-                AppendAttrString(out, word, font, wordColor, nil, 0, 0);
+                AppendAttrString(out, word, font, wordColor, bg, 0, 0);
             } else {
                 [plain appendString:word];
             }
@@ -352,9 +357,9 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                     }
                 }
                 if (isTable) {
-                    [self _appendTable:fencedLines to:out baseFont:baseFont];
+                    [self _appendTable:fencedLines to:out baseFont:baseFont width:width];
                 } else {
-                    [self _appendFencedCode:fencedLines to:out baseFont:baseFont];
+                    [self _appendFencedCode:fencedLines to:out baseFont:baseFont width:width];
                 }
                 inFence = NO;
                 [fencedLines removeAllObjects];
@@ -423,7 +428,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             continue;
         } else if (inTable) {
             // End of table — flush.
-            [self _appendTable:tableBuffer to:out baseFont:baseFont];
+            [self _appendTable:tableBuffer to:out baseFont:baseFont width:width];
             inTable = NO;
             [tableBuffer removeAllObjects];
             // Don't advance i — let the current line be processed.
@@ -689,13 +694,13 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
 
     // Flush any open blocks.
     if (inFence) {
-        [self _appendFencedCode:fencedLines to:out baseFont:baseFont];
+        [self _appendFencedCode:fencedLines to:out baseFont:baseFont width:width];
     }
     if (inMathBlock) {
         [self _appendMathBlock:mathLines to:out baseFont:baseFont];
     }
     if (inTable) {
-        [self _appendTable:tableBuffer to:out baseFont:baseFont];
+        [self _appendTable:tableBuffer to:out baseFont:baseFont width:width];
     }
     // v261126-5: flush 未闭合的 :::tool / :::thinking 块。流式输出被
     // stopGenerating / 流中断 / agent 多轮切换打断时，结尾的 ::: 可能
@@ -1254,6 +1259,17 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             cardBG, NSBackgroundColorAttributeName, nil]
                           range:NSMakeRange(statusLoc, statusLen)];
 
+        // v261206-FIX (笔记13.8/13.27): 注释一直说"状态前留一格给发光指示块"，
+        // 但从未真正画 —— 这就是工具卡"半成品/贴片感"的来源。这里把 statusLoc-1
+        // 那格空格染成发光实色块（done=定格绿、calling=光带蓝），做出仪器读数的
+        // 刻度指示。用背景色空格而非几何字符（▰ 在 iOS5 是豆腐块）；等长替换、
+        // 行数不变 → 高度同源，零结构风险。
+        if (statusLoc > 0) {
+            [cardLine addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
+                statusColor, NSBackgroundColorAttributeName, nil]
+                              range:NSMakeRange(statusLoc - 1, 1)];
+        }
+
         // 3) 工具名放最左（accent 加粗）
         NSUInteger nameLen = MIN([toolName length], (statusLoc - 2));
         NSString *nameClipped = [toolName substringToIndex:nameLen];
@@ -1290,11 +1306,15 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
 + (void)_appendFencedCode:(NSArray *)lines
                        to:(NSMutableAttributedString *)out
                  baseFont:(UIFont *)baseFont
+                    width:(CGFloat)width
 {
     // v261202: 概念稿「深色终端」重绘 —— 深底浅字 + 行号 gutter + 语法高亮。
     // 刻意不用字符画窗口栏/三色灯/分隔线：用户明确反对"用字符代替 UI，会污染"，
-    // 且几何 Unicode 在 iOS5 会渲染成豆腐块。真正的视觉提升来自配色与高亮，
-    // 纯排版不改字符结构 → heightForMessage 的 boundingRect 计算天然同步。
+    // 且几何 Unicode 在 iOS5 会渲染成豆腐块。
+    // v261206-FIX (笔记13.28)：①语法高亮正文统一带 codeBG（修浅字浅底真 bug）；
+    //   ②行号列宽随总行数自适应，超 99 行不错位；③长行按可用宽度折行，续行留
+    //   同等宽度的空白 gutter 对齐，不再冲出屏幕被裁。所有折行只是往 attributed
+    //   string 里多塞 \n 与空格，heightForMessage 的 boundingRect 天然同源。
     UIFont *mono = [UIFont fontWithName:@"Courier" size:[iOS6Theme typeMono]] ?: baseFont;
     UIColor *codeBG  = [iOS6Theme codeTerminalBgColor];
     UIColor *codeFG  = [iOS6Theme codeTerminalTextColor];
@@ -1303,15 +1323,57 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     // 上方分隔（不带上色，避免深色块和正文黏在一起）
     AppendAttrString(out, @"\n", mono, codeFG, nil, 0, 0);
 
-    // ── 代码体：行号 gutter + 语法高亮 ────────────────
+    // 行号列宽：位数随总行数变化（至少 2 位），后跟 2 空格。
+    NSUInteger totalLines = [lines count] > 0 ? [lines count] : 1;
+    NSString *cntStr = [NSString stringWithFormat:@"%lu", (unsigned long)totalLines];
+    NSUInteger digits = [cntStr length];
+    if (digits < 2) digits = 2;
+    NSMutableString *gutterBlank = [NSMutableString string];  // 续行占位（与行号等宽）
+    for (NSUInteger d = 0; d < digits + 2; d++) [gutterBlank appendString:@" "];
+
+    // 正文可用列数（等宽字体，按空格实宽）；width<=0 时不折行，向后兼容。
+    CGFloat charW = [@" " sizeWithFont:mono].width;
+    NSUInteger bodyCols = 0;
+    if (charW > 0.0f && width > 0.0f) {
+        CGFloat gutterW = (CGFloat)(digits + 2) * charW;
+        CGFloat avail = width - gutterW - 4.0f;  // 4pt 右侧安全边距
+        if (avail > charW) bodyCols = (NSUInteger)floorf(avail / charW);
+    }
+
+    // ── 代码体：行号 gutter + 语法高亮 + 长行折行 ────────────────
     NSUInteger lineNo = 1;
     for (NSString *line in lines) {
-        // 行号（纯数字 + 空格，不引入几何字符）
-        NSString *ln = [NSString stringWithFormat:@"%2lu  ", (unsigned long)lineNo++];
-        AppendAttrString(out, ln, mono, gutter, codeBG, 0, 0);
-        NSString *body = (line.length > 0) ? line : @" ";
-        AppendHighlightedCodeLine(out, body, mono, codeFG);
-        AppendAttrString(out, @"\n", mono, codeFG, codeBG, 0, 0);
+        // 把当前逻辑行按 bodyCols 切成若干视觉段（空行保留一段）。
+        NSMutableArray *segs = [NSMutableArray array];
+        NSUInteger lineLen = [line length];
+        if (bodyCols > 8 && lineLen > bodyCols) {
+            NSUInteger pos = 0;
+            while (pos < lineLen) {
+                NSUInteger take = MIN(bodyCols, lineLen - pos);
+                [segs addObject:[line substringWithRange:NSMakeRange(pos, take)]];
+                pos += take;
+            }
+        } else {
+            [segs addObject:(lineLen > 0 ? line : @" ")];
+        }
+
+        for (NSUInteger s = 0; s < [segs count]; s++) {
+            NSString *seg = [segs objectAtIndex:s];
+            if (s == 0) {
+                // 首段带行号（位数自适应，右对齐补空格）。
+                NSString *numStr = [NSString stringWithFormat:@"%lu", (unsigned long)lineNo++];
+                NSMutableString *ln = [NSMutableString string];
+                for (NSUInteger p = [numStr length]; p < digits; p++) [ln appendString:@" "];
+                [ln appendString:numStr];
+                [ln appendString:@"  "];
+                AppendAttrString(out, ln, mono, gutter, codeBG, 0, 0);
+            } else {
+                // 折行续段：留空白 gutter 与正文对齐，不重复行号。
+                AppendAttrString(out, gutterBlank, mono, gutter, codeBG, 0, 0);
+            }
+            AppendHighlightedCodeLine(out, seg, mono, codeFG, codeBG);
+            AppendAttrString(out, @"\n", mono, codeFG, codeBG, 0, 0);
+        }
     }
 
     // 下方分隔
@@ -1348,16 +1410,46 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     AppendAttrString(out, @"\n", baseFont, lineColor, nil, 0, 0);
 }
 
+// 显示列宽：ASCII/半角=1，中文/全角=2 —— Courier 下中文 fallback 到系统
+// 字体约占两个 ASCII 宽，按此算列宽才能让各行的列界落在同一位置。
+static NSUInteger _MDTableColumns(NSString *s)
+{
+    NSUInteger w = 0;
+    for (NSUInteger i = 0; i < [s length]; i++) {
+        w += ([s characterAtIndex:i] > 0x7F) ? 2 : 1;
+    }
+    return w;
+}
+
+// 按给定列宽裁剪/补齐一个单元格：超宽截断（不引入省略号字符，避免 iOS5 豆腐块），
+// 不足补空格。返回等列宽字符串，保证所有行同一列边界一致、且不折行。
+static NSString *_MDTableFit(NSString *s, NSUInteger cols)
+{
+    NSMutableString *r = [NSMutableString stringWithCapacity:cols];
+    NSUInteger w = 0;
+    for (NSUInteger i = 0; i < [s length]; i++) {
+        unichar c = [s characterAtIndex:i];
+        NSUInteger cw = (c > 0x7F) ? 2 : 1;
+        if (w + cw > cols) break;
+        [r appendFormat:@"%C", c];
+        w += cw;
+    }
+    while (w < cols) { [r appendString:@" "]; w++; }
+    return r;
+}
+
 + (void)_appendTable:(NSArray *)rows
                   to:(NSMutableAttributedString *)out
             baseFont:(UIFont *)baseFont
+               width:(CGFloat)width
 {
-    // v261103-11: COMPLETE REWRITE — no more box-drawing characters
-    // (│ ├ ─ ┼ ┤). User said "别用字符代替了UI好吧，会污染的".
-    // New approach: clean column layout using padding + background colors.
-    // Header row: bold + tinted background. Body rows: alternating bg.
-    // No border characters at all — visually distinct without pollution.
-
+    // v261206-FIX (笔记13.28)：表格列错位的三个根因一次修掉——
+    //   ① 列宽按 cell.length 字符数算，比例字体下中英文视觉宽度不同 → 改用
+    //      Courier 等宽字体 + 显示列宽（中文=2列），各行列界落在同一位置；
+    //   ② 去掉 " │ " 字符竖线（代码注释自己写着别用字符画 UI 却留了竖线，
+    //      自相矛盾）→ 用列间空格 + 交替底色区分；
+    //   ③ 长 cell 自动折行后第二列缩进丢失、列语义散架 → 按列宽截断为单行，
+    //      结构上不再折行，列对齐稳定。
     // Parse rows into cells.
     NSMutableArray *table = [NSMutableArray arrayWithCapacity:[rows count]];
     NSUInteger maxCols = 0;
@@ -1376,9 +1468,15 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     }
     if (maxCols == 0 || [table count] == 0) return;
 
-    // Find column widths (skip separator rows).
+    // 等宽字体（表头 Courier-Bold，正文 Courier）——列对齐的前提。
+    UIFont *mono = [UIFont fontWithName:@"Courier" size:baseFont.pointSize] ?: baseFont;
+    UIFont *monoBold = [UIFont fontWithName:@"Courier-Bold" size:baseFont.pointSize] ?: mono;
+    CGFloat charW = [@" " sizeWithFont:mono].width;
+    if (charW <= 0.0f) charW = 6.0f;
+
+    // 理想列宽（显示列宽的最大值，跳过分隔行）。
     NSMutableArray *colWidths = [NSMutableArray arrayWithCapacity:maxCols];
-    for (NSUInteger c = 0; c < maxCols; c++) [colWidths addObject:@(0)];
+    for (NSUInteger c = 0; c < maxCols; c++) [colWidths addObject:@(2)];  // 每列至少 2 列宽
     for (NSUInteger r = 0; r < [table count]; r++) {
         NSArray *row = [table objectAtIndex:r];
         BOOL isSeparator = YES;
@@ -1386,12 +1484,28 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             if (![c hasPrefix:@"-"] && c.length > 0) { isSeparator = NO; break; }
         }
         if (isSeparator) continue;
-        for (NSUInteger c = 0; c < [row count]; c++) {
-            NSString *cell = [row objectAtIndex:c];
-            NSUInteger w = cell.length;
+        for (NSUInteger c = 0; c < [row count] && c < maxCols; c++) {
+            NSUInteger w = _MDTableColumns([row objectAtIndex:c]);
             if (w > [[colWidths objectAtIndex:c] unsignedIntegerValue]) {
                 [colWidths replaceObjectAtIndex:c withObject:@(w)];
             }
+        }
+    }
+
+    // 总宽受可用宽度约束：超限时按比例缩减各列，保证整行不折行（折行=列散架）。
+    NSUInteger gapCols = (maxCols > 1) ? (maxCols - 1) * 2 : 0;  // 列间 2 空格
+    NSUInteger idealTotal = gapCols;
+    for (NSUInteger c = 0; c < maxCols; c++) idealTotal += [[colWidths objectAtIndex:c] unsignedIntegerValue];
+    NSUInteger availCols = (width > 0.0f) ? (NSUInteger)floorf((width - 8.0f) / charW) : idealTotal;
+    if (availCols < 10) availCols = 10;
+    if (idealTotal > availCols && idealTotal > 0) {
+        NSUInteger budget = (availCols > gapCols) ? (availCols - gapCols) : maxCols;
+        NSUInteger sum = idealTotal - gapCols;
+        for (NSUInteger c = 0; c < maxCols; c++) {
+            NSUInteger w = [[colWidths objectAtIndex:c] unsignedIntegerValue];
+            NSUInteger scaled = (sum > 0) ? (NSUInteger)lroundf((CGFloat)w * budget / sum) : 2;
+            if (scaled < 2) scaled = 2;
+            [colWidths replaceObjectAtIndex:c withObject:@(scaled)];
         }
     }
 
@@ -1407,13 +1521,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     UIColor *headerColor = [iOS6Theme isDarkMode]
         ? [UIColor colorWithRed:0.85f green:0.88f blue:0.95f alpha:1.0f]
         : [UIColor colorWithRed:0.15f green:0.20f blue:0.35f alpha:1.0f];
-    UIFont *headerFont = [UIFont boldSystemFontOfSize:baseFont.pointSize];
-    UIFont *bodyFont = baseFont;
 
     NSUInteger dataRowIdx = 0;
     for (NSUInteger r = 0; r < [table count]; r++) {
         NSArray *row = [table objectAtIndex:r];
-        // Skip separator row (---).
         BOOL isSeparator = YES;
         for (NSString *c in row) {
             if (![c hasPrefix:@"-"] && c.length > 0) { isSeparator = NO; break; }
@@ -1422,26 +1533,17 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
 
         BOOL isHeader = (dataRowIdx == 0);
         UIColor *rowBg = isHeader ? headerBg : (dataRowIdx % 2 == 1 ? bodyBg1 : bodyBg2);
-        UIFont *rowFont = isHeader ? headerFont : bodyFont;
+        UIFont *rowFont = isHeader ? monoBold : mono;
         UIColor *rowColor = isHeader ? headerColor : textColor;
 
-        // v261103-42: 逐单元格渲染，单元格间加竖向分割线 │
-        // 原来拼成一行字符串一次性渲染（单一颜色），无法给竖线不同颜色。
-        // 改成逐单元格 AppendAttrString，竖线用 hairlineColor。
-        UIColor *vlineColor = [iOS6Theme hairlineColor];
         for (NSUInteger c = 0; c < maxCols; c++) {
             NSString *cell = c < [row count] ? [row objectAtIndex:c] : @"";
             NSUInteger targetW = [[colWidths objectAtIndex:c] unsignedIntegerValue];
-            // Pad with spaces to align columns.
-            NSString *padded = cell;
-            while (padded.length < targetW) {
-                padded = [padded stringByAppendingString:@" "];
-            }
-            // v261103-42: 竖向分割线（单元格之间，不在末尾加）
+            NSString *fitted = _MDTableFit(cell, targetW);
             if (c > 0) {
-                AppendAttrString(out, @" │ ", rowFont, vlineColor, rowBg, 0, 0);
+                AppendAttrString(out, @"  ", rowFont, rowColor, rowBg, 0, 0);  // 列间空格，无字符竖线
             }
-            AppendAttrString(out, padded, rowFont, rowColor, rowBg, 0, 0);
+            AppendAttrString(out, fitted, rowFont, rowColor, rowBg, 0, 0);
         }
         AppendAttrString(out, @"\n", rowFont, rowColor, rowBg, 0, 0);
         dataRowIdx++;

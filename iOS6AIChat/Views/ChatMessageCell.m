@@ -2039,26 +2039,37 @@ static NSDateFormatter *gTimeFormatter = nil;
     // 标志会返回流式版（□）的高度，但 cell 实际渲染是完成版（彩色 emoji）→
     // 高度 < 实际内容 → 文字溢出 cell frame → 重叠到下一行。
     BOOL fast = [ChatMessageCell isMessageStreaming:message.messageID];
-    // v261122-2: key 加入 images.count + generatedImagePath 长度 —— 生图回调
-    // 只往 message.images 追加图片，content/thinking 长度不变，旧 key 会命中
-    // "无图"的缓存高度，但 cell 实际布局为图片多留 90pt → 图片被下一行覆盖。
-    NSUInteger imagesCount = message.images ? [message.images count] : 0;
-    // v261202-2: key 加内容 hash —— 旧 key 只用 length，等长改文（如编辑、
-    // 变体切换后字数恰好相同）会命中错误高度，导致文字被裁/留白。hash 让
-    // 内容真正参与 key。长度仍保留（hash 碰撞 + 长度双保险）。
-    NSUInteger contentHash = message.content ? [message.content hash] : 0;
-    NSString *cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%lu_%lu_%ld_%lu_%lu_%@",
-                          message.messageID, (double)width,
-                          (unsigned long)message.content.length,
-                          (unsigned long)contentHash,
-                          (unsigned long)message.thinking.length,
-                          (long)message.currentVariantIndex,
-                          (unsigned long)imagesCount,
-                          (unsigned long)message.generatedImagePath.length,
-                          fast ? @"F" : @"S"];
-    NSNumber *cached = [gHeightCache objectForKey:cacheKey];
-    if (cached) {
-        return [cached floatValue];
+
+    // v261206-FIX (笔记13.27 P0)：流式态内容每个 chunk 都变 → 高度缓存必然
+    // miss，但仍白付 [content hash] 全串扫描 + key 拼接 + 两次 NSCache 操作，
+    // 长回答 × 可见行 × 每 chunk 是可观主线程开销。既然必 miss，直接跳过缓存
+    // 读写：cacheKey=nil 作哨兵（读取/两处写入点均判 nil）。渲染本身已由
+    // IncrementalRenderer 增量缓存，高度重算只是一次 boundingRect，比构造
+    // hash key 便宜。完成态才用缓存（内容固定，长期命中）。
+    NSString *cacheKey = nil;
+    if (!fast) {
+        // v261122-2: key 加入 images.count + generatedImagePath 长度 —— 生图回调
+        // 只往 message.images 追加图片，content/thinking 长度不变，旧 key 会命中
+        // "无图"的缓存高度，但 cell 实际布局为图片多留 90pt → 图片被下一行覆盖。
+        NSUInteger imagesCount = message.images ? [message.images count] : 0;
+        // v261202-2: key 加内容 hash —— 旧 key 只用 length，等长改文（如编辑、
+        // 变体切换后字数恰好相同）会命中错误高度，导致文字被裁/留白。hash 让
+        // 内容真正参与 key。长度仍保留（hash 碰撞 + 长度双保险）。
+        // v261206: 完成态保留 hash（等长改文安全），流式态已跳过。
+        NSUInteger contentHash = message.content ? [message.content hash] : 0;
+        cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%lu_%lu_%ld_%lu_%lu_%@",
+                    message.messageID, (double)width,
+                    (unsigned long)message.content.length,
+                    (unsigned long)contentHash,
+                    (unsigned long)message.thinking.length,
+                    (long)message.currentVariantIndex,
+                    (unsigned long)imagesCount,
+                    (unsigned long)message.generatedImagePath.length,
+                    @"S"];
+        NSNumber *cached = [gHeightCache objectForKey:cacheKey];
+        if (cached) {
+            return [cached floatValue];
+        }
     }
 
     CGFloat pad = 8.0f;               // v261025-11: 12->8 (sync with _layoutInternal)
@@ -2287,7 +2298,7 @@ static NSDateFormatter *gTimeFormatter = nil;
         CGFloat genBubbleHeight = coreH + genImgH;
         CGFloat genResult = genBubbleHeight + 2 * verticalPad + buttonH;
         if (genResult < 50) genResult = 50;
-        [gHeightCache setObject:[NSNumber numberWithFloat:genResult] forKey:cacheKey];
+        if (cacheKey) [gHeightCache setObject:[NSNumber numberWithFloat:genResult] forKey:cacheKey];
         return genResult;
     }
 
@@ -2323,7 +2334,7 @@ static NSDateFormatter *gTimeFormatter = nil;
     CGFloat result = bubbleHeight + 2 * verticalPad + buttonH;
     if (result < 50) result = 50;
 
-    [gHeightCache setObject:[NSNumber numberWithFloat:result] forKey:cacheKey];
+    if (cacheKey) [gHeightCache setObject:[NSNumber numberWithFloat:result] forKey:cacheKey];
     return result;
 }
 

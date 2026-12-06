@@ -6,7 +6,11 @@
 #import "ChatBubbleView.h"
 #import "iOS6Theme.h"
 
-@interface ChatBubbleView ()
+@interface ChatBubbleView () {
+    // v261206: 记录上次 _applyRoleColors 时的主题，供 setRole 等值守卫判断
+    // 主题是否已变（主题切换时 role 不变但颜色必须重算）。
+    BOOL _colorsDarkMode;
+}
 @property (nonatomic, retain) UIColor *fillColor;
 @property (nonatomic, retain) UIColor *borderColor;
 @property (nonatomic, retain) UIColor *shadowColor;
@@ -49,6 +53,12 @@
 
 - (void)setRole:(BubbleRole)role
 {
+    // v261206-FIX (笔记13.30 滑动卡顿)：cell 复用时 applyMessage 每次都设
+    // _bubble.role，旧实现无条件 _applyRoleColors（release/retain 3 个 UIColor）
+    // + setNeedsDisplay → 每次滚入都重画整块 AI 面板 vector 渐变。绝大多数
+    // 复用 role 且主题都不变，直接跳过，纯收益、不改变任何视觉。
+    // 主题切换时 darkMode 变化 → 即使 role 相同也必须重算颜色，故一并比较。
+    if (_role == role && _colorsDarkMode == [iOS6Theme isDarkMode]) return;
     _role = role;
     [self _applyRoleColors];
     [self setNeedsDisplay];
@@ -93,6 +103,8 @@
         _borderColor = [[iOS6Theme bubbleAssistantBorderColor] retain];
     }
     _shadowColor = [[UIColor colorWithRed:0 green:0 blue:0 alpha:0.18f] retain];
+    // v261206: 记录主题，供 setRole 等值守卫判断（主题切换需重算颜色）。
+    _colorsDarkMode = [iOS6Theme isDarkMode];
     [oldFill release];
     [oldBorder release];
     [oldShadow release];
