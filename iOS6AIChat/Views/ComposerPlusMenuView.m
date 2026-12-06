@@ -177,6 +177,31 @@ enum {
     [UIView commitAnimations];
 }
 
+// v261206-ROT: 旋转后重排。showInView 里 frame 只算一次，转屏后面板/蒙层
+// 停在旧几何（iPad 横竖屏切换尤其明显），要手动关掉重开才恢复。这里按
+// 当前 superview.bounds 重算尺寸，并把面板重新贴到底部。仅在可见时生效。
+- (void)relayoutIfVisible
+{
+    UIView *parent = self.superview;
+    if (!parent) return;  // 未显示，无需处理（下次 showInView 会按新尺寸算）
+
+    CGRect pb = parent.bounds;
+    if (_dimLayer) _dimLayer.frame = pb;
+
+    CGFloat menuH = MIN(pb.size.height * 0.6f, 380.0f);
+    if (menuH < 220) menuH = 220;
+    CGFloat panelW = pb.size.width;
+    CGFloat panelX = 0.0f;
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad &&
+        pb.size.width > pb.size.height && panelW > 560.0f) {
+        panelW = 560.0f;
+        panelX = (pb.size.width - panelW) / 2.0f;
+    }
+    // 保持"已展开停在下沿"的语义：y = 底边 - 面板高。
+    self.frame = CGRectMake(panelX, pb.size.height - menuH, panelW, menuH);
+    [_table reloadData];
+}
+
 - (void)dismissAnimated
 {
     CGRect f = self.frame;

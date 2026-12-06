@@ -183,6 +183,21 @@ typedef enum {
 // hairline border, inner top highlight — iOS 6 grouped-card look).
 + (UIImage *)stretchableCardBackgroundImage;
 
+// v261206-MAT: 拉丝铝菜单底（笔记13.20 材质三层之"金属外壳"）。
+// 代码画细横线 + 固定噪声模拟阳极氧化铝，预渲染成可平铺 pattern，深浅各一套：
+//   深色 = 压暗（alpha 低、色深），浅色 = 降不透明度 + 提亮。
+// 零外部图片依赖、零打包改动，主题切换时随 flushThemeImageCache 一起失效。
++ (UIColor *)brushedAluminumPatternColor;
+
+// v261206-MAT: "亮起 / 熄灭"语义色（笔记13.20 仪表断电感）。
+// 亮起 = 青瓷背光（分组标题块/当前项），熄灭 = 暗态（折叠时隐藏的历史区）。
++ (UIColor *)readoutLitColor;
++ (UIColor *)readoutDimColor;
+
+// v261206-MAT: QQ 式紧挨分组行背景（明暗交替，无卡片留缝）。
+// 返回对应行的纯色 fill，奇偶行交替，配合 hairline 分隔。
++ (UIColor *)compactRowColorForIndex:(NSUInteger)index;
+
 // Stretchable recessed slot (dark inner shadow top, light inner line
 // bottom) — search field + bottom strip backdrop on the menu sheet.
 + (UIImage *)stretchableRecessedSlotImage;

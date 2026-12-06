@@ -389,6 +389,9 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     [_tableView reloadData];
     // v261202-4: 旋转后重排空态欢迎语与建议 chip（iPad 横竖屏切换）。
     [self _relayoutEmptyPlaceholder];
+    // v261206-ROT: 转屏后重排加号菜单（模式面板）/蒙层——原来只在 showInView
+    // 算一次 frame，转屏后停在旧尺寸、要手动关掉重开才恢复（笔记13.20）。
+    [_plusMenu relayoutIfVisible];
     [self _scrollToBottomAnimated:NO];
 }
 

@@ -65,4 +65,8 @@
 // a star or adds/removes a model, so the next show reflects current state).
 - (void)refresh;
 
+// v261206-ROT: 屏幕旋转后重算面板/蒙层 frame。菜单当前可见时才生效；
+// 解决"转屏后面板还停在旧尺寸、要手动关掉重开才恢复"的 bug（笔记13.20）。
+- (void)relayoutIfVisible;
+
 @end

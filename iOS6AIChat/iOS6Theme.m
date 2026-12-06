@@ -1583,6 +1583,76 @@ static const uint8_t kNoiseCells[24] = {
     return stretch;
 }
 
+#pragma mark - v261206-MAT 材质三层（笔记13.20）
+
+// 拉丝铝 tile：代码画细横线 + 固定噪声，预渲染成可平铺 pattern color。
+// 深色压暗、浅色降不透明度提亮；主题切换时随 flushThemeImageCache 失效。
+// 注意：iOS 7 扁平分支不动（保持系统原生外观），只给 iOS 6 拟物设备用。
++ (UIColor *)brushedAluminumPatternColor
+{
+    NSString *key = [self isDarkMode] ? @"aluPattern_dark" : @"aluPattern_light";
+    NSMutableDictionary *cache = [self _themeImageCache];
+    UIColor *cached = [cache objectForKey:key];
+    if (cached) return cached;
+
+    BOOL dark = [self isDarkMode];
+    CGFloat S = 64.0f;   // 小 tile，平铺密度高（用户要"拉丝更细密"）
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(S, S), NO, 1.0f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) { UIGraphicsEndImageContext(); return nil; }
+
+    // 底色：深色压暗的青灰铝 / 浅色提亮的银灰铝
+    UIColor *base = dark ? [self colorWithHex:@"#20292E"]
+                         : [self colorWithHex:@"#D9DFDA"];
+    [base setFill];
+    CGContextFillRect(ctx, CGRectMake(0, 0, S, S));
+
+    // 拉丝线：横向细线，沿垂直方向密排（密度×3 观感 → 每 1px 一条）。
+    // 深色只给很低的白线 alpha（压暗），浅色给稍高 alpha 但整体底色已提亮。
+    CGFloat lineAlpha = dark ? 0.045f : 0.10f;
+    for (int y = 0; y < (int)S; y++) {
+        // 固定噪声决定这条线的明暗，避免主题切换时纹理跳变
+        uint8_t n = kNoiseCells[y % 24];
+        CGFloat a = lineAlpha * (0.5f + (CGFloat)n / 24.0f);
+        CGContextSetStrokeColorWithColor(ctx,
+            [[UIColor colorWithWhite:(dark ? 0.75f : 1.0f) alpha:a] CGColor]);
+        CGContextSetLineWidth(ctx, 0.5f);
+        CGContextMoveToPoint(ctx, 0, y + 0.25f);
+        CGContextAddLineToPoint(ctx, S, y + 0.25f);
+        CGContextStrokePath(ctx);
+    }
+    // 顶部一层薄渐变：给平铺块一点方向光，避免死板
+    [self drawLinearGradientInRect:CGRectMake(0, 0, S, S) context:ctx
+        topColor:[UIColor colorWithWhite:1.0f alpha:(dark ? 0.04f : 0.12f)]
+        bottomColor:[UIColor colorWithWhite:0.0f alpha:(dark ? 0.10f : 0.05f)]];
+
+    UIImage *tile = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    if (!tile) return nil;
+
+    UIColor *pattern = [UIColor colorWithPatternImage:tile];
+    if (pattern) [cache setObject:pattern forKey:key];
+    return pattern;
+}
+
+// 亮起/熄灭语义色（仪表断电感）：亮起=青瓷背光，熄灭=暗态。
++ (UIColor *)readoutLitColor
+{
+    return [self _colorLight:@"#3E7868" dark:@"#4F8879"];
+}
++ (UIColor *)readoutDimColor
+{
+    return [self _colorLight:@"#AAB6AF" dark:@"#39464A"];
+}
+
+// QQ 式紧挨分组行背景：奇偶交替的明暗，读作紧挨的一块板而非独立卡片。
++ (UIColor *)compactRowColorForIndex:(NSUInteger)index
+{
+    BOOL odd = (index % 2) == 1;
+    return [self _colorLight:(odd ? @"#F7F8F5" : @"#FFFFFF")
+                        dark:(odd ? @"#20292D" : @"#242E32")];
+}
+
 // --- Stretchable recessed slot -------------------------------------------
 // 32x32 template, radius 8: darker fill, inner TOP shadow line + inner
 // BOTTOM light line → reads as a slot carved into the surface.

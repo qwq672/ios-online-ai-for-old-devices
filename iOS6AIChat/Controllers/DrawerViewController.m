@@ -410,7 +410,15 @@ static NSInteger const kMaxRecent = 6;
     // skeuomorphic gradient; iOS 7 gets flat translucent (BarStyleBlack
     // = dark translucent, BarStyleDefault = light translucent).
     _navBar.barStyle = [iOS6Theme isDarkMode] ? UIBarStyleBlack : UIBarStyleDefault;
-    _menuTable.backgroundColor = [iOS6Theme pinstripeBackground];
+    // v261206-MAT: 菜单板改拉丝铝（笔记13.20 材质三层之金属外壳）。
+    // 只在 iOS 6 拟物分支生效；iOS 7+ 保持系统扁平底色。
+    if (!IsIOS7OrLater()) {
+        UIColor *alu = [iOS6Theme brushedAluminumPatternColor];
+        if (alu) _menuTable.backgroundColor = alu;
+        else _menuTable.backgroundColor = [iOS6Theme pinstripeBackground];
+    } else {
+        _menuTable.backgroundColor = [iOS6Theme pinstripeBackground];
+    }
     _menuTable.separatorColor = [iOS6Theme hairlineColor];
     _menuTable.separatorStyle = IsIOS7OrLater()
         ? UITableViewCellSeparatorStyleSingleLine
@@ -849,10 +857,13 @@ replacementString:(NSString *)string
     cell.backgroundView = container;
 }
 
-// Per-configure refresh (theme colors are baked into the cached card
-// image, so re-pointing the image is all it takes).
+// Per-configure refresh.
+// v261206-MAT (笔记13.20 菜单选1=QQ式紧挨)：iOS 6 下不再用独立圆角卡片
+// （原来 1.5pt inset 让每行读成一张卡），改为明暗交替的连续行 + 细分隔线，
+// 整块菜单读作一块拉丝板上的紧挨列表。iOS 7+ 维持原生扁平行。
 - (void)_applyCardBackgroundOnCell:(UITableViewCell *)cell
                          tableView:(UITableView *)tableView
+                         indexPath:(NSIndexPath *)indexPath
 {
     if (!cell) return;
     if (IsIOS7OrLater()) {
@@ -862,21 +873,39 @@ replacementString:(NSString *)string
         cell.selectedBackgroundView = nil;
         return;
     }
-    if (!cell.backgroundView) return;
-    UIImageView *cardImg = (UIImageView *)[cell.backgroundView viewWithTag:777];
-    if (![cardImg isKindOfClass:[UIImageView class]]) return;
-    cardImg.image = [iOS6Theme stretchableCardBackgroundImage];
-    if (!cardImg.image) {
-        // Fallback: flat grouped fill.
-        cell.backgroundView.backgroundColor = [iOS6Theme isDarkMode]
-            ? [iOS6Theme colorWithHex:@"#26262A"]
-            : [UIColor whiteColor];
-        return;
+
+    // 行序号（含 section 偏移）决定明暗交替，保证跨 section 也连续。
+    NSUInteger flatIndex = 0;
+    if (indexPath) {
+        for (NSInteger s = 0; s < indexPath.section; s++) {
+            flatIndex += (NSUInteger)[tableView numberOfRowsInSection:s];
+        }
+        flatIndex += (NSUInteger)indexPath.row;
     }
-    CGFloat w = cell.backgroundView.bounds.size.width;
-    if (w < 50) w = tableView.bounds.size.width - 20.0f;
-    if (w < 50) w = [UIScreen mainScreen].bounds.size.width - 20.0f;
-    cardImg.frame = CGRectMake(0, 1.5f, w, kRowH - 3.0f);
+    UIColor *rowFill = [iOS6Theme compactRowColorForIndex:flatIndex];
+
+    // 移除旧的圆角卡片图，改为纯色底。
+    if (cell.backgroundView) {
+        UIImageView *cardImg = (UIImageView *)[cell.backgroundView viewWithTag:777];
+        if ([cardImg isKindOfClass:[UIImageView class]]) cardImg.image = nil;
+        cell.backgroundView.backgroundColor = rowFill;
+    } else {
+        cell.backgroundColor = rowFill;
+    }
+    cell.contentView.backgroundColor = [UIColor clearColor];
+    // 底部 1px 细分隔线 = QQ 好友列表的明暗分割（紧挨但可辨）。
+    // 先移除上一次配置的线（cell 复用会重复 addSublayer），用 name 标记。
+    CALayer *sep = nil;
+    for (CALayer *sub in cell.contentView.layer.sublayers) {
+        if ([sub.name isEqualToString:@"v261206.sep"]) { sep = sub; break; }
+    }
+    if (!sep) {
+        sep = [CALayer layer];
+        sep.name = @"v261206.sep";
+        [cell.contentView.layer addSublayer:sep];
+    }
+    sep.frame = CGRectMake(0, kRowH - 1.0f, cell.bounds.size.width > 0 ? cell.bounds.size.width : 300.0f, 1.0f);
+    sep.backgroundColor = [iOS6Theme hairlineColor].CGColor;
 }
 
 #pragma mark - Menu table (data source)
@@ -931,6 +960,30 @@ replacementString:(NSString *)string
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section
 {
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
+    // v261206-MAT (笔记13.20)：iOS 6 菜单分组头做"亮起"青瓷背光块，
+    // 替代原来的透明头 —— 展开态一眼看到分组、熄灭态随板隐藏。
+    if (!IsIOS7OrLater() && title.length > 0) {
+        CGFloat w = tableView.bounds.size.width;
+        UIView *wrap = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 26.0f)] autorelease];
+        wrap.backgroundColor = [UIColor clearColor];
+        CGFloat pad = 12.0f;
+        UIView *lit = [[[UIView alloc] initWithFrame:
+            CGRectMake(pad, 3.0f, w - pad * 2.0f, 20.0f)] autorelease];
+        lit.backgroundColor = [iOS6Theme readoutLitColor];
+        lit.layer.cornerRadius = 4.0f;
+        lit.layer.masksToBounds = YES;
+        UILabel *lbl = [[[UILabel alloc] initWithFrame:
+            CGRectMake(8.0f, 0, lit.bounds.size.width - 16.0f, 20.0f)] autorelease];
+        lbl.text = title;
+        lbl.font = [UIFont boldSystemFontOfSize:12.0f];
+        lbl.textColor = [UIColor colorWithWhite:0.95f alpha:1.0f];
+        lbl.backgroundColor = [UIColor clearColor];
+        lbl.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.35f];
+        lbl.shadowOffset = CGSizeMake(0, -0.5f);
+        [lit addSubview:lbl];
+        [wrap addSubview:lit];
+        return wrap;
+    }
     return [iOS6Theme groupedSectionHeaderViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -959,7 +1012,7 @@ replacementString:(NSString *)string
             cell.selectionStyle = UITableViewCellSelectionStyleBlue;
             [self _installDeleteGestureOnCell:cell];   // v261025-8
         }
-        [self _applyCardBackgroundOnCell:cell tableView:tableView];
+        [self _applyCardBackgroundOnCell:cell tableView:tableView indexPath:indexPath];
         // v261025-7: explicit CLEAR label backgrounds — iOS 6 sometimes
         // draws a white plate behind textLabel/detailTextLabel glyphs in
         // grouped cells (very visible in dark mode).
@@ -988,7 +1041,7 @@ replacementString:(NSString *)string
                                               reuseIdentifier:kMenuCellID] autorelease];
                 moreCell.selectionStyle = UITableViewCellSelectionStyleBlue;
             }
-            [self _applyCardBackgroundOnCell:moreCell tableView:tableView];
+            [self _applyCardBackgroundOnCell:moreCell tableView:tableView indexPath:indexPath];
             moreCell.textLabel.backgroundColor = [UIColor clearColor];
             moreCell.textLabel.opaque = NO;
             moreCell.accessoryType = UITableViewCellAccessoryNone;
@@ -1014,7 +1067,7 @@ replacementString:(NSString *)string
             cell.selectionStyle = UITableViewCellSelectionStyleBlue;
             [self _installDeleteGestureOnCell:cell];   // v261025-8
         }
-        [self _applyCardBackgroundOnCell:cell tableView:tableView];
+        [self _applyCardBackgroundOnCell:cell tableView:tableView indexPath:indexPath];
         // v261025-7: explicit CLEAR label backgrounds (dark-mode white
         // plate fix — same as the search-result rows above).
         cell.textLabel.backgroundColor = [UIColor clearColor];
@@ -1050,7 +1103,7 @@ replacementString:(NSString *)string
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleBlue;
     }
-    [self _applyCardBackgroundOnCell:cell tableView:tableView];
+    [self _applyCardBackgroundOnCell:cell tableView:tableView indexPath:indexPath];
     // v261025-7: explicit CLEAR label background (dark-mode white plate fix).
     cell.textLabel.backgroundColor = [UIColor clearColor];
     cell.textLabel.opaque = NO;
