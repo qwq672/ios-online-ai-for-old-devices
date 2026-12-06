@@ -141,12 +141,18 @@ static NSInteger const kMaxRecent = 6;
     UIButton     *_peekHandle;
     // 展开态盖在薄板上的透明遮罩，点击关闭菜单（QQ 式点外部关闭）。
     UIControl    *_outsideMask;
+    // v261206-BIG2(笔记13.25(5)b): 展开态暂存聊天页左上"菜单"按钮，
+    // 隐藏它（薄板右移后会露到右上、与"完成/+新对话"重复）；关闭时还原。
+    UIBarButtonItem *_savedChatMenuButton;
 }
 // v261206-BIG: peek 把手 / 点外部关闭 —— 前向声明（老 armv7 编译器要求先声明后调用）
 - (void)bringPeekToFront;
 - (void)_peekTapped;
 - (UIImage *)_peekHandleImageOfSize:(CGSize)size;
 - (void)_layoutPeekAndMask;
+- (void)_functionalPageMenuTapped;
+- (void)_hideChatMenuButtonForOpen;
+- (void)_restoreChatMenuButtonForClose;
 @end
 
 @implementation DrawerViewController
@@ -217,6 +223,7 @@ static NSInteger const kMaxRecent = 6;
     [_searchResults release];
     [_peekHandle release];    // v261206-BIG
     [_outsideMask release];
+    [_savedChatMenuButton release];  // v261206-BIG2
     [super dealloc];
 }
 
@@ -379,18 +386,20 @@ static NSInteger const kMaxRecent = 6;
     // reserved strip zone anymore.
     CGFloat tableH = H - tableY;
     if (tableH < 120) tableH = 120;   // tiny-screen guard
+    // v261206-BIG2 (笔记13.25(4)(10)): Grouped→Plain。
+    // Grouped 让 iOS6 给每个 section 画圆角卡片：浅色露白圆角块、
+    // 长按高亮被裁在圆角里、左右漏底——全源于此。Plain 通栏 + 自绘
+    // 满幅分组头（iFile 风格）彻底根除。
     _menuTable = [[UITableView alloc] initWithFrame:CGRectMake(0, tableY, W, tableH)
-                                             style:UITableViewStyleGrouped];
+                                             style:UITableViewStylePlain];
     _menuTable.dataSource = self;
     _menuTable.delegate = self;
     _menuTable.backgroundColor = [iOS6Theme pinstripeBackground];
     _menuTable.backgroundView = nil;
     _menuTable.opaque = NO;
-    // iOS 6: white cards carry their own edges → no system separators.
-    // iOS 7+: flat inset-grouped rows → native single-line separators.
-    _menuTable.separatorStyle = IsIOS7OrLater()
-        ? UITableViewCellSeparatorStyleSingleLine
-        : UITableViewCellSeparatorStyleNone;
+    // 所有行自己画满幅底色 + 1px 分隔线（_applyCardBackgroundOnCell），
+    // 系统分隔线关掉，避免与自绘的重叠、避免 Plain 的默认 inset。
+    _menuTable.separatorStyle = UITableViewCellSeparatorStyleNone;
     _menuTable.separatorColor = [iOS6Theme hairlineColor];
     _menuTable.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
                                    UIViewAutoresizingFlexibleHeight);
@@ -651,10 +660,57 @@ static NSInteger const kMaxRecent = 6;
     }
 }
 
+// v261206-BIG2(笔记13.25(3)): 功能页左上"菜单"按钮 —— 从任何功能页
+// 呼出菜单切页。当前页已在 didSelect 标记，这里只负责展开抽屉。
+- (void)_functionalPageMenuTapped
+{
+    if (_open) {
+        [self closeSidebarAnimated:YES];
+    } else {
+        [self openSidebar];
+    }
+}
+
+// v261206-BIG2(笔记13.25(5)b): 展开时隐藏栈底聊天页左上"菜单"按钮——
+// 薄板右移到 revealX 后，它会出现在右上、与抽屉的"完成/+新对话"重复且无意义。
+- (void)_hideChatMenuButtonForOpen
+{
+    // 只处理栈底 ChatVC；功能页的菜单按钮要保留（那才是切页入口）。
+    UIViewController *root = nil;
+    if ([_mainNav.viewControllers count] > 0) {
+        root = [_mainNav.viewControllers objectAtIndex:0];
+    }
+    if (!root || ![root isKindOfClass:[ChatViewController class]]) return;
+    UIBarButtonItem *btn = root.navigationItem.leftBarButtonItem;
+    if (btn) {
+        [_savedChatMenuButton release];
+        _savedChatMenuButton = [btn retain];
+        root.navigationItem.leftBarButtonItem = nil;
+    }
+}
+
+// 折叠时还原聊天页菜单按钮。
+- (void)_restoreChatMenuButtonForClose
+{
+    UIViewController *root = nil;
+    if ([_mainNav.viewControllers count] > 0) {
+        root = [_mainNav.viewControllers objectAtIndex:0];
+    }
+    if (!root || ![root isKindOfClass:[ChatViewController class]]) return;
+    if (_savedChatMenuButton) {
+        root.navigationItem.leftBarButtonItem = _savedChatMenuButton;
+        [_savedChatMenuButton release];
+        _savedChatMenuButton = nil;
+    }
+}
+
 - (void)openSidebar
 {
     if (_open) return;
     _open = YES;
+    // v261206-BIG2(笔记13.25(5)b): 展开时藏掉聊天页左上"菜单"按钮（右移后
+    // 露到右上、与抽屉按钮重复），关闭时还原。
+    [self _hideChatMenuButtonForOpen];
     // v261205-REVEAL: 厚板常驻可见，不再切 hidden；改为右移上层薄板。
     // v261025-5: refresh the recent-conv snapshot every open + reload the
     // table so the new snapshot shows up in section kMenuSectionRecent.
@@ -695,11 +751,16 @@ static NSInteger const kMaxRecent = 6;
         // v261205-REVEAL: 薄板滑回 x=0 盖住厚板（不是把厚板推上去）。
         _mainNav.view.frame = self.view.bounds;
     };
-    void (^after)(BOOL) = ^(BOOL finished) {
-        // 厚板常驻可见，无需隐藏。
+    void (^finishRestore)(void) = ^{
         // v261206-BIG: 折叠态恢复——把手显示、遮罩隐藏。
         [self _layoutPeekAndMask];
         [self bringPeekToFront];
+        // v261206-BIG2(笔记13.25(5)b): 还原聊天页菜单按钮。
+        [self _restoreChatMenuButtonForClose];
+    };
+    void (^after)(BOOL) = ^(BOOL finished) {
+        // 厚板常驻可见，无需隐藏。
+        finishRestore();
     };
     if (animated) {
         [UIView animateWithDuration:kSheetAnimDuration
@@ -710,8 +771,7 @@ static NSInteger const kMaxRecent = 6;
                          completion:after];
     } else {
         slide();
-        [self _layoutPeekAndMask];
-        [self bringPeekToFront];
+        finishRestore();
     }
 }
 
@@ -734,10 +794,17 @@ static NSInteger const kMaxRecent = 6;
 
 - (void)pushViewControllerAfterClose:(UIViewController *)vc
 {
-    // v261206-BIG(笔记13.22(3)③): 功能页平级化——无返回按钮，全靠菜单切页。
-    // 隐藏系统返回按钮；页面切换仍走现有 push 栈（保 ChatVC 栈底状态不释放），
-    // 但对用户呈现为"平级面板"而非"下钻页"。
+    // v261206-BIG(笔记13.22(3)③): 功能页平级化——无系统返回按钮，全靠菜单切页。
+    // v261206-BIG2(笔记13.25(3)): 但必须给功能页补一个"菜单"入口，否则
+    // 返回按钮藏了、菜单按钮又没有 → iOS6 无边缘右滑 → 困死在功能页。
+    // 用本 Drawer 作 target，发同一个 toggle 通知，与聊天页菜单按钮同源。
     vc.navigationItem.hidesBackButton = YES;
+    UIBarButtonItem *menuBtn =
+        [[[UIBarButtonItem alloc] initWithTitle:NSLocalizedString(@"菜单", nil)
+                                          style:UIBarButtonItemStyleBordered
+                                         target:self
+                                         action:@selector(_functionalPageMenuTapped)] autorelease];
+    vc.navigationItem.leftBarButtonItem = menuBtn;
     [self closeSidebarAnimated:YES];
     // Push once the sheet has slid back up — concurrent push + slide
     // animations look chaotic.
@@ -1120,33 +1187,11 @@ replacementString:(NSString *)string
 // viewForHeaderInSection: takes precedence over titleForHeaderInSection:.
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section
 {
+    // v261206-BIG2 (笔记13.25): 分组栏 = 系统原生组件（iFile/QQ 同款满幅
+    // 银灰渐变条），不手搓、不刷绿。iOS6 Plain 样式返回 nil → 系统自动用
+    // titleForHeaderInSection 画原生满幅条，正是 iFile 那效果。
+    if (!IsIOS7OrLater()) return nil;
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
-    // v261206-MAT (笔记13.20)：iOS 6 菜单分组头做"亮起"青瓷背光块，
-    // 替代原来的透明头 —— 展开态一眼看到分组、熄灭态随板隐藏。
-    if (!IsIOS7OrLater() && title.length > 0) {
-        CGFloat w = tableView.bounds.size.width;
-        UIView *wrap = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 26.0f)] autorelease];
-        wrap.backgroundColor = [UIColor clearColor];
-        // v261206-BIG(笔记13.22 教训): 用户指出"圆角条贴上去"不对——要的是铺满
-        // 整宽的块，不是悬浮圆角贴片。去掉 pad 与 cornerRadius，做成满幅背光条。
-        UIView *lit = [[[UIView alloc] initWithFrame:
-            CGRectMake(0, 3.0f, w, 20.0f)] autorelease];
-        lit.backgroundColor = [iOS6Theme readoutLitColor];
-        // 用现有 layer 属性加内高光/分隔（拟物：亮起块的立体感），不实例化 CALayer。
-        lit.layer.borderColor = [iOS6Theme hairlineColor].CGColor;
-        lit.layer.borderWidth = 1.0f / [[UIScreen mainScreen] scale];
-        UILabel *lbl = [[[UILabel alloc] initWithFrame:
-            CGRectMake(12.0f, 0, lit.bounds.size.width - 24.0f, 20.0f)] autorelease];
-        lbl.text = title;
-        lbl.font = [UIFont boldSystemFontOfSize:12.0f];
-        lbl.textColor = [UIColor colorWithWhite:0.95f alpha:1.0f];
-        lbl.backgroundColor = [UIColor clearColor];
-        lbl.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.35f];
-        lbl.shadowOffset = CGSizeMake(0, -0.5f);
-        [lit addSubview:lbl];
-        [wrap addSubview:lit];
-        return wrap;
-    }
     return [iOS6Theme groupedSectionHeaderViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -1306,7 +1351,9 @@ replacementString:(NSString *)string
         }
         hl.frame = CGRectMake(0, 0, cell.bounds.size.width > 0 ? cell.bounds.size.width : 300,
                               cell.bounds.size.height > 0 ? cell.bounds.size.height : kRowH);
-        hl.backgroundColor = [iOS6Theme readoutLitColor];
+        // v261206-BIG2(笔记13.25(1)): 不再用青瓷绿——用户嫌深绿难看。
+        // 改中性钢蓝灰"当前页"高亮，与拉丝铝协调、不刺眼。
+        hl.backgroundColor = [iOS6Theme currentPageHighlightColor];
         hl.hidden = NO;
         cell.textLabel.textColor = [UIColor whiteColor];
         cell.textLabel.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.4f];

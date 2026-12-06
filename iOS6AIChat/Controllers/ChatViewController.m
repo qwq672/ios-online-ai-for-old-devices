@@ -303,6 +303,11 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     _composer.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
                                     UIViewAutoresizingFlexibleTopMargin);
     [self.view addSubview:_composer];
+    // v261206-BIG2(笔记13.25(8)): 首帧就走稳态测量，消除"启动矮且偏上、
+    // 一输入文字才正常"——原来创建写死 44、稳态算 38，二者打架。
+    if ([_composer respondsToSelector:@selector(ensureInitialLayout)]) {
+        [_composer ensureInitialLayout];
+    }
 
     // Search status view — small banner above composer, hidden by default.
     CGFloat statusH = 24.0f;

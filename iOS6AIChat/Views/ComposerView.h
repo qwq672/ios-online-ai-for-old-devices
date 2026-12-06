@@ -98,4 +98,8 @@ extern NSString *const ComposerViewSendMessageImagesKey;
 
 - (void)clearText;
 
+// v261206-BIG2 (笔记13.25(8)): 创建后主动触发一次测量，让首帧就走稳态
+// 高度（38），消除"启动矮且偏上、一输入文字才正常"的跳变。
+- (void)ensureInitialLayout;
+
 @end

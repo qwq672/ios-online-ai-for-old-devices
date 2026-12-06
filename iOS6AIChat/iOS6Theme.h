@@ -202,6 +202,9 @@ typedef enum {
 // v261206-MAT: "亮起 / 熄灭"语义色（笔记13.20 仪表断电感）。
 // 亮起 = 青瓷背光（分组标题块/当前项），熄灭 = 暗态（折叠时隐藏的历史区）。
 + (UIColor *)readoutLitColor;
+
+// v261206-BIG2 (笔记13.25): 菜单"当前页"高亮色 —— 中性钢蓝灰，替代刺眼的青瓷绿。
++ (UIColor *)currentPageHighlightColor;
 + (UIColor *)readoutDimColor;
 
 // v261206-MAT: QQ 式紧挨分组行背景（明暗交替，无卡片留缝）。

@@ -1735,6 +1735,12 @@ static const uint8_t kNoiseCells[24] = {
 {
     return [self _colorLight:@"#3E7868" dark:@"#4F8879"];
 }
+
+// v261206-BIG2 (笔记13.25): 菜单当前页高亮 —— 中性钢蓝灰，不刺眼。
++ (UIColor *)currentPageHighlightColor
+{
+    return [self _colorLight:@"#5A7086" dark:@"#3D5770"];
+}
 + (UIColor *)readoutDimColor
 {
     return [self _colorLight:@"#AAB6AF" dark:@"#39464A"];

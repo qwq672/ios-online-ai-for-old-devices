@@ -370,22 +370,39 @@ static UIImage *sCachedPlusDark  = nil;
     // v261025-32: reduced padding from 6→4 — eliminates the empty strip
     // below the input field that was visible on both iOS 6 and iOS 7.
     CGFloat pad = 4.0f, gap = 4.0f;
-    CGFloat btnW = 34.0f, sendW = 40.0f, btnH = 30.0f;
+    // v261206-BIG2(笔记13.25(7)(9)): 三控件统一高度基准 kBtnH。
+    // 原来 btnW=34/btnH=30 两个基准把加号撑成 34 高、比另两个高 4pt，
+    // 且多行时输入框长高、按钮钉死在垂直居中位置——全乱。现在：
+    //  · 单行：加号/输入框/发送三者同高(kBtnH)同 y；
+    //  · 多行：仅输入框增高向上长，两按钮固定 kBtnH、锚在输入框底部。
+    CGFloat kBtnH = 30.0f;
+    CGFloat sendW = 40.0f;
     // v261129-7: 有图时缩略图条占顶部，原控件在其下方区域居中
     CGFloat topInset = _thumbStrip.hidden ? 0.0f : kThumbStripH;
     if (!_thumbStrip.hidden) {
         _thumbStrip.frame = CGRectMake(0, 0, w, kThumbStripH);
     }
     CGFloat contentH = h - topInset;
-    CGFloat btnY = topInset + (contentH - btnH) / 2.0f;
+    // 输入框高度 = 测量出的文本高（唯一可信源），首帧保险见下。
+    if (_measuredTextH <= 0) {
+        _measuredTextH = kBtnH;  // 保险:init 首帧尚未测量时给个安全值
+    }
+    CGFloat tvH = _measuredTextH;
+    if (tvH < kBtnH) tvH = kBtnH;
+    if (tvH > contentH - 2 * pad) tvH = contentH - 2 * pad;
+    if (tvH < kBtnH) tvH = kBtnH;
+    CGFloat tvY = topInset + pad;
+    // 按钮锚在输入框底部：单行 tvH==kBtnH → btnY==tvY（三者同高同 y）；
+    // 多行 tvH>kBtnH → 按钮沉到底、输入框向上长（iMessage 式）。
+    CGFloat btnY = tvY + tvH - kBtnH;
     CGFloat x = pad;
 
     // Plus button (leftmost).
-    // v261206-BIG: 圆形键帽——iOS6 背景图本身是圆，按钮 frame 用正方形避免
-    // 拉伸成椭圆；热区取 btnW x btnW（比原 34x30 更大，接近笔记要求的 44 方向）。
-    // 垂直方向相对 btnY 上移 (btnW-btnH)/2 保持与输入行视觉居中。
-    CGFloat plusSide = btnW;
-    CGFloat plusY = btnY - (plusSide - btnH) / 2.0f;
+    // v261206-BIG2(笔记13.25(7)(9)): 圆形键帽边长 = kBtnH（与输入框/发送
+    // 同高同 y）。去掉原来 plusSide=btnW(34)+上移 2pt 的单独放大，那正是
+    // 三者不平衡的根源。背景图本身是圆，正方形 frame 不拉伸。
+    CGFloat plusSide = kBtnH;
+    CGFloat plusY = btnY;
     _plusButton.frame = CGRectMake(x, plusY, plusSide, plusSide);
     // 形状完全交给背景图（圆/胶囊），绝不设 cornerRadius+masksToBounds——
     // 那会裁掉图的圆角与外阴影（v261129-4 历史 bug）。仅 iOS7 无背景图时给小圆角。
@@ -400,12 +417,12 @@ static UIImage *sCachedPlusDark  = nil;
     // 输入框左缘仅 x+46（gap≈12），加 iOS6 白影外扩 2pt 后压到输入栏首字，
     // 真机 IMG_0823/0824 显示角标数字与"正在执行搜索…"文字重叠。
     // 新 frame 右缘 = x+34（不越按钮），y 略上移 2pt 保持"角标"观感。
-    _plusBadge.frame = CGRectMake(x + btnW - 15, plusY - 2, 15, 15);
-    x += btnW + gap;
+    _plusBadge.frame = CGRectMake(x + plusSide - 14, plusY - 3, 14, 14);
+    x += plusSide + gap;
 
     // Send button (right).
     CGFloat sendX = w - sendW - pad;
-    _sendButton.frame = CGRectMake(sendX, btnY, sendW, btnH);
+    _sendButton.frame = CGRectMake(sendX, btnY, sendW, kBtnH);
     // v261129-4: 同 plus button — iOS6 交给背景图，iOS7 用 R5 裁剪。
     if (IsIOS7OrLater()) {
         _sendButton.layer.cornerRadius = 5.0f;
@@ -421,19 +438,9 @@ static UIImage *sCachedPlusDark  = nil;
     CGFloat tvX = x + gap;
     CGFloat tvW = sendX - gap - tvX;
     if (tvW < 60) tvW = 60;
-    // v261206-BIG: 单一可信源 —— 不再在这里二次 sizeThatFits + 二次取整。
-    // 高度由 _measureAndApplyTextHeight（唯一测量入口）算好后写入
-    // _measuredTextH，本方法只负责排版。垂直定位固定为 topInset + pad，
-    // 彻底消除原来 (contentH-tvH)/2 二次居中带来的奇偶行跳变。
-    if (_measuredTextH <= 0) {
-        _measuredTextH = btnH;  // 保险:init 首帧尚未测量时给个安全值
-    }
-    CGFloat tvH = _measuredTextH;
-    if (tvH < btnH) tvH = btnH;
-    if (tvH > contentH - 2 * pad) tvH = contentH - 2 * pad;
-    if (tvH < btnH) tvH = btnH;
-    // 固定垂直定位：文字顶端距框顶恒定，与行数奇偶无关。
-    CGFloat tvY = topInset + pad;
+    // tvH / tvY 已在方法开头按唯一测量源算出，这里只排版。
+    // 单行 tvH==kBtnH==按钮高、btnY==tvY → 三者严格同高同 y；
+    // 多行仅 tvH 增大向上长，按钮沉底。彻底消除奇偶行跳变与三控件不等高。
     _textView.frame = CGRectMake(tvX, tvY, tvW, tvH);
     // v261203-9: placeholder 贴合输入框内边距（textContainerInset top5,left9）。
     if (_placeholderLabel) {
@@ -960,6 +967,15 @@ static UIImage *sCachedPlusDark  = nil;
     [self textViewDidChange:_textView];
 }
 
+// v261206-BIG2(笔记13.25(8)): 首帧稳态测量 —— 走唯一的测量入口，把 frame
+// 高度从创建时的 composerInitH(44) 校正到稳态 needed(38)，并设好
+// _measuredTextH，消除首帧矮且偏上。
+- (void)ensureInitialLayout
+{
+    [self textViewDidChange:_textView];
+    [self setNeedsLayout];
+}
+
 #pragma mark - UITextViewDelegate
 
 - (void)textViewDidChange:(UITextView *)textView
@@ -973,10 +989,12 @@ static UIImage *sCachedPlusDark  = nil;
     // 同一公式），不再依赖当前 frame 宽度——原来两处宽度来源不同 + 各自取整，
     // 是奇偶行跳变的根因。sizeThatFits 只在这里调用一次、取整只做一次。
     CGFloat pad = 4.0f, gap = 4.0f;
-    CGFloat btnW = 34.0f, sendW = 40.0f;
+    // v261206-BIG2(笔记13.25): 宽度公式须与 layoutSubviews 一致——
+    // 加号边长现在是 kBtnH(30)，不是旧的 34。否则测量宽度对不上、文字错位。
+    CGFloat plusSide = 30.0f, sendW = 40.0f;
     CGFloat barW = self.bounds.size.width;
     CGFloat sendX = barW - sendW - pad;
-    CGFloat tvX = pad + btnW + gap + gap;
+    CGFloat tvX = pad + plusSide + gap + gap;
     CGFloat tvW = sendX - gap - tvX;
     if (tvW < 60) tvW = 60;
     _measuredForWidth = tvW;
