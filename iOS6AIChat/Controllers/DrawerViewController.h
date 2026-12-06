@@ -22,6 +22,9 @@
 #import <UIKit/UIKit.h>
 
 extern NSString *const DrawerViewControllerToggleNotification;
+// v261206-BIG: 全局当前页（0=聊天,1=模型,2=角色,3=日志,4=设置）。
+// 菜单高亮与页面共用同一来源；变更会发 DrawerCurrentPageDidChangeNotification。
+extern NSString *const DrawerCurrentPageDidChangeNotification;
 
 @interface DrawerViewController : UIViewController
 
@@ -41,5 +44,9 @@ extern NSString *const DrawerViewControllerToggleNotification;
 // Close the drawer, then push a VC onto the main nav stack once the
 // slide-back animation has finished (looks clean rather than chaotic).
 - (void)pushViewControllerAfterClose:(UIViewController *)vc;
+
+// v261206-BIG: 全局"当前页"读写（菜单高亮与页面共用同一来源）。
++ (NSInteger)currentPage;
++ (void)setCurrentPage:(NSInteger)page;
 
 @end

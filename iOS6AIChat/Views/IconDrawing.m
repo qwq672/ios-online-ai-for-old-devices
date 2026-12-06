@@ -9,6 +9,11 @@
 #import "IconDrawing.h"
 #import "iOS6Theme.h"   // v261204: 头像铭牌/品牌锚点取主题 token
 
+@interface IconDrawing ()
+// v261206-BIG: 图标立体浮雕（前向声明，老 armv7 编译器要求先声明后调用）
++ (UIImage *)_embossIcon:(UIImage *)icon size:(CGSize)size;
+@end
+
 @implementation IconDrawing
 
 + (UIImage *)imageForType:(IconType)type
@@ -69,7 +74,51 @@
 
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
+    // v261206-BIG(笔记13.22(2)): 图标原来全是单色剪影、无任何高光/阴影，
+    // 不在任何一套拟物语言里。往立体走：给 CoreGraphics 图标叠一层"顶部高光+
+    // 底部暗边"的浮雕（只做 alpha 形状上的明暗，不改色相/不削平）。iOS7+ 扁平
+    // 分支跳过，保持系统扁平观感。
+    if (img && !IsIOS7OrLater()) {
+        img = [self _embossIcon:img size:size];
+    }
     return img;
+}
+
+// v261206-BIG: 给单色图标叠立体浮雕 —— 用 SourceAtop 在已有 alpha 形状内
+// 画一道上亮下暗的渐变 + 顶部 1px 高光 + 底部内阴影，让图标像"压印的金属片"
+// 而不是纯色纸片。只动明暗，不动原始颜色，符合"往立体走、不削平"。
++ (UIImage *)_embossIcon:(UIImage *)icon size:(CGSize)size
+{
+    if (!icon) return nil;
+    CGFloat scale = [icon scale];
+    if (scale <= 0) scale = 1;
+    UIGraphicsBeginImageContextWithOptions(size, NO, scale);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) {
+        UIGraphicsEndImageContext();
+        return icon;
+    }
+    CGRect area = CGRectMake(0, 0, size.width, size.height);
+    [icon drawInRect:area];
+    // SourceAtop: 只在图标自身 alpha 区域内叠加，边缘不溢出。
+    CGContextSetBlendMode(ctx, kCGBlendModeSourceAtop);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGFloat locs[3] = { 0.0f, 0.45f, 1.0f };
+    CGFloat comps[12] = {
+        1.0f, 1.0f, 1.0f, 0.45f,   // 顶部白高光
+        1.0f, 1.0f, 1.0f, 0.0f,    // 中部透明
+        0.0f, 0.0f, 0.0f, 0.30f    // 底部暗边
+    };
+    CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, 3);
+    CGContextDrawLinearGradient(ctx, grad,
+                                CGPointMake(0, 0),
+                                CGPointMake(0, size.height), 0);
+    CGGradientRelease(grad);
+    CGColorSpaceRelease(cs);
+    CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out ?: icon;
 }
 
 // Tint a PNG image (with alpha) with a solid color, scaled to the

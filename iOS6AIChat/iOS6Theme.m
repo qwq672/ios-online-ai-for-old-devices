@@ -1131,6 +1131,101 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
     return img;  // autoreleased
 }
 
+// v261206-BIG: 胶囊/圆形键帽玻璃按钮图。画法和 glassButtonImageOfSize 同源
+// （外阴影 + 3 色标渐变 + gloss + 顶部内高光 + 底部内阴影 + 双层边框），
+// 唯一区别：圆角半径 = height/2（胶囊）或 min(w,h)/2（圆），让背景图本身就是
+// 胶囊/圆形，避免调用方再设 cornerRadius 裁掉图的圆角与阴影。
++ (UIImage *)pillButtonImageOfSize:(CGSize)size
+                             round:(BOOL)round
+                            accent:(BOOL)accent
+                             green:(BOOL)green
+{
+    if (IsIOS7OrLater()) return nil;  // iOS7 扁平走系统按钮
+    if (size.width < 2 || size.height < 2) return nil;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale < 1) scale = 1;
+    CGSize renderSize = CGSizeMake(size.width, size.height + 2);
+    UIGraphicsBeginImageContextWithOptions(renderSize, NO, scale);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) { UIGraphicsEndImageContext(); return nil; }
+
+    BOOL dark = [self isDarkMode];
+    // 胶囊=半高圆角；圆形=取短边一半（正方形时即正圆键帽）
+    CGFloat radius = round ? (MIN(size.width, size.height) / 2.0f)
+                           : (size.height / 2.0f);
+    CGRect rect = CGRectMake(0.5f, 0.5f, size.width - 1.0f, size.height - 1.0f);
+    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:rect
+                                                     cornerRadius:radius];
+
+    // 1) 外阴影
+    CGContextSaveGState(ctx);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 1.5f), 1.5f,
+        [UIColor colorWithWhite:0.0f alpha:0.28f].CGColor);
+    CGContextSetFillColorWithColor(ctx, [UIColor whiteColor].CGColor);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextFillPath(ctx);
+    CGContextRestoreGState(ctx);
+
+    // 2) 主体：clip + 3 色标渐变 + gloss + 内高光 + 内阴影
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextClip(ctx);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    NSString *topHex, *midHex, *botHex;
+    if (green) {
+        topHex = @"#9BE08A"; midHex = @"#5CB84A"; botHex = @"#2F8A2A";  // 发送绿玻璃
+    } else if (accent) {
+        topHex = @"#7BC4F5"; midHex = @"#3E8EE0"; botHex = @"#1E6AC8";  // 蓝玻璃
+    } else {
+        topHex = dark ? @"#424248" : @"#FFFFFF";
+        midHex = dark ? @"#333337" : @"#F0F0F2";
+        botHex = dark ? @"#1E1E22" : @"#D0D0D6";
+    }
+    CGColorRef c0 = CGColorRetain([self colorWithHex:topHex].CGColor);
+    CGColorRef c1 = CGColorRetain([self colorWithHex:midHex].CGColor);
+    CGColorRef c2 = CGColorRetain([self colorWithHex:botHex].CGColor);
+    const void *vals[] = { c0, c1, c2 };
+    CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 3,
+                                     &kCFTypeArrayCallBacks);
+    CGFloat locations[] = { 0.0f, 0.48f, 1.0f };
+    CGGradientRef grad = CGGradientCreateWithColors(space, colors, locations);
+    CGContextDrawLinearGradient(ctx, grad,
+                                CGPointMake(0, 0),
+                                CGPointMake(0, size.height), 0);
+    if (grad) CGGradientRelease(grad);
+    if (colors) CFRelease(colors);
+    if (c0) CGColorRelease(c0);
+    if (c1) CGColorRelease(c1);
+    if (c2) CGColorRelease(c2);
+    CGColorSpaceRelease(space);
+
+    [self drawGlossInRect:CGRectMake(0, 0, size.width, size.height * 0.5f)
+                  context:ctx];
+    // 顶部内高光线
+    CGContextSetFillColorWithColor(ctx,
+        [UIColor colorWithWhite:1.0f alpha:0.6f].CGColor);
+    CGContextFillRect(ctx, CGRectMake(2, 1, size.width - 4, 1.0f));
+    // 底部内阴影线
+    CGContextSetFillColorWithColor(ctx,
+        [UIColor colorWithWhite:0.0f alpha:0.14f].CGColor);
+    CGContextFillRect(ctx, CGRectMake(2, size.height - 2.5f, size.width - 4, 1.0f));
+    CGContextRestoreGState(ctx);
+
+    // 3) 双层边框
+    UIColor *border = green ? [self colorWithHex:@"#256E20"]
+                     : accent ? [self colorWithHex:@"#1755A0"]
+                     : (dark ? [self colorWithHex:@"#0A0A0E"]
+                             : [self colorWithHex:@"#98989E"]);
+    CGContextSetStrokeColorWithColor(ctx, border.CGColor);
+    CGContextSetLineWidth(ctx, 1.0f);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextStrokePath(ctx);
+
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;  // autoreleased
+}
+
 // Tint color for bar ITEMS (navbar buttons).
 // Light mode (Music app): steel blue #49627F — softer than iOS blue.
 // Dark mode (App Store/iTunes): light grey #C8C8CC — no blue buttons

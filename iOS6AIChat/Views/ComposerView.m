@@ -62,6 +62,12 @@ static UIImage *sCachedPlusDark  = nil;
     // v261203-9: 输入框 placeholder（UITextView 无原生 placeholder）——
     // 空文本时显示"发消息…"，有文本/生图模式时隐藏。
     UILabel *_placeholderLabel;
+    // v261206-BIG: 输入框高度单一可信源。原来 didChange 与 layoutSubviews
+    // 各测一次 sizeThatFits、各做一次 +0.5 取整，基准不一致 → 奇偶行取整
+    // 误差方向相反，偶数行文字整体上移贴顶（LightTouch.zip 1/2/3/4 行实测）。
+    // 现在只测一次存这里，layoutSubviews 直接读，垂直定位固定不再二次居中。
+    CGFloat _measuredTextH;      // 取整后的文本框内容高度
+    CGFloat _measuredForWidth;   // 测量时的 tvW，宽度变了（旋转）需重测
 }
 @end
 
@@ -268,8 +274,9 @@ static UIImage *sCachedPlusDark  = nil;
     if (isStreaming) {
         UIImage *stopIcon = [self _stopIconImage];
         [_sendButton setImage:stopIcon forState:UIControlStateNormal];
-        UIImage *stopBg = [iOS6Theme glassButtonImageOfSize:CGSizeMake(40, 30)
-                                                    accent:NO];
+        // v261206-BIG: 胶囊底图（背景图本身画成胶囊，不再设 cornerRadius）
+        UIImage *stopBg = [iOS6Theme pillButtonImageOfSize:CGSizeMake(40, 30)
+                                                    round:NO accent:NO green:NO];
         if (stopBg) {
             [_sendButton setBackgroundImage:stopBg forState:UIControlStateNormal];
         } else {
@@ -287,7 +294,9 @@ static UIImage *sCachedPlusDark  = nil;
                                               size:CGSizeMake(18, 18)
                                               color:[UIColor whiteColor]];
         [_sendButton setImage:arrow forState:UIControlStateNormal];
-        UIImage *greenS = [iOS6Theme greenGlassButtonImageOfSize:CGSizeMake(40, 30)];
+        // v261206-BIG: 发送键=绿色胶囊（底图本身胶囊化）
+        UIImage *greenS = [iOS6Theme pillButtonImageOfSize:CGSizeMake(40, 30)
+                                                    round:NO accent:NO green:YES];
         if (greenS) {
             [_sendButton setBackgroundImage:greenS forState:UIControlStateNormal];
         } else {
@@ -372,13 +381,14 @@ static UIImage *sCachedPlusDark  = nil;
     CGFloat x = pad;
 
     // Plus button (leftmost).
-    _plusButton.frame = CGRectMake(x, btnY, btnW, btnH);
-    // v261129-4: 修正"边框与形状不符"。
-    // iOS6: 形状由烘焙的背景图定义（glassButtonImageOfSize 圆角 R5 + 外阴影）。
-    // 之前这里强设 cornerRadius=btnH/2(15) 并 masksToBounds，把图的 R5 圆角
-    // 和阴影裁掉 → 四角出现透明缺口、边框对不上。改为关闭 layer 裁剪，
-    // 完全交给背景图；R5 与图一致。
-    // iOS7: 无背景图（扁平），用 cornerRadius=5 + masksToBounds 保持小圆角。
+    // v261206-BIG: 圆形键帽——iOS6 背景图本身是圆，按钮 frame 用正方形避免
+    // 拉伸成椭圆；热区取 btnW x btnW（比原 34x30 更大，接近笔记要求的 44 方向）。
+    // 垂直方向相对 btnY 上移 (btnW-btnH)/2 保持与输入行视觉居中。
+    CGFloat plusSide = btnW;
+    CGFloat plusY = btnY - (plusSide - btnH) / 2.0f;
+    _plusButton.frame = CGRectMake(x, plusY, plusSide, plusSide);
+    // 形状完全交给背景图（圆/胶囊），绝不设 cornerRadius+masksToBounds——
+    // 那会裁掉图的圆角与外阴影（v261129-4 历史 bug）。仅 iOS7 无背景图时给小圆角。
     if (IsIOS7OrLater()) {
         _plusButton.layer.cornerRadius = 5.0f;
         _plusButton.layer.masksToBounds = YES;
@@ -390,7 +400,7 @@ static UIImage *sCachedPlusDark  = nil;
     // 输入框左缘仅 x+46（gap≈12），加 iOS6 白影外扩 2pt 后压到输入栏首字，
     // 真机 IMG_0823/0824 显示角标数字与"正在执行搜索…"文字重叠。
     // 新 frame 右缘 = x+34（不越按钮），y 略上移 2pt 保持"角标"观感。
-    _plusBadge.frame = CGRectMake(x + btnW - 15, btnY - 2, 15, 15);
+    _plusBadge.frame = CGRectMake(x + btnW - 15, plusY - 2, 15, 15);
     x += btnW + gap;
 
     // Send button (right).
@@ -411,26 +421,19 @@ static UIImage *sCachedPlusDark  = nil;
     CGFloat tvX = x + gap;
     CGFloat tvW = sendX - gap - tvX;
     if (tvW < 60) tvW = 60;
-    CGFloat tvH = contentH - 2 * pad;
-    if (tvH < 30) tvH = 30;
-    // v261025-33: use sizeThatFits to get actual content height, then
-    // center vertically — eliminates the empty space below single-line text.
-    // v261103-4: on iOS 7, sizeThatFits includes textContainerInset in its
-    // returned height AND can return a too-small value for single-line
-    // text → text view looks "narrow". Enforce a minimum height so the
-    // input field always looks reasonably sized. The minimum is the
-    // button height (btnH=30) so the text view is at least as tall as
-    // the [+] and [▶] buttons.
-    CGSize fitSize = [_textView sizeThatFits:CGSizeMake(tvW, CGFLOAT_MAX)];
-    // v261103-53: 向上取整防止 1px 空白
-    fitSize.height = (CGFloat)(NSInteger)(fitSize.height + 0.5f);
-    if (fitSize.height > 0 && fitSize.height < tvH) {
-        tvH = fitSize.height;
+    // v261206-BIG: 单一可信源 —— 不再在这里二次 sizeThatFits + 二次取整。
+    // 高度由 _measureAndApplyTextHeight（唯一测量入口）算好后写入
+    // _measuredTextH，本方法只负责排版。垂直定位固定为 topInset + pad，
+    // 彻底消除原来 (contentH-tvH)/2 二次居中带来的奇偶行跳变。
+    if (_measuredTextH <= 0) {
+        _measuredTextH = btnH;  // 保险:init 首帧尚未测量时给个安全值
     }
-    // v261103-4: minimum height = button height, so the input field
-    // doesn't look smaller than the buttons next to it.
+    CGFloat tvH = _measuredTextH;
     if (tvH < btnH) tvH = btnH;
-    CGFloat tvY = topInset + (contentH - tvH) / 2.0f;
+    if (tvH > contentH - 2 * pad) tvH = contentH - 2 * pad;
+    if (tvH < btnH) tvH = btnH;
+    // 固定垂直定位：文字顶端距框顶恒定，与行数奇偶无关。
+    CGFloat tvY = topInset + pad;
     _textView.frame = CGRectMake(tvX, tvY, tvW, tvH);
     // v261203-9: placeholder 贴合输入框内边距（textContainerInset top5,left9）。
     if (_placeholderLabel) {
@@ -505,9 +508,11 @@ static UIImage *sCachedPlusDark  = nil;
     } else {
         _plusBadge.hidden = YES;
     }
-    // Plus button background: glassy neutral (iOS 6) / borderless (iOS 7).
-    CGSize plusSize = CGSizeMake(34, 30);
-    UIImage *plusBg = [iOS6Theme glassButtonImageOfSize:plusSize accent:NO];
+    // v261206-BIG(笔记13.22(3)④): 加号=圆形金属键帽（背景图本身就是圆，
+    // 不再设 cornerRadius）。用正方形 30x30，配 34x34 的方形热区。
+    CGSize plusSize = CGSizeMake(30, 30);
+    UIImage *plusBg = [iOS6Theme pillButtonImageOfSize:plusSize
+                                                 round:YES accent:NO green:NO];
     if (plusBg) {
         [_plusButton setBackgroundImage:plusBg forState:UIControlStateNormal];
         // v261205: 按下态物理下沉（非单纯变暗）
@@ -964,17 +969,26 @@ static UIImage *sCachedPlusDark  = nil;
         BOOL imageGen = [[self class] imageGenEnabled];
         _placeholderLabel.hidden = (textView.text.length > 0) || imageGen;
     }
-    CGSize measured = [_textView sizeThatFits:CGSizeMake(_textView.frame.size.width, CGFLOAT_MAX)];
-    // v261103-53: 向上取整防止底部 1px 空白（sizeThatFits 返回小数高度）
+    // v261206-BIG: 唯一测量入口。宽度用固定的 tvW 推导（与 layoutSubviews
+    // 同一公式），不再依赖当前 frame 宽度——原来两处宽度来源不同 + 各自取整，
+    // 是奇偶行跳变的根因。sizeThatFits 只在这里调用一次、取整只做一次。
+    CGFloat pad = 4.0f, gap = 4.0f;
+    CGFloat btnW = 34.0f, sendW = 40.0f;
+    CGFloat barW = self.bounds.size.width;
+    CGFloat sendX = barW - sendW - pad;
+    CGFloat tvX = pad + btnW + gap + gap;
+    CGFloat tvW = sendX - gap - tvX;
+    if (tvW < 60) tvW = 60;
+    _measuredForWidth = tvW;
+    CGSize measured = [_textView sizeThatFits:CGSizeMake(tvW, CGFLOAT_MAX)];
+    // 只此一处取整（四舍五入到整数 point）
     measured.height = (CGFloat)(NSInteger)(measured.height + 0.5f);
-    // v261103-4: clamp to sane range — sizeThatFits can return 0 or
-    // negative on iOS 7 in edge cases (empty text + weird inset state),
-    // which would shrink the composer to nothing and cause layout chaos.
     if (measured.height < 20) measured.height = 20;
     if (measured.height > 100) measured.height = 100;
-    // v261103-4: total composer height = text height + vertical padding
-    // (pad=4 top + pad=4 bottom = 8) + small breathing room (4).
-    CGFloat needed = measured.height + 12;
+    // 单一可信源：文本框高度就是这个值，layoutSubviews 直接读，不再重算。
+    _measuredTextH = measured.height;
+    // composer 总高 = 文本高 + 上下 padding(8) + 呼吸空间(4)
+    CGFloat needed = _measuredTextH + 12;
     if (needed < 38) needed = 38;  // min: single line + padding
     if (needed > 120) needed = 120; // max: ~5 lines
     // v261129-7: 有图时给缩略图条额外空间

@@ -159,6 +159,16 @@ typedef enum {
 //   neutral = bar-colored bordered glass; accent = saturated blue glass.
 + (UIImage *)glassButtonImageOfSize:(CGSize)size accent:(BOOL)accent;
 
+// v261206-BIG: 胶囊/圆形键帽玻璃按钮图。背景图本身就画成两端半圆（或圆），
+// 调用方不要另设 layer.cornerRadius=masksToBounds——那会裁掉背景图的圆角与
+// 外阴影、四角出透明缺口（v261129-4 砍胶囊的历史 bug）。
+//   style: 0=胶囊(两端半圆), 1=圆形(正方形时即圆键帽)
+//   accent=YES 用蓝玻璃，NO 用中性玻璃，green=YES 用发送绿玻璃。
++ (UIImage *)pillButtonImageOfSize:(CGSize)size
+                             round:(BOOL)round
+                            accent:(BOOL)accent
+                             green:(BOOL)green;
+
 // === v261025-4 skeuomorphic texture factories ===========================
 // All images below are DRAWN ONCE and cached statically (flushed on theme
 // change via flushThemeImageCache). They are pre-rendered so no per-frame
