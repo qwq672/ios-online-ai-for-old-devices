@@ -91,6 +91,291 @@ static void AppendAttrString(NSMutableAttributedString *out,
                                     initWithString:text attributes:attrs] autorelease]];
 }
 
+// v261207-FIX (反馈 #[AICHAT] 2026.12.07 22:55): iOS 6 把零宽/格式类字符
+// 渲染成 □（tofu），且因它们零宽而压在下一个字符上 —— 真机截图里每个
+// emoji 后面都有一个空心方块，与后面的字/emoji 重叠。历史用 NSCharacterSet
+// + componentsSeparatedByCharactersInSet 剥离，iOS 6 上对变体选择符、
+// 组合包围符等「默认可忽略字符」并不可靠（剥离不彻底）。改为 UTF-16 单元级
+// 手工扫描：确定性、不依赖 NSCharacterSet 实现，并覆盖补充平面的变体选择符
+// / 标签字符（U+E0000..U+E01FF）与孤立代理项。渲染/高度/缓存都经过本解析器，
+// 因此三处同源，不会引入流式到完成的跳变。
+static BOOL _MDIsInvisibleUnit(unichar c)
+{
+    if (c == 0x00AD || c == 0x034F || c == 0x061C || c == 0x180E) return YES;
+    if (c >= 0x200B && c <= 0x200F) return YES;   // ZWSP/ZWNJ/ZWJ/LRM/RLM
+    if (c >= 0x202A && c <= 0x202E) return YES;   // 双向控制符
+    if (c >= 0x2060 && c <= 0x2064) return YES;   // word joiner / invisible ops
+    if (c >= 0x2066 && c <= 0x2069) return YES;   // isolate controls
+    if (c >= 0x20DD && c <= 0x20E4) return YES;   // 组合包围符号（含 keycap ⃣）
+    if (c >= 0xFE00 && c <= 0xFE0F) return YES;   // 变体选择符 VS1..VS16
+    if (c == 0xFEFF) return YES;                  // BOM / ZWNBSP
+    if (c >= 0xFFF9 && c <= 0xFFFB) return YES;   // interlinear annotation
+    if (c == 0xFFFD) return YES;                  // replacement char（解码损坏）
+    return NO;
+}
+
+// finalPass：删除最终 attributed string 里残留的零宽字符时，必须保留解析器
+// 内部标记 \x00THINK\x00 / \x01，以及删除线用的组合字符 U+0336。
+static BOOL _MDShouldDropUnit(unichar c, BOOL finalPass)
+{
+    if (finalPass && (c == 0x00 || c == 0x01 || c == 0x0336)) return NO;
+    return _MDIsInvisibleUnit(c);
+}
+
+static NSString *_MDSanitizeInvisibles(NSString *s)
+{
+    if (!s || s.length == 0) return s;
+    NSUInteger len = s.length;
+    NSMutableString *r = [NSMutableString stringWithCapacity:len];
+    for (NSUInteger i = 0; i < len; ) {
+        unichar c = [s characterAtIndex:i];
+        if (c >= 0xD800 && c <= 0xDBFF) {           // 高代理项
+            if (i + 1 < len) {
+                unichar lo = [s characterAtIndex:i + 1];
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (lo - 0xDC00) + 0x10000;
+                    if (cp >= 0xE0000 && cp <= 0xE01FF) { i += 2; continue; }
+                    [r appendFormat:@"%C%C", c, lo];
+                    i += 2;
+                    continue;
+                }
+            }
+            i++;                                     // 孤立高代理项 → 丢弃
+            continue;
+        }
+        if (c >= 0xDC00 && c <= 0xDFFF) { i++; continue; }  // 孤立低代理项
+        if (_MDShouldDropUnit(c, NO)) { i++; continue; }
+        [r appendFormat:@"%C", c];
+        i++;
+    }
+    return r;
+}
+
+#pragma mark - LaTeX → Unicode（v261207 反馈 #[AICHAT] 2026.12.07 22:59）
+
+// 命令按「完整名字精确匹配」，不做前缀匹配 —— \left 绝不会被 \le 吃掉变成
+// 「≤ft」（真机图里的错误渲染正是短命令前缀吞掉长命令）。repl==nil 表示
+// 需要单独解析参数的结构命令。
+typedef struct { NSString *name; NSString *repl; } MDMathCmd;
+static const MDMathCmd kMDMathCmds[] = {
+    // 结构命令（参数在代码里单独处理）
+    {@"begin", nil}, {@"end", nil}, {@"frac", nil}, {@"dfrac", nil},
+    {@"tfrac", nil}, {@"sqrt", nil}, {@"boxed", nil}, {@"text", nil},
+    {@"mathrm", nil}, {@"mathbf", nil}, {@"mathit", nil},
+    {@"operatorname", nil}, {@"overline", nil},
+    // 关系 / 箭头 / 运算
+    {@"leftrightarrow", @"↔"}, {@"Rightarrow", @"⇒"}, {@"Leftarrow", @"⇐"},
+    {@"rightarrow", @"→"}, {@"leftarrow", @"←"}, {@"mapsto", @"↦"},
+    {@"leq", @"≤"}, {@"geq", @"≥"}, {@"neq", @"≠"}, {@"approx", @"≈"},
+    {@"infty", @"∞"}, {@"partial", @"∂"}, {@"nabla", @"∇"},
+    {@"forall", @"∀"}, {@"exists", @"∃"}, {@"notin", @"∉"},
+    {@"subset", @"⊂"}, {@"supset", @"⊃"}, {@"emptyset", @"∅"},
+    {@"wedge", @"∧"}, {@"vee", @"∨"}, {@"land", @"∧"}, {@"lor", @"∨"},
+    {@"ldots", @"…"}, {@"cdots", @"…"}, {@"dots", @"…"},
+    {@"qquad", @"    "}, {@"quad", @"  "},
+    {@"left", @""}, {@"right", @""},
+    {@"times", @"×"}, {@"cdot", @"·"}, {@"pm", @"±"}, {@"mp", @"∓"},
+    {@"sum", @"∑"}, {@"prod", @"∏"}, {@"int", @"∫"},
+    {@"in", @"∈"}, {@"cup", @"∪"}, {@"cap", @"∩"}, {@"neg", @"¬"},
+    {@"le", @"≤"}, {@"ge", @"≥"}, {@"ne", @"≠"},
+    // 希腊字母
+    {@"alpha", @"α"}, {@"beta", @"β"}, {@"gamma", @"γ"}, {@"delta", @"δ"},
+    {@"epsilon", @"ε"}, {@"varepsilon", @"ε"}, {@"zeta", @"ζ"},
+    {@"eta", @"η"}, {@"theta", @"θ"}, {@"vartheta", @"ϑ"},
+    {@"iota", @"ι"}, {@"kappa", @"κ"}, {@"lambda", @"λ"}, {@"mu", @"μ"},
+    {@"nu", @"ν"}, {@"xi", @"ξ"}, {@"pi", @"π"}, {@"rho", @"ρ"},
+    {@"sigma", @"σ"}, {@"tau", @"τ"}, {@"upsilon", @"υ"},
+    {@"phi", @"φ"}, {@"varphi", @"φ"}, {@"chi", @"χ"},
+    {@"psi", @"ψ"}, {@"omega", @"ω"},
+    {@"Gamma", @"Γ"}, {@"Delta", @"Δ"}, {@"Theta", @"Θ"},
+    {@"Lambda", @"Λ"}, {@"Xi", @"Ξ"}, {@"Pi", @"Π"},
+    {@"Sigma", @"Σ"}, {@"Upsilon", @"Υ"}, {@"Phi", @"Φ"},
+    {@"Psi", @"Ψ"}, {@"Omega", @"Ω"},
+    // 函数名（去反斜杠保留可读文字）
+    {@"det", @"det"}, {@"lim", @"lim"}, {@"log", @"log"}, {@"ln", @"ln"},
+    {@"sin", @"sin"}, {@"cos", @"cos"}, {@"tan", @"tan"},
+    {@"max", @"max"}, {@"min", @"min"}, {@"exp", @"exp"},
+};
+
+static NSString *_MDMathToUnicode(NSString *src, BOOL full);
+
+static NSString *_MDMapScript(NSString *a, BOOL superScript)
+{
+    static NSString *const kSuper = @"⁰¹²³⁴⁵⁶⁷⁸⁹";
+    static NSString *const kSub   = @"₀₁₂₃₄₅₆₇₈₉";
+    // 下标内容可能仍含命令（如 \lim_{x\to0}），先做一次完整数学转换。
+    NSString *src = _MDMathToUnicode(a, YES);
+    NSMutableString *r = [NSMutableString stringWithCapacity:src.length];
+    for (NSUInteger k = 0; k < src.length; k++) {
+        unichar c = [src characterAtIndex:k];
+        if (c >= '0' && c <= '9') {
+            NSString *tab = superScript ? kSuper : kSub;
+            [r appendString:[tab substringWithRange:NSMakeRange(c - '0', 1)]];
+        } else if (c == '+' || c == '-' || c == '=' || c == '(' || c == ')' ||
+                   c == 'n' || c == 'i' || c == 'x' || c == 0x2192 || c == ' ') {
+            // 少量常见字符有 Unicode 上下标，其余保留原字形即可读
+            if (c == '+') [r appendString:superScript ? @"⁺" : @"₊"];
+            else if (c == '-') [r appendString:superScript ? @"⁻" : @"₋"];
+            else if (c == 'n') [r appendString:superScript ? @"ⁿ" : @"ₙ"];
+            else if (c == 'i') [r appendString:superScript ? @"ⁱ" : @"ᵢ"];
+            else if (c == 'x') [r appendString:superScript ? @"ˣ" : @"ₓ"];
+            else [r appendFormat:@"%C", c];
+        } else {
+            [r appendFormat:@"%C", c];
+        }
+    }
+    return r;
+}
+
+// 从 s 的 *pos 读一个 TeX 参数：{...}（支持一层嵌套）或单个字符 / 单个命令。
+static NSString *_MDReadArg(NSString *s, NSUInteger *pos)
+{
+    NSUInteger len = s.length;
+    if (*pos >= len) return @"";
+    unichar c = [s characterAtIndex:*pos];
+    if (c == '{') {
+        NSUInteger start = *pos + 1, depth = 1, j = start;
+        while (j < len && depth > 0) {
+            unichar u = [s characterAtIndex:j];
+            if (u == '{') depth++;
+            else if (u == '}') depth--;
+            j++;
+        }
+        NSUInteger end = (depth == 0 && j > start) ? j - 1 : len;
+        NSString *arg = [s substringWithRange:NSMakeRange(start, end - start)];
+        *pos = j;
+        return arg;
+    }
+    if (c == '\\' && *pos + 1 < len) {
+        NSUInteger j = *pos + 1;
+        while (j < len) {
+            unichar u = [s characterAtIndex:j];
+            if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')) j++;
+            else break;
+        }
+        NSString *arg = [s substringWithRange:NSMakeRange(*pos, j - *pos)];
+        *pos = j;
+        return arg;
+    }
+    *pos += 1;
+    return [NSString stringWithCharacters:&c length:1];
+}
+
+// full=YES：完整数学模式（去 $、{}、把 ^/_ 转 Unicode 上下标、& 转列间隔、
+// \\ 转换行、未知命令去掉反斜杠，确保不再出现「未渲染的 LaTex 原始字符」）。
+// full=NO：普通正文里的「裸命令」模式 —— 只替换已知命令，其余一律原样，
+// 避免误伤普通文本与 Markdown 标记。
+static NSString *_MDMathToUnicode(NSString *src, BOOL full)
+{
+    if (!src || src.length == 0) return src ?: @"";
+    // 上游文本可能已把 \left 的 \le 前缀错误替换成 ≤（真机「≤ft」），
+    // 仅在完整数学模式里把它还原成空，让公式恢复可读。
+    if (full && [src rangeOfString:@"≤ft"].location != NSNotFound) {
+        src = [src stringByReplacingOccurrencesOfString:@"≤ft" withString:@""];
+    }
+    NSUInteger len = src.length, i = 0;
+    NSMutableString *r = [NSMutableString stringWithCapacity:len];
+    while (i < len) {
+        unichar c = [src characterAtIndex:i];
+        if (c == '\\' && i + 1 < len) {
+            unichar n = [src characterAtIndex:i + 1];
+            if (n == '\\') { [r appendString:full ? @"\n" : @"\\"]; i += 2; continue; }
+            if (n == ',' || n == ';' || n == ':' || n == '!' || n == ' ') {
+                [r appendString:(n == ',' || n == ';' || n == ':') ? @" " : @""];
+                i += 2; continue;
+            }
+            if (!((n >= 'A' && n <= 'Z') || (n >= 'a' && n <= 'z'))) {
+                [r appendFormat:@"%C", n]; i += 2; continue;   // \{ \} \$ \%
+            }
+            NSUInteger j = i + 1;
+            while (j < len) {
+                unichar u = [src characterAtIndex:j];
+                if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')) j++;
+                else break;
+            }
+            NSString *name = [src substringWithRange:NSMakeRange(i + 1, j - i - 1)];
+            i = j;
+            const MDMathCmd *cmd = NULL;
+            for (NSUInteger k = 0; k < sizeof(kMDMathCmds)/sizeof(kMDMathCmds[0]); k++) {
+                if ([name isEqualToString:kMDMathCmds[k].name]) { cmd = &kMDMathCmds[k]; break; }
+            }
+            // 结构命令：\frac / \tfrac / \dfrac
+            if ([name isEqualToString:@"frac"] || [name isEqualToString:@"tfrac"] ||
+                [name isEqualToString:@"dfrac"]) {
+                NSString *a = _MDReadArg(src, &i);
+                NSString *b = _MDReadArg(src, &i);
+                [r appendFormat:@"(%@)/(%@)",
+                    _MDMathToUnicode(a, YES), _MDMathToUnicode(b, YES)];
+                continue;
+            }
+            // \sqrt[n]{x} / \sqrt{x}
+            if ([name isEqualToString:@"sqrt"]) {
+                if (i < len && [src characterAtIndex:i] == '[') {
+                    NSUInteger close = i + 1;
+                    while (close < len && [src characterAtIndex:close] != ']') close++;
+                    i = (close < len) ? close + 1 : close;
+                }
+                NSString *a = _MDReadArg(src, &i);
+                [r appendFormat:@"√(%@)", _MDMathToUnicode(a, YES)];
+                continue;
+            }
+            // \begin{pmatrix} / \end{pmatrix} / \beginaligned / \endaligned
+            if ([name hasPrefix:@"begin"] || [name hasPrefix:@"end"]) {
+                if (i < len && [src characterAtIndex:i] == '{') {
+                    NSString *a = _MDReadArg(src, &i); (void)a;
+                }
+                continue;
+            }
+            // \boxed / \text / \mathrm / \mathbf / \mathit / \operatorname / \overline
+            if (cmd && cmd->repl == nil) {
+                NSString *a = _MDReadArg(src, &i);
+                [r appendString:_MDMathToUnicode(a, YES)];
+                continue;
+            }
+            if (cmd && cmd->repl) { [r appendString:cmd->repl]; continue; }
+            // 未知命令：完整模式去掉反斜杠（不留未渲染字符）；裸模式保持原样。
+            [r appendString:full ? name : [@"\\" stringByAppendingString:name]];
+            continue;
+        }
+        if (full && (c == '^' || c == '_')) {
+            i++;
+            NSString *a = _MDReadArg(src, &i);
+            [r appendString:_MDMapScript(a, (c == '^'))];
+            continue;
+        }
+        if (full && (c == '{' || c == '}' || c == '$')) { i++; continue; }
+        if (full && c == '&') { [r appendString:@"  "]; i++; continue; }
+        [r appendFormat:@"%C", c];
+        i++;
+    }
+    return r;
+}
+
+// 标题不跑行内标记解析（_appendHeading 直接输出 title），这里单独把
+// 其中的 $...$ 段格式化，修「标题里的公式整串原样带 $ 输出」。
+static NSString *_MDFormatInlineMathSegments(NSString *s)
+{
+    if (!s || [s rangeOfString:@"$"].location == NSNotFound) return s;
+    NSMutableString *r = [NSMutableString stringWithCapacity:s.length];
+    NSUInteger i = 0, len = s.length;
+    while (i < len) {
+        NSRange open = [s rangeOfString:@"$" options:0 range:NSMakeRange(i, len - i)];
+        if (open.location == NSNotFound) { [r appendString:[s substringFromIndex:i]]; break; }
+        [r appendString:[s substringWithRange:NSMakeRange(i, open.location - i)]];
+        NSUInteger from = open.location + 1;
+        if (from >= len) break;
+        NSRange close = [s rangeOfString:@"$" options:0 range:NSMakeRange(from, len - from)];
+        if (close.location == NSNotFound) {
+            [r appendString:[s substringFromIndex:from]];
+            break;
+        }
+        NSString *expr = [s substringWithRange:NSMakeRange(from, close.location - from)];
+        [r appendString:_MDMathToUnicode(expr, YES)];
+        i = close.location + 1;
+    }
+    return r;
+}
+
 // v261207-B82：轻量 LaTeX 子集 → 可读数学显示串（笔记：数学符号衬线体渲染）。
 // iOS5/6 没有 MathML/CoreText 公式排版，这里用 Unicode 数学符号 + 上下标字符
 // 做低成本近似，全部落在衬线体（Times New Roman）字形覆盖内；衬线体缺字时由
@@ -99,122 +384,12 @@ static void AppendAttrString(NSMutableAttributedString *out,
 // 支持：希腊字母、常见运算符/关系符、\frac{a}{b}→a/b、\sqrt{}→√、^{上标}/_{下标}。
 static NSString *_MDMathDisplay(NSString *src)
 {
-    if (!src || src.length == 0) return src ?: @"";
-    NSMutableString *s = [NSMutableString stringWithString:src];
-
-    // 1) 命令 → Unicode（长命令在前，避免前缀误替换）
-    struct { const char *cmd; const char *sym; } kRep[] = {
-        {"\\times","×"},{"\\cdot","·"},{"\\div","÷"},{"\\pm","±"},{"\\mp","∓"},
-        {"\\leq","≤"},{"\\geq","≥"},{"\\ge","≥"},{"\\le","≤"},{"\\neq","≠"},{"\\ne","≠"},
-        {"\\approx","≈"},{"\\equiv","≡"},{"\\sim","∼"},{"\\propto","∝"},
-        {"\\infty","∞"},{"\\sum","∑"},{"\\prod","∏"},{"\\int","∫"},{"\\oint","∮"},
-        {"\\partial","∂"},{"\\nabla","∇"},{"\\sqrt","√"},{"\\rightarrow","→"},
-        {"\\to","→"},{"\\leftarrow","←"},{"\\Rightarrow","⇒"},{"\\Leftarrow","⇐"},
-        {"\\leftrightarrow","↔"},{"\\ldots","…"},{"\\cdots","⋯"},{"\\cdot","·"},
-        {"\\alpha","α"},{"\\beta","β"},{"\\gamma","γ"},{"\\delta","δ"},
-        {"\\epsilon","ε"},{"\\varepsilon","ε"},{"\\zeta","ζ"},{"\\eta","η"},
-        {"\\theta","θ"},{"\\vartheta","ϑ"},{"\\iota","ι"},{"\\kappa","κ"},
-        {"\\lambda","λ"},{"\\mu","μ"},{"\\nu","ν"},{"\\xi","ξ"},
-        {"\\pi","π"},{"\\rho","ρ"},{"\\sigma","σ"},{"\\tau","τ"},
-        {"\\upsilon","υ"},{"\\phi","φ"},{"\\varphi","ϕ"},{"\\chi","χ"},
-        {"\\psi","ψ"},{"\\omega","ω"},
-        {"\\Gamma","Γ"},{"\\Delta","Δ"},{"\\Theta","Θ"},{"\\Lambda","Λ"},
-        {"\\Xi","Ξ"},{"\\Pi","Π"},{"\\Sigma","Σ"},{"\\Phi","Φ"},{"\\Psi","Ψ"},{"\\Omega","Ω"},
-    };
-    for (NSUInteger k = 0; k < sizeof(kRep)/sizeof(kRep[0]); k++) {
-        NSString *cmd = [NSString stringWithUTF8String:kRep[k].cmd];
-        NSString *sym = [NSString stringWithUTF8String:kRep[k].sym];
-        [s replaceOccurrencesOfString:cmd withString:sym
-                              options:0 range:NSMakeRange(0, s.length)];
-    }
-
-    // 2) \frac{a}{b} → (a)/(b)：非递归、限深的简单括号配平扫描
-    for (NSUInteger pass = 0; pass < 3; pass++) {
-        NSRange fr = [s rangeOfString:@"\\frac"];
-        if (fr.location == NSNotFound) break;
-        NSUInteger p = fr.location + fr.length;
-        while (p < s.length && [s characterAtIndex:p] == ' ') p++;
-        if (p >= s.length || [s characterAtIndex:p] != '{') break;
-        NSUInteger a0 = p + 1, a = a0, depth = 1;
-        while (a < s.length && depth > 0) {
-            unichar ch = [s characterAtIndex:a];
-            if (ch == '{') depth++;
-            else if (ch == '}') depth--;
-            a++;
-        }
-        if (depth != 0) break;
-        NSString *num = [s substringWithRange:NSMakeRange(a0, (a - 1) - a0)];
-        NSUInteger b = a;
-        while (b < s.length && [s characterAtIndex:b] == ' ') b++;
-        if (b >= s.length || [s characterAtIndex:b] != '{') break;
-        NSUInteger b0 = b + 1, q = b0; depth = 1;
-        while (q < s.length && depth > 0) {
-            unichar ch = [s characterAtIndex:q];
-            if (ch == '{') depth++;
-            else if (ch == '}') depth--;
-            q++;
-        }
-        if (depth != 0) break;
-        NSString *den = [s substringWithRange:NSMakeRange(b0, (q - 1) - b0)];
-        NSString *repl = [NSString stringWithFormat:@"(%@)/(%@)",
-                          _MDMathDisplay(num) ?: num, _MDMathDisplay(den) ?: den];
-        [s replaceCharactersInRange:NSMakeRange(fr.location, q - fr.location)
-                         withString:repl];
-    }
-
-    // 3) 上标 ^{..}/^x、下标 _{..}/_x → Unicode 上下标字符
-    //    数字与常见拉丁/符号有现成字形；映射不到的保留原字符（退化为同级显示，仍可读）。
-    const unichar supNum[] = {0x2070,0x00B9,0x00B2,0x00B3,0x2074,0x2075,0x2076,0x2077,0x2078,0x2079};
-    const unichar subNum[] = {0x2080,0x2081,0x2082,0x2083,0x2084,0x2085,0x2086,0x2087,0x2088,0x2089};
-    NSUInteger i = 0;
-    while (i < s.length) {
-        unichar ch = [s characterAtIndex:i];
-        if (ch == '^' || ch == '_') {
-            BOOL sup = (ch == '^');
-            NSUInteger j = i + 1;
-            NSString *body = nil; NSUInteger consumed = 0;
-            if (j < s.length && [s characterAtIndex:j] == '{') {
-                NSUInteger k = j + 1, d = 1;
-                while (k < s.length && d > 0) {
-                    unichar t = [s characterAtIndex:k];
-                    if (t == '{') d++; else if (t == '}') d--;
-                    k++;
-                }
-                if (d == 0) { body = [s substringWithRange:NSMakeRange(j + 1, k - 1 - (j + 1))]; consumed = k - i; }
-            } else if (j < s.length) {
-                NSUInteger k = j;
-                while (k < s.length && [s characterAtIndex:k] > 0x20 &&
-                       [s characterAtIndex:k] != '^' && [s characterAtIndex:k] != '_' &&
-                       [s characterAtIndex:k] != ' ') k++;
-                body = [s substringWithRange:NSMakeRange(j, k - j)]; consumed = k - i;
-            }
-            if (body && consumed > 0) {
-                NSMutableString *cv = [NSMutableString stringWithCapacity:body.length];
-                for (NSUInteger m = 0; m < body.length; m++) {
-                    unichar c = [body characterAtIndex:m];
-                    if (c >= '0' && c <= '9') {
-                        unichar digitGlyph = sup ? supNum[c-'0'] : subNum[c-'0'];
-                        [cv appendFormat:@"%C", digitGlyph];
-                    }
-                    else if (c == '+') [cv appendString:sup ? @"⁺" : @"₊"];
-                    else if (c == '-') [cv appendString:sup ? @"⁻" : @"₋"];
-                    else if (c == '=') [cv appendString:sup ? @"⁼" : @"₌"];
-                    else if (sup && c == 'n') [cv appendString:@"ⁿ"];
-                    else [cv appendFormat:@"%C", c];
-                }
-                [s replaceCharactersInRange:NSMakeRange(i, consumed) withString:cv];
-                i += cv.length;
-                continue;
-            }
-        }
-        i++;
-    }
-
-    // 4) 去掉残留花括号与反斜杠转义空格
-    [s replaceOccurrencesOfString:@"{" withString:@"" options:0 range:NSMakeRange(0, s.length)];
-    [s replaceOccurrencesOfString:@"}" withString:@"" options:0 range:NSMakeRange(0, s.length)];
-    [s replaceOccurrencesOfString:@"\\ " withString:@" " options:0 range:NSMakeRange(0, s.length)];
-    return s;
+    // v261207-b82 定时反馈修复：旧实现用「命令前缀逐条 replaceOccurrences」，
+    // \le 会先把 \left 吃掉变成「≤ft」（真机截图实锤），且 \tfrac / \boxed /
+    // \begin{pmatrix} / \qquad / \forall 等大量命令未处理而原样输出。
+    // 统一改走 _MDMathToUnicode：完整命令名精确匹配 + 上下标 + 结构命令，
+    // 并清理上游已损坏的 ≤ft。仍是纯字符串变换，渲染/高度同源。
+    return _MDMathToUnicode(src, YES);
 }
 
 // 数学衬线字体：Times New Roman（数学排版正统选择），缺字回退 Georgia→baseFont。
@@ -394,25 +569,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     if (!markdown || markdown.length == 0) {
         return [[[NSAttributedString alloc] initWithString:@""] autorelease];
     }
-    // v261025-30: strip all invisible/format Unicode characters that iOS 6
-    // renders as □ (tofu). These are modern Unicode modifiers that AI models
-    // emit alongside emoji and special symbols. Using NSCharacterSet with
-    // explicit unichar values (not \u escapes) for compiler reliability.
-    const unichar tofuChars[] = {
-        0x00AD,  // SOFT HYPHEN
-        0x200B,  // ZERO WIDTH SPACE
-        0x200C,  // ZERO WIDTH NON-JOINER
-        0x200D,  // ZERO WIDTH JOINER (compound emoji)
-        0x2060,  // WORD JOINER
-        0xFE0E,  // VARIATION SELECTOR-15 (text presentation)
-        0xFE0F,  // VARIATION SELECTOR-16 (emoji presentation) — MOST COMMON
-        0xFEFF,  // BOM / ZERO WIDTH NO-BREAK SPACE
-    };
-    NSString *tofuStr = [NSString stringWithCharacters:tofuChars
-                                                length:sizeof(tofuChars)/sizeof(tofuChars[0])];
-    NSCharacterSet *tofuSet = [NSCharacterSet characterSetWithCharactersInString:tofuStr];
-    markdown = [[markdown componentsSeparatedByCharactersInSet:tofuSet]
-                 componentsJoinedByString:@""];
+    // v261207-FIX (反馈 #[AICHAT] 2026.12.07 22:55): 改用手工 UTF-16 扫描
+    // 剥离所有零宽/格式字符（原 NSCharacterSet 方案在 iOS 6 上剥离不彻底，
+    // emoji 后残留变体选择符 → 渲染成 □ 并压住后一个字符）。
+    markdown = _MDSanitizeInvisibles(markdown);
     // v261025-30: surrogate pair handling in the default case (below)
     // prevents the main crash cause. Defensive coding: nil-guards, range
     // bounds checks, and surrogate pair detection.
@@ -878,6 +1038,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         return;
     }
 
+    // v261207-FIX: 普通正文里散落的裸 LaTeX 命令（如「单位向量 (\tfrac13,
+    // \tfrac23)」「乘以 \tfrac3√5」）此前直接显示成未渲染字符。只替换已知
+    // 命令，其余一律原样，不影响粗体/链接/行内代码等 Markdown 标记。
+    line = _MDMathToUnicode(line, NO);
     UIFont *bold      = [UIFont boldSystemFontOfSize:baseFont.pointSize];
     UIFont *italic    = [UIFont italicSystemFontOfSize:baseFont.pointSize];
     // For bold-italic, look up the named font directly. HelveticaNeue-BoldItalic
@@ -1272,7 +1436,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     UIFont *hFont = [UIFont boldSystemFontOfSize:pt];
     // v261202: 不用字符画竖条（用户反对字符代替 UI）—— h2 直接用强调色表达层级
     if (level == 2) color = [iOS6Theme accentDeepColor];
-    AppendAttrString(out, title, hFont, color, nil, underline, 0);
+    // v261207-FIX: 标题不跑行内标记解析，把其中的 $...$ 段单独做数学转换，
+    // 修「标题里的公式连 $ 一起原样输出」（真机 90143 系列）。
+    NSString *shownTitle = _MDFormatInlineMathSegments(title);
+    AppendAttrString(out, shownTitle, hFont, color, nil, underline, 0);
     AppendAttrString(out, @"\n", baseFont, color, nil, 0, 0);
 }
 
@@ -1758,6 +1925,26 @@ static NSArray *_MDTableWrapCell(NSString *s, NSUInteger cols)
                                         size:baseFont.pointSize];
     if (!emojiFont) return;
 
+    // v261207-FIX: 二次兜底 —— 从最终 attributed string 里删掉任何残留的
+    // 零宽/格式字符（无论来自输入还是上层拼装），从后往前删以保持索引有效。
+    // 保留解析器内部标记 \x00/\x01 与删除线用的 U+0336。
+    NSString *check = [[out string] copy];   // 快照，避免遍历时底层字符串被改动
+    for (NSInteger k = (NSInteger)check.length - 1; k >= 0; k--) {
+        unichar u = [check characterAtIndex:(NSUInteger)k];
+        if (u >= 0xD800 && u <= 0xDBFF && k + 1 < (NSInteger)check.length) {
+            unichar lo = [check characterAtIndex:(NSUInteger)k + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                uint32_t cp = ((uint32_t)(u - 0xD800) << 10) + (lo - 0xDC00) + 0x10000;
+                if (cp >= 0xE0000 && cp <= 0xE01FF) {
+                    [out deleteCharactersInRange:NSMakeRange((NSUInteger)k, 2)];
+                }
+            }
+        } else if (_MDShouldDropUnit(u, YES)) {
+            [out deleteCharactersInRange:NSMakeRange((NSUInteger)k, 1)];
+        }
+    }
+    [check release];
+
     NSString *str = out.string;
     NSUInteger len = str.length;
     NSUInteger i = 0;
@@ -1765,22 +1952,26 @@ static NSArray *_MDTableWrapCell(NSString *s, NSUInteger cols)
         unichar c = [str characterAtIndex:i];
         if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
             unichar low = [str characterAtIndex:i + 1];
-            uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (low - 0xDC00) + 0x10000;
-            if ((cp >= 0x1F300 && cp <= 0x1F9FF)) {
-                [out addAttribute:NSFontAttributeName value:emojiFont
-                           range:NSMakeRange(i, 2)];
-                // v261103-55: 去掉零宽空格 U+200B — iOS 6 没有该 glyph 显示成方块
-                // 原来插 U+200B 防 emoji 后字符重叠，但 U+200B 本身显示成 tofu 方块
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (low - 0xDC00) + 0x10000;
+                // v261207-FIX: 覆盖整段 emoji 平面（含 0x1F1E6..0x1F1FF 旗帜的
+                // 区域指示符、0x1F3FB..0x1F3FF 肤色修饰符），原先 0x1F300 起
+                // 会把旗帜等留在 Helvetica 里显示成 tofu。
+                if (cp >= 0x1F000 && cp <= 0x1FAFF) {
+                    [out addAttribute:NSFontAttributeName value:emojiFont
+                               range:NSMakeRange(i, 2)];
+                }
+                i += 2;
+                continue;
             }
-            i += 2;
-        } else {
-            if (c >= 0x2600 && c <= 0x27BF) {
-                [out addAttribute:NSFontAttributeName value:emojiFont
-                           range:NSMakeRange(i, 1)];
-                // v261103-55: 去掉 BMP emoji 后的零宽空格（同上）
-            }
-            i++;
+            i++;                                  // 孤立高代理项（已被清理）
+            continue;
         }
+        if ((c >= 0x2600 && c <= 0x27BF) || (c >= 0x2B00 && c <= 0x2BFF)) {
+            [out addAttribute:NSFontAttributeName value:emojiFont
+                       range:NSMakeRange(i, 1)];
+        }
+        i++;
     }
 }
 

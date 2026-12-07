@@ -71,6 +71,7 @@ static NSCache *gIRStateCache = nil;
     BOOL inFence = NO;
     BOOL inTool = NO;
     BOOL inTable = NO;
+    BOOL inMath = NO;   // v261207: $$ 数学块也需追踪，避免流式/完成态不同源
 
     NSUInteger lineStart = 0;
     while (lineStart <= len) {
@@ -87,6 +88,9 @@ static NSCache *gIRStateCache = nil;
         BOOL isToolOpen = [trim hasPrefix:@":::tool"] || [trim hasPrefix:@":::thinking"];
         BOOL isToolClose = [trim isEqualToString:@":::"];
         BOOL isTableLine = [trim hasPrefix:@"|"];
+        // 单行 $$...$$ 自身闭合，不进入块状态；多行 $$ 起止各占一行。
+        BOOL isMathSingle = [trim hasPrefix:@"$$"] && [trim hasSuffix:@"$$"] && trim.length > 4;
+        BOOL isMathToggle = [trim hasPrefix:@"$$"] && !isMathSingle;
 
         if (inFence) {
             if (isFence) inFence = NO;
@@ -95,15 +99,18 @@ static NSCache *gIRStateCache = nil;
         } else if (inTable) {
             // 表格遇非表格行（含空行）闭合。
             if (!isTableLine) inTable = NO;
+        } else if (inMath) {
+            if (isMathToggle) inMath = NO;
         } else {
             // 块外：检测新块开始。
             if (isFence) inFence = YES;
             else if (isToolOpen) inTool = YES;
             else if (isTableLine) inTable = YES;
+            else if (isMathToggle) inMath = YES;
         }
 
         // 只有"块外 + 本行有换行"才推进安全前缀。
-        if (!inFence && !inTool && !inTable && hasNewline) {
+        if (!inFence && !inTool && !inTable && !inMath && hasNewline) {
             safeEnd = lineEnd + 1;
         }
 
