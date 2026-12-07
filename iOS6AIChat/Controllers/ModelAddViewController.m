@@ -72,6 +72,11 @@ static NSInteger const kAASheetQuickPick = 461;
 
     // Pending alert state.
     NSString *_pendingManualAddModelID;   // tag 600 alert
+    // v261207-FIX (P0 野指针)：搜索 loading alert 的 delegate 是 assign，
+    // alert 被 window 持有。VC 在搜索中 pop 释放后，用户点 alert 的"取消"
+    // 会打到野指针。ivar RETAIN 该 alert（保证 block dismiss 后 ivar 仍指向
+    // 活对象、不悬垂），dealloc 里清 delegate + dismiss + release 配平。
+    UIAlertView *_searchLoadingAlert;   // tag 500, retained
 }
 
 @end
@@ -81,6 +86,16 @@ static NSInteger const kAASheetQuickPick = 461;
 - (void)dealloc
 {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    // v261207-FIX (P0)：撤销挂起的延迟 sheet（performSelector:afterDelay
+    // 不 retain target），并切断 loading alert 的 assign delegate，防止
+    // VC 释放后点"取消"打到野指针。
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    if (_searchLoadingAlert) {
+        _searchLoadingAlert.delegate = nil;
+        [_searchLoadingAlert dismissWithClickedButtonIndex:-1 animated:NO];
+        [_searchLoadingAlert release];  // ivar 持有（retain），配平
+        _searchLoadingAlert = nil;
+    }
     [_formTable release];
     [_format release];
     [_template release];
@@ -879,6 +894,7 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     cancelButtonTitle:NSLocalizedString(@"取消", nil)
     otherButtonTitles:nil] autorelease];
     [loading setTag:500];
+    _searchLoadingAlert = [loading retain];  // v261207-FIX: retain 保证不悬垂
     [loading show];
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{

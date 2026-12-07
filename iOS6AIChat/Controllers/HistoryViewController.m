@@ -201,9 +201,10 @@ static NSString *const kCellReuseID = @"HistoryCell";
     UIViewController *root = [nav.viewControllers objectAtIndex:0];
     [nav popToRootViewControllerAnimated:YES];
     if ([root isKindOfClass:[ChatViewController class]]) {
-        [root performSelector:@selector(startNewConversation)
-                   withObject:nil
-                   afterDelay:0.35];
+        // v261207-FIX (P0 野指针)：afterDelay 不 retain target，0.35s 内
+        // nav 容器若被销毁 root 会被释放 → 延迟调用打到野指针。改为直接
+        // 同步调用（startNewConversation 本身不做导航、无动画竞态）。
+        [(ChatViewController *)root startNewConversation];
     }
 }
 

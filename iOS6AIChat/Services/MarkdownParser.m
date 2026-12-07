@@ -376,11 +376,11 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         }
 
         // === Math block toggle ($$...$$) =================================
-        // v261103-1: skip math block parsing in fast mode (rare + complex).
-        // Math blocks are flushed at end-of-input if `inMathBlock` is true,
-        // so a streaming chunk that opens $$ but doesn't close it just
-        // renders as plain text — the final full-path render handles it.
-        if (!fast && [line hasPrefix:@"$$"]) {
+        // v261207-FIX (节点C 生成完成跳变)：旧代码 fast 模式跳过 math block，
+        // 流式显示纯 $$ 文本、完成时突然变数学卡片 → 高度突变跳一下。改为
+        // fast 也跑 math block（数学块罕见、解析开销极小），与完成态同源。
+        // 未闭合 $$ 仍在 end-of-input flush，流式片段逐段追加数学行即可。
+        if ([line hasPrefix:@"$$"]) {
             if (!inMathBlock) {
                 inMathBlock = YES;
                 [mathLines removeAllObjects];

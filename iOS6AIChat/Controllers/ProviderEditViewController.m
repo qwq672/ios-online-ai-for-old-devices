@@ -52,6 +52,10 @@ static NSInteger const kPESheetQuickPick = 481;
     NSMutableArray *_searchResults;
     BOOL _searchInProgress;
     BOOL _searchCancelled;
+    // v261207-FIX (P0 野指针)：搜索 loading alert 的 assign delegate 追踪。
+    // ivar RETAIN 该 alert（保证 block dismiss 后 ivar 仍指向活对象），
+    // dealloc 里清 delegate + dismiss + release 配平。
+    UIAlertView *_searchLoadingAlert;   // tag 500, retained
 }
 @end
 
@@ -99,6 +103,14 @@ static NSInteger const kPESheetQuickPick = 481;
 {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    // v261207-FIX (P0)：切断搜索 loading alert 的 assign delegate，防止
+    // VC 释放后点"取消"打到野指针。
+    if (_searchLoadingAlert) {
+        _searchLoadingAlert.delegate = nil;
+        [_searchLoadingAlert dismissWithClickedButtonIndex:-1 animated:NO];
+        [_searchLoadingAlert release];  // ivar 持有（retain），配平
+        _searchLoadingAlert = nil;
+    }
     [_entry release];
     [_baseURLField release];
     [_apiKeyField release];
@@ -1120,6 +1132,7 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     cancelButtonTitle:NSLocalizedString(@"取消", nil)
     otherButtonTitles:nil] autorelease];
     [loading setTag:500];
+    _searchLoadingAlert = [loading retain];  // v261207-FIX: retain 保证不悬垂
     [loading show];
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{

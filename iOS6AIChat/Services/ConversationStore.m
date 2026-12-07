@@ -139,7 +139,16 @@ static NSString * const kConvFileExtension     = @"conv";
     if (!conversationID) return;
     NSString *path = [_conversationsDir stringByAppendingPathComponent:
                       [conversationID stringByAppendingPathExtension:kConvFileExtension]];
-    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    // v261207-FIX (P1 会话复活)：旧代码主线程同步删文件，但 saveQueue 里
+    // 可能有在途异步保存（saveConversation 的 block 尚未执行）随后把同一
+    // 路径写回 → 删除的会话重启后"复活"。改为：内存数组仍同步移除（主线程
+    // UI 依赖），文件删除派发到同一个 serial saveQueue，保证排在在途保存
+    // 之后执行。capturedPath copy 防 block 异步时 autorelease 野指针。
+    NSString *capturedPath = [path copy];
+    dispatch_async(self.saveQueue, ^{
+        [[NSFileManager defaultManager] removeItemAtPath:capturedPath error:NULL];
+        [capturedPath release];
+    });
     NSUInteger idx = NSNotFound;
     for (NSUInteger i = 0; i < [_mutableConversations count]; i++) {
         if ([[[_mutableConversations objectAtIndex:i] conversationID]

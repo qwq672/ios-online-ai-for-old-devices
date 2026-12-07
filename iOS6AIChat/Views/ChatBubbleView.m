@@ -18,7 +18,8 @@
 
 @implementation ChatBubbleView
 
-@synthesize role=_role, cornerRadius=_cornerRadius, tailSize=_tailSize, drawBackground=_drawBackground;
+@synthesize role=_role, cornerRadius=_cornerRadius;
+@synthesize tailSize=_tailSize, drawBackground=_drawBackground;
 @synthesize documentPanel=_documentPanel;
 @synthesize fillColor=_fillColor, borderColor=_borderColor, shadowColor=_shadowColor;
 
@@ -26,6 +27,14 @@
 {
     if (self = [super initWithFrame:frame]) {
         self.backgroundColor = [UIColor clearColor];
+        // v261207-FIX (笔记13.35 AI 面板硬拉伸)：默认 contentMode 是
+        // ScaleToFill —— bounds 变化时 UIKit 不调 drawRect，而是把旧位图
+        // 拉伸填新 bounds。流式输出时 cell.frame 随内容长高，但 b79 的
+        // setRole/cornerRadius/documentPanel 等值守卫让属性赋值全部 return、
+        // 不再 setNeedsDisplay → 面板渐变/gloss/圆角被硬拉伸。设 Redraw 让
+        // "bounds 变化"本身驱动重绘：流式高度增长会重画（修拉伸），滚动
+        // 复用高度不变则不触发（不回归 13.30 滑动卡顿）。这是根治点。
+        self.contentMode = UIViewContentModeRedraw;
         // v261129-UI: 与 iOS6Theme 气泡模板几何一致（r20 / 尾巴 11pt）
         _cornerRadius = 20.0f;
         _tailSize = CGSizeMake(14.0f, 11.0f);
@@ -35,6 +44,23 @@
         [self _applyRoleColors];
     }
     return self;
+}
+
+// v261207-FIX (笔记13.35/渲染审查 H3)：tailSize/drawBackground 原本是
+// @synthesize 直写 ivar，不走 setNeedsDisplay。错误卡↔普通 AI 等只变 tail
+// 的组合会留下旧形状。补等值守卫 setter，与 role/cornerRadius 一致。
+- (void)setTailSize:(CGSize)tailSize
+{
+    if (CGSizeEqualToSize(_tailSize, tailSize)) return;
+    _tailSize = tailSize;
+    [self setNeedsDisplay];
+}
+
+- (void)setDrawBackground:(BOOL)drawBackground
+{
+    if (_drawBackground == drawBackground) return;
+    _drawBackground = drawBackground;
+    [self setNeedsDisplay];
 }
 
 - (void)setDocumentPanel:(BOOL)documentPanel

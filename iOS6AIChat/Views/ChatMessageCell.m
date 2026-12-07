@@ -309,9 +309,13 @@ static NSDateFormatter *gTimeFormatter = nil;
     }
 
     // ---- 完成态：全文精确解析 + gRenderedAttrCache 长期缓存 ----
-    NSString *cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%@",
+    // v261207-FIX (P1)：key 原只含 length，编辑/等长改文会命中旧渲染。
+    // 加 content hash 与高度缓存同源（完成态只算一次，命中后零成本）。
+    NSUInteger contentHash = [content hash];
+    NSString *cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%lu_%@",
                           message.messageID, (double)width,
-                          (unsigned long)content.length, @"S"];
+                          (unsigned long)content.length,
+                          (unsigned long)contentHash, @"S"];
     NSAttributedString *cached = [gRenderedAttrCache objectForKey:cacheKey];
     if (cached) return cached;
     UIFont *base = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
@@ -2142,6 +2146,9 @@ static NSDateFormatter *gTimeFormatter = nil;
 
     // v261103-40: 穿插布局高度计算 — 文字段 + 卡片交替
     // 文字段用 MarkdownParser 渲染算高度，卡片按折叠状态算高度
+    // v261207：曾尝试加 !fast 修"流式思考不同源"，但复核发现流式时思考
+    // 可能已闭合（布局端 1253 hasClosedThinking 走 sections 卡片），加
+    // !fast 反会制造新的不同源。时序无法静态确定，撤销、维持原状。
     CGFloat inlineThinkH = 0;
     if (hasInlineThinkMarker && !message.isUser) {
         NSString *thinkTag = @"\x00THINK\x00";

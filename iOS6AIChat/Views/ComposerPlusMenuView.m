@@ -487,6 +487,8 @@ enum {
         if (indexPath.row < chatCount) {
             NSDictionary *m = [_starredChatModels objectAtIndex:indexPath.row];
             NSString *mid = [m objectForKey:@"id"];
+            // v261207-FIX (P0)：mid 为 nil 时 setObject:forKey: 抛 NSInvalidArgumentException。
+            if (mid.length == 0) { [self dismissAnimated]; return; }
             if ([_delegate respondsToSelector:@selector(plusMenu:didSelectChatModelID:)]) {
                 [_delegate plusMenu:self didSelectChatModelID:mid];
             }
@@ -501,6 +503,8 @@ enum {
         if (imgIdx < (NSInteger)[_starredImageModels count]) {
             NSDictionary *m = [_starredImageModels objectAtIndex:imgIdx];
             NSString *mid = [m objectForKey:@"id"];
+            // v261207-FIX (P0)：nil 防御。
+            if (mid.length == 0) { [self dismissAnimated]; return; }
             if ([_delegate respondsToSelector:@selector(plusMenu:didSelectImageModelID:)]) {
                 [_delegate plusMenu:self didSelectImageModelID:mid];
             }
@@ -521,6 +525,8 @@ enum {
         if (indexPath.row < (NSInteger)[_allCharacters count]) {
             NSDictionary *c = [_allCharacters objectAtIndex:indexPath.row];
             NSString *name = [c objectForKey:@"name"];
+            // v261207-FIX (P0)：nil 防御，setActiveCharacterName:/delegate 均不接受 nil。
+            if (name.length == 0) { [self dismissAnimated]; return; }
             if ([_delegate respondsToSelector:@selector(plusMenu:didSelectCharacterName:)]) {
                 [_delegate plusMenu:self didSelectCharacterName:name];
             }

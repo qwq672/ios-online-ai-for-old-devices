@@ -554,10 +554,18 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
     // Cached so callers can safely keep the CGColor (e.g. layer.borderColor):
     // previously each call returned a new autoreleased UIColor and its
     // CGColor dangled as soon as the autorelease pool drained.
+    // v261207-FIX (P1 线程安全)：colorWithHex 被多个绘制路径跨线程调用，
+    // 旧的无锁懒初始化会双重创建字典、并发 setObject 破坏哈希表。用
+    // dispatch_once 初始化 + @synchronized 保护读写。
     static NSMutableDictionary *cache = nil;
-    if (!cache) cache = [[NSMutableDictionary alloc] init];
-    UIColor *cached = [cache objectForKey:s];
-    if (cached) return cached;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [[NSMutableDictionary alloc] init];
+    });
+    @synchronized(cache) {
+        UIColor *cached = [cache objectForKey:s];
+        if (cached) return cached;
+    }
 
     unsigned rgb = 0;
     NSScanner *sc = [NSScanner scannerWithString:s];
@@ -567,7 +575,11 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
     CGFloat g = ((rgb >> 8)  & 0xFF) / 255.0f;
     CGFloat b = ( rgb        & 0xFF) / 255.0f;
     UIColor *color = [UIColor colorWithRed:r green:g blue:b alpha:1.0f];
-    if (color) [cache setObject:color forKey:s];
+    if (color) {
+        @synchronized(cache) {
+            [cache setObject:color forKey:s];
+        }
+    }
     return color;
 }
 
@@ -1249,9 +1261,11 @@ static NSMutableDictionary *gThemeImageCache = nil;
 
 + (NSMutableDictionary *)_themeImageCache
 {
-    if (!gThemeImageCache) {
+    // v261207-FIX (P1 线程安全)：dispatch_once 防止并发首次调用双重初始化。
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         gThemeImageCache = [[NSMutableDictionary alloc] init];
-    }
+    });
     return gThemeImageCache;
 }
 

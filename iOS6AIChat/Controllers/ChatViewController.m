@@ -210,6 +210,12 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // EXC_BAD_ACCESS when the next SSE chunk arrives. (Audit #2, #3.)
     [_networkService cancel];
     _networkService.delegate = nil;
+    // v261207-FIX (P0 野指针)：ComposerView 的图片压缩 block 会 retain
+    // composer 本身，但它的 assign delegate 指向本 VC 不会被 retain。VC
+    // 释放后压缩回调执行到 textViewDidChange → [_delegate composerDidChangeHeight:]
+    // 打到野指针。先清空两个 assign delegate 再 release。
+    _composer.delegate = nil;
+    _plusMenu.delegate = nil;
 
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_tableView release];
