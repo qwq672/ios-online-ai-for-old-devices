@@ -192,7 +192,10 @@ static NSString *_MDMathDisplay(NSString *src)
                 NSMutableString *cv = [NSMutableString stringWithCapacity:body.length];
                 for (NSUInteger m = 0; m < body.length; m++) {
                     unichar c = [body characterAtIndex:m];
-                    if (c >= '0' && c <= '9') [cv appendFormat:@"%C", sup ? supNum[c-'0'] : subNum[c-'0']];
+                    if (c >= '0' && c <= '9') {
+                        unichar digitGlyph = sup ? supNum[c-'0'] : subNum[c-'0'];
+                        [cv appendFormat:@"%C", digitGlyph];
+                    }
                     else if (c == '+') [cv appendString:sup ? @"⁺" : @"₊"];
                     else if (c == '-') [cv appendString:sup ? @"⁻" : @"₋"];
                     else if (c == '=') [cv appendString:sup ? @"⁼" : @"₌"];
