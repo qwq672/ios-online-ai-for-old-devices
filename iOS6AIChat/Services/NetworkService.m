@@ -2435,10 +2435,10 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         if (_requestThinkingAllowed &&
             [reasoning isKindOfClass:[NSString class]] && reasoning.length > 0) {
             [_thinkingAccumulated appendString:reasoning];
-            // v261126-3: 节流 thinking 全文拷贝+回调（120ms）。完整思考
+            // v261126-3 / b82: 节流 thinking 全文拷贝+回调（50ms，配合下游匀速出字）。完整思考
             // 由 didFinish 从 accumulatedThinking 读取并附上，最终一致。
             NSTimeInterval thinkNow = [NSDate timeIntervalSinceReferenceDate];
-            if (thinkNow - self.lastThinkEmitTs >= 0.12) {
+            if (thinkNow - self.lastThinkEmitTs >= 0.05) {
                 self.lastThinkEmitTs = thinkNow;
                 if ([_delegate respondsToSelector:@selector(networkService:didReceiveThinkingForConversationID:thinkingText:)]) {
                     NSString *thinkCopy = [NSString stringWithString:_thinkingAccumulated];
@@ -2503,12 +2503,12 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             }
         }
 
-        // Push incremental content update to delegate (v261126-3: 节流 120ms)。
+        // Push incremental content update to delegate (v261126-3 / b82: 节流 50ms)。
         // 每个 SSE event 都全量拷贝 _accumulated 是 O(n²) 主线程开销；下游
         // 已有 300ms 刷新节流，中间的全文拷贝大部分被浪费。didFinish 会
         // 用 _accumulated 发送最终全文，故节流不影响最终内容。
         NSTimeInterval chunkNow = [NSDate timeIntervalSinceReferenceDate];
-        if (chunkNow - self.lastChunkEmitTs >= 0.12) {
+        if (chunkNow - self.lastChunkEmitTs >= 0.05) {
             self.lastChunkEmitTs = chunkNow;
             if ([_delegate respondsToSelector:@selector(networkService:didReceiveChunkForConversationID:fullText:)]) {
                 NSString *copy = [NSString stringWithString:_accumulated];
@@ -2576,7 +2576,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                 [_accumulated appendString:text];
                 // v261126-3: 节流（同 OpenAI 路径）——避免每 delta 全文 O(n) 拷贝。
                 NSTimeInterval chunkNow = [NSDate timeIntervalSinceReferenceDate];
-                if (chunkNow - self.lastChunkEmitTs >= 0.12) {
+                if (chunkNow - self.lastChunkEmitTs >= 0.05) {
                     self.lastChunkEmitTs = chunkNow;
                     if ([_delegate respondsToSelector:@selector(networkService:didReceiveChunkForConversationID:fullText:)]) {
                         NSString *copy = [NSString stringWithString:_accumulated];
@@ -2594,7 +2594,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                 [_thinkingAccumulated appendString:think];
                 // v261126-3: 节流 thinking 全文拷贝（finish 保证最终一致）。
                 NSTimeInterval thinkNow = [NSDate timeIntervalSinceReferenceDate];
-                if (thinkNow - self.lastThinkEmitTs >= 0.12) {
+                if (thinkNow - self.lastThinkEmitTs >= 0.05) {
                     self.lastThinkEmitTs = thinkNow;
                     if ([_delegate respondsToSelector:@selector(networkService:didReceiveThinkingForConversationID:thinkingText:)]) {
                         NSString *thinkCopy = [NSString stringWithString:_thinkingAccumulated];

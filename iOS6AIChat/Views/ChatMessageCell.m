@@ -1907,17 +1907,18 @@ static NSDateFormatter *gTimeFormatter = nil;
     CGFloat textFrameY = yOffset;
     CGFloat textFrameH = textH;
     if (!_textView.hidden && hasVisibleText) {
-        // v261203-1: 撤销 v261202-4 的 naturalH shrink —— 那是末行被裁的元凶。
-        // 旧代码把 frame 缩成 textRect+inset+4，把 _coreBubbleHeight 里专门防
-        // boundingRectWithSize 低估一行(~17pt)的 safety(26/30pt) 整个丢掉，
-        // scrollEnabled=NO 时末行画出 frame 被裁（真机 IMG_0813/0815/0820 确认）。
-        // 修复：保持完整 textH（含 safety），仅当富余很多时最多下移 3pt 改善
-        // "偏上"观感，绝不缩小框高 —— 宁可略偏上，也绝不裁最后一行。
-        // 注：真实 textContainerInset 上下均为 7（与 useBubble 无关，见 init）。
+        // v261207-B82（笔记13.37 待办A 根治）：旧代码把下移硬编码上限 3pt，
+        // 而 AI 气泡 safety 预留 30pt —— 富余再多文字也贴顶（"偏上"）；富余
+        // 随流式内容/块结构波动时 3pt 时有时无，位置飘忽（"偏下"），方向不定。
+        // 这是"低级错误"：居中没有真正按富余空间算。
+        // 修复：把富余 slack 平分到上下真正居中。绝不缩小 textFrameH（保留
+        // safety，末行永不裁）——下移 slack/2 后底部仍有 7+slack/2 ≥ 7pt 余量，
+        // 安全。设 16pt 上限防止带图消息位置飘移过大；slack<=0 保持 yOffset。
+        // 注：textContainerInset 上下均为 7（与 useBubble 无关，见 init）。
         CGFloat minNeeded = textRect.size.height + 14.0f;
         CGFloat slack = textH - minNeeded;
-        if (slack > 6.0f) {
-            textFrameY = yOffset + MIN(3.0f, floorf((slack - 6.0f) / 2.0f));
+        if (slack > 2.0f) {
+            textFrameY = yOffset + MIN(16.0f, floorf(slack / 2.0f));
         }
     }
     _textView.frame = CGRectMake(contentX, textFrameY, contentW, textFrameH);

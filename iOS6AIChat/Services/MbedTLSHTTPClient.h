@@ -17,6 +17,10 @@
     BOOL  _chunked;            // 响应是否 Transfer-Encoding: chunked
     NSInteger _chunkRemaining; // 当前 chunk 剩余字节数；-1 = 正在读 chunk size 行
     NSMutableData *_chunkBuf;  // 跨 read 调用累积的字节（chunk size 行 / 半行数据）
+    // v261207-B82: 主线程投递合并（coalesce）——后台多次读到的小块先累积到
+    // _pendingOut，只 schedule 一次主线程 drain，避免 selector 堆积 → 卡一下。
+    NSMutableData *_pendingOut;
+    BOOL _flushScheduled;      // 是否已有 drain 在主线程队列（@synchronized(self) 保护）
 }
 
 @property (nonatomic, assign) id<MbedTLSHTTPDelegate> delegate;

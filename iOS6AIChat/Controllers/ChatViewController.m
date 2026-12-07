@@ -112,6 +112,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 // (root + pushed), so two visible chats starved each other's streaming
 // refreshes.
 @property (nonatomic, assign) NSTimeInterval lastRowReloadTime;
+// v261207-B82: 上一次末行刷新的实测耗时，用于动态节流（快则匀速出字，慢才退让）。
+@property (nonatomic, assign) NSTimeInterval lastRefreshCost;
 // v261025-5: empty-state placeholder shown when the conversation has no
 // messages (screenshot IMG_0452 showed the chat as a blank dark void
 // with no clue what to do — fix is a centered hint label).
@@ -156,7 +158,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             networkService=_networkService, composer=_composer,
             lastKeyboardHeight=_lastKeyboardHeight,
             searchStatusView=_searchStatusView, searchStatusLabel=_searchStatusLabel,
-            lastRowReloadTime=_lastRowReloadTime,
+            lastRowReloadTime=_lastRowReloadTime, lastRefreshCost=_lastRefreshCost,
             emptyPlaceholderView=_emptyPlaceholderView,
             emptyTitleLabel=_emptyTitleLabel,
             emptyHintLabel=_emptyHintLabel,
@@ -1462,6 +1464,25 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         }
     }
 
+    // v261207-B82：单条消息图片硬上限（防 3GS 上 body 体积爆 TLS/内存）。
+    // 每张 base64 ≤180KB，20 张≈3.6MB 在 256MB 内存的 3GS 上属赌运气，
+    // 且多数视觉模型单轮图片上限 10-20 张。超过上限明确提示并拒绝发送，
+    // 而不是走到 mbedTLS write -80 / OOM 崩溃再靠剥图重试兜底。
+    static const NSUInteger kMaxImagesPerMessage = 12;
+    if (images && [images count] > kMaxImagesPerMessage) {
+        UIAlertView *av = [[[UIAlertView alloc]
+            initWithTitle:NSLocalizedString(@"图片数量过多", nil)
+                  message:[NSString stringWithFormat:
+                      NSLocalizedString(@"一次最多发送 %lu 张图片。请分批发送，避免老设备内存不足或发送失败。", nil),
+                      (unsigned long)kMaxImagesPerMessage]
+                 delegate:nil
+        cancelButtonTitle:NSLocalizedString(@"好", nil)
+        otherButtonTitles:nil] autorelease];
+        [av show];
+        _composer.isStreaming = NO;
+        return;
+    }
+
     if (!_conversation) {
         Conversation *c = [[ConversationStore sharedStore] createNewConversation];
         self.conversation = c;
@@ -1501,6 +1522,9 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // uses the FAST render path (no emoji-font / color-remap / table /
     // math passes). Cleared in didFinish/didFail/didGenerateImage.
     [ChatMessageCell markMessageStreaming:assistantMsg.messageID];
+    // v261207-B82: 新一轮流式从最快节奏起步，不继承上一条回复的耗时/时间戳。
+    self.lastRefreshCost = 0;
+    self.lastRowReloadTime = 0;
     NSDictionary *settings = [SettingsViewController loadSettings];
     BOOL useTransit       = [[settings objectForKey:SettingsKeyUseTransit] boolValue];
     NSString *transitURL  = [settings objectForKey:SettingsKeyTransitURL];
@@ -2009,24 +2033,24 @@ didFailForConversationID:(NSString *)conversationID
         if (ms > 1000) ms = 1000;
         throttleInterval = (NSTimeInterval)ms / 1000.0;
     }
-    // v261126-7 (卡死保险): 自适应节流 —— 每次真正刷新都要对末行全文跑
-    // 一次 MarkdownParser + boundingRect，回答越长单次解析越贵。在 A4 上
-    // 若单次解析超过刷新间隔，回调会在主线程堆积 → 长回答卡死。这里按
-    // 末行 content 长度动态抬高间隔，只抬高不降低（尊重用户设置下限），
-    // 让长回答降低刷新频率、给主线程喘息。完成时 force=YES 跳过节流，
-    // 保证最终内容完整显示。
-    if (!force && [_conversation.messages count] > 0) {
-        Message *lastMsg = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
-        NSUInteger clen = lastMsg.content.length;
-        NSTimeInterval adaptive = 0;
-        if (clen > 6000)      adaptive = 1.0;
-        else if (clen > 3000) adaptive = 0.7;
-        else if (clen > 1500) adaptive = 0.5;
-        if (adaptive > throttleInterval) throttleInterval = adaptive;
+    // v261207-B82：删掉旧的"按字数 0.5/0.7/1.0s"自适应惩罚 —— 那是长回答
+    // 被压到 1 秒一刷、"卡一下跳一大段"的元凶。改为【按上次刷新实测耗时动态】：
+    // 刷新快 → 用设置的下限匀速快出字；单次刷新真的贵（耗时逼近/超过间隔）时
+    // 才按比例退让，给主线程喘息但不无脑按字数放大。force（完成/失败）跳过。
+    // 出字节奏不再随内容变长而劣化，只随设备真实负载退让。
+    if (!force && self.lastRefreshCost > 0 && throttleInterval < 0.45) {
+        // 留出 1.4 倍安全系数：耗时占间隔 70% 以内不干预。
+        NSTimeInterval need = self.lastRefreshCost * 1.4;
+        if (need > throttleInterval && need <= 0.9) {
+            throttleInterval = need;
+        }
     }
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (!force && now - self.lastRowReloadTime < throttleInterval) return;
     self.lastRowReloadTime = now;
+
+    // 实测本次刷新耗时，供下一次动态调度使用（含 applyMessage + 高度计算 + 布局）。
+    NSTimeInterval refreshStart = [NSDate timeIntervalSinceReferenceDate];
 
     // v261122-2: 记录刷新前用户是否停在底部附近 —— 只有"本来就在底部"才
     // 自动跟随流式输出滚动。用户上滑查看历史时不再被每 300ms 强行拽回底部。
@@ -2075,6 +2099,10 @@ didFailForConversationID:(NSString *)conversationID
     if (wasNearBottom) {
         [self _scrollToBottomAnimated:NO];
     }
+    // v261207-B82：记录实测刷新耗时（平滑上一值，避免单帧抖动误导调度）。
+    NSTimeInterval cost = [NSDate timeIntervalSinceReferenceDate] - refreshStart;
+    self.lastRefreshCost = (self.lastRefreshCost > 0)
+        ? (self.lastRefreshCost * 0.6 + cost * 0.4) : cost;
 }
 
 #pragma mark - Table data source

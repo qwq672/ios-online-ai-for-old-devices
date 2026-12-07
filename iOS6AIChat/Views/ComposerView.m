@@ -818,6 +818,24 @@ static UIImage *sCachedPlusDark  = nil;
                     [capturedThumb release];
                     return;
                 }
+                // v261207-B82: 与发送端一致的 12 张上限 —— 超出的静默丢弃，
+                // 避免用户累积几十张后发送端才拒绝、界面与行为不一致。
+                // 每张 base64 ≤180KB，12 张封顶也防止缩略图条本身吃尽 3GS 内存。
+                static const NSUInteger kMaxPendingImages = 12;
+                if ([_pendingImages count] >= kMaxPendingImages) {
+                    [capturedDataUrl release];
+                    [capturedThumb release];
+                    UIAlertView *av = [[[UIAlertView alloc]
+                        initWithTitle:NSLocalizedString(@"图片数量已达上限", nil)
+                              message:[NSString stringWithFormat:
+                                  NSLocalizedString(@"一次最多 %lu 张。请先发送或删除部分图片。", nil),
+                                  (unsigned long)kMaxPendingImages]
+                             delegate:nil
+                    cancelButtonTitle:NSLocalizedString(@"好", nil)
+                    otherButtonTitles:nil] autorelease];
+                    [av show];
+                    return;
+                }
                 [_pendingImages addObject:capturedDataUrl];
                 [capturedDataUrl release];
                 // v261129-7: 缩略图与 dataURL 同 index

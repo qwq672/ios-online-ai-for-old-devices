@@ -91,6 +91,137 @@ static void AppendAttrString(NSMutableAttributedString *out,
                                     initWithString:text attributes:attrs] autorelease]];
 }
 
+// v261207-B82：轻量 LaTeX 子集 → 可读数学显示串（笔记：数学符号衬线体渲染）。
+// iOS5/6 没有 MathML/CoreText 公式排版，这里用 Unicode 数学符号 + 上下标字符
+// 做低成本近似，全部落在衬线体（Times New Roman）字形覆盖内；衬线体缺字时由
+// 系统 fallback 到 Helvetica。只做纯字符串替换，不增行、不改行数 —— 渲染串与
+// boundingRect 测量串同源，流式到完成不会因公式跳高。
+// 支持：希腊字母、常见运算符/关系符、\frac{a}{b}→a/b、\sqrt{}→√、^{上标}/_{下标}。
+static NSString *_MDMathDisplay(NSString *src)
+{
+    if (!src || src.length == 0) return src ?: @"";
+    NSMutableString *s = [NSMutableString stringWithString:src];
+
+    // 1) 命令 → Unicode（长命令在前，避免前缀误替换）
+    struct { const char *cmd; const char *sym; } kRep[] = {
+        {"\\times","×"},{"\\cdot","·"},{"\\div","÷"},{"\\pm","±"},{"\\mp","∓"},
+        {"\\leq","≤"},{"\\geq","≥"},{"\\ge","≥"},{"\\le","≤"},{"\\neq","≠"},{"\\ne","≠"},
+        {"\\approx","≈"},{"\\equiv","≡"},{"\\sim","∼"},{"\\propto","∝"},
+        {"\\infty","∞"},{"\\sum","∑"},{"\\prod","∏"},{"\\int","∫"},{"\\oint","∮"},
+        {"\\partial","∂"},{"\\nabla","∇"},{"\\sqrt","√"},{"\\rightarrow","→"},
+        {"\\to","→"},{"\\leftarrow","←"},{"\\Rightarrow","⇒"},{"\\Leftarrow","⇐"},
+        {"\\leftrightarrow","↔"},{"\\ldots","…"},{"\\cdots","⋯"},{"\\cdot","·"},
+        {"\\alpha","α"},{"\\beta","β"},{"\\gamma","γ"},{"\\delta","δ"},
+        {"\\epsilon","ε"},{"\\varepsilon","ε"},{"\\zeta","ζ"},{"\\eta","η"},
+        {"\\theta","θ"},{"\\vartheta","ϑ"},{"\\iota","ι"},{"\\kappa","κ"},
+        {"\\lambda","λ"},{"\\mu","μ"},{"\\nu","ν"},{"\\xi","ξ"},
+        {"\\pi","π"},{"\\rho","ρ"},{"\\sigma","σ"},{"\\tau","τ"},
+        {"\\upsilon","υ"},{"\\phi","φ"},{"\\varphi","ϕ"},{"\\chi","χ"},
+        {"\\psi","ψ"},{"\\omega","ω"},
+        {"\\Gamma","Γ"},{"\\Delta","Δ"},{"\\Theta","Θ"},{"\\Lambda","Λ"},
+        {"\\Xi","Ξ"},{"\\Pi","Π"},{"\\Sigma","Σ"},{"\\Phi","Φ"},{"\\Psi","Ψ"},{"\\Omega","Ω"},
+    };
+    for (NSUInteger k = 0; k < sizeof(kRep)/sizeof(kRep[0]); k++) {
+        NSString *cmd = [NSString stringWithUTF8String:kRep[k].cmd];
+        NSString *sym = [NSString stringWithUTF8String:kRep[k].sym];
+        [s replaceOccurrencesOfString:cmd withString:sym
+                              options:0 range:NSMakeRange(0, s.length)];
+    }
+
+    // 2) \frac{a}{b} → (a)/(b)：非递归、限深的简单括号配平扫描
+    for (NSUInteger pass = 0; pass < 3; pass++) {
+        NSRange fr = [s rangeOfString:@"\\frac"];
+        if (fr.location == NSNotFound) break;
+        NSUInteger p = fr.location + fr.length;
+        while (p < s.length && [s characterAtIndex:p] == ' ') p++;
+        if (p >= s.length || [s characterAtIndex:p] != '{') break;
+        NSUInteger a0 = p + 1, a = a0, depth = 1;
+        while (a < s.length && depth > 0) {
+            unichar ch = [s characterAtIndex:a];
+            if (ch == '{') depth++;
+            else if (ch == '}') depth--;
+            a++;
+        }
+        if (depth != 0) break;
+        NSString *num = [s substringWithRange:NSMakeRange(a0, (a - 1) - a0)];
+        NSUInteger b = a;
+        while (b < s.length && [s characterAtIndex:b] == ' ') b++;
+        if (b >= s.length || [s characterAtIndex:b] != '{') break;
+        NSUInteger b0 = b + 1, q = b0; depth = 1;
+        while (q < s.length && depth > 0) {
+            unichar ch = [s characterAtIndex:q];
+            if (ch == '{') depth++;
+            else if (ch == '}') depth--;
+            q++;
+        }
+        if (depth != 0) break;
+        NSString *den = [s substringWithRange:NSMakeRange(b0, (q - 1) - b0)];
+        NSString *repl = [NSString stringWithFormat:@"(%@)/(%@)",
+                          _MDMathDisplay(num) ?: num, _MDMathDisplay(den) ?: den];
+        [s replaceCharactersInRange:NSMakeRange(fr.location, q - fr.location)
+                         withString:repl];
+    }
+
+    // 3) 上标 ^{..}/^x、下标 _{..}/_x → Unicode 上下标字符
+    //    数字与常见拉丁/符号有现成字形；映射不到的保留原字符（退化为同级显示，仍可读）。
+    const unichar supNum[] = {0x2070,0x00B9,0x00B2,0x00B3,0x2074,0x2075,0x2076,0x2077,0x2078,0x2079};
+    const unichar subNum[] = {0x2080,0x2081,0x2082,0x2083,0x2084,0x2085,0x2086,0x2087,0x2088,0x2089};
+    NSUInteger i = 0;
+    while (i < s.length) {
+        unichar ch = [s characterAtIndex:i];
+        if (ch == '^' || ch == '_') {
+            BOOL sup = (ch == '^');
+            NSUInteger j = i + 1;
+            NSString *body = nil; NSUInteger consumed = 0;
+            if (j < s.length && [s characterAtIndex:j] == '{') {
+                NSUInteger k = j + 1, d = 1;
+                while (k < s.length && d > 0) {
+                    unichar t = [s characterAtIndex:k];
+                    if (t == '{') d++; else if (t == '}') d--;
+                    k++;
+                }
+                if (d == 0) { body = [s substringWithRange:NSMakeRange(j + 1, k - 1 - (j + 1))]; consumed = k - i; }
+            } else if (j < s.length) {
+                NSUInteger k = j;
+                while (k < s.length && [s characterAtIndex:k] > 0x20 &&
+                       [s characterAtIndex:k] != '^' && [s characterAtIndex:k] != '_' &&
+                       [s characterAtIndex:k] != ' ') k++;
+                body = [s substringWithRange:NSMakeRange(j, k - j)]; consumed = k - i;
+            }
+            if (body && consumed > 0) {
+                NSMutableString *cv = [NSMutableString stringWithCapacity:body.length];
+                for (NSUInteger m = 0; m < body.length; m++) {
+                    unichar c = [body characterAtIndex:m];
+                    if (c >= '0' && c <= '9') [cv appendFormat:@"%C", sup ? supNum[c-'0'] : subNum[c-'0']];
+                    else if (c == '+') [cv appendString:sup ? @"⁺" : @"₊"];
+                    else if (c == '-') [cv appendString:sup ? @"⁻" : @"₋"];
+                    else if (c == '=') [cv appendString:sup ? @"⁼" : @"₌"];
+                    else if (sup && c == 'n') [cv appendString:@"ⁿ"];
+                    else [cv appendFormat:@"%C", c];
+                }
+                [s replaceCharactersInRange:NSMakeRange(i, consumed) withString:cv];
+                i += cv.length;
+                continue;
+            }
+        }
+        i++;
+    }
+
+    // 4) 去掉残留花括号与反斜杠转义空格
+    [s replaceOccurrencesOfString:@"{" withString:@"" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"}" withString:@"" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"\\ " withString:@" " options:0 range:NSMakeRange(0, s.length)];
+    return s;
+}
+
+// 数学衬线字体：Times New Roman（数学排版正统选择），缺字回退 Georgia→baseFont。
+static UIFont *_MDMathFont(UIFont *baseFont)
+{
+    UIFont *f = [UIFont fontWithName:@"Times New Roman" size:baseFont.pointSize + 1];
+    if (!f) f = [UIFont fontWithName:@"Georgia" size:baseFont.pointSize + 1];
+    return f ?: baseFont;
+}
+
 // v261202: 轻量语法高亮 tokenizer —— 纯字符扫描，iOS5 兼容（不用 NSRegularExpression
 // 的 API 名称更少的坑）。只按 token 段上色，不改变字符内容与长度，因此
 // attributed string 的行数/高度与无高亮时完全一致 —— 测量路径与渲染路径天然同步。
@@ -901,7 +1032,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                     AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                     [buf setString:@""];
                 }
-                AppendAttrString(out, content, mono,
+                // v261207-B82：行内公式衬线体 + LaTeX 子集转换，与块级同源。
+                UIFont *mathFont = _MDMathFont(baseFont);
+                NSString *display = _MDMathDisplay(content);
+                AppendAttrString(out, display, mathFont,
                                  [iOS6Theme secondaryTextColor],
                                  [iOS6Theme inlineCodeBackgroundColor], 0, 0);
                 i = close.location + 1;
@@ -1384,17 +1518,19 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                       to:(NSMutableAttributedString *)out
                 baseFont:(UIFont *)baseFont
 {
-    UIFont *mono = [UIFont fontWithName:@"Courier" size:baseFont.pointSize - 1] ?: baseFont;
+    // v261207-B82：数学块改用衬线体 + LaTeX 子集转换（笔记：衬线体渲染）。
+    UIFont *mathFont = _MDMathFont(baseFont);
     UIColor *fg = [iOS6Theme secondaryTextColor];
     UIColor *bg = [iOS6Theme codeBackgroundColor];
 
     // v261025-13: same clean style as code blocks — no │ prefix, no borders.
-    AppendAttrString(out, @"\n", mono, fg, nil, 0, 0);
+    AppendAttrString(out, @"\n", mathFont, fg, nil, 0, 0);
     for (NSString *line in lines) {
-        AppendAttrString(out, line.length > 0 ? line : @" ", mono, fg, bg, 0, 0);
-        AppendAttrString(out, @"\n", mono, fg, bg, 0, 0);
+        NSString *display = _MDMathDisplay(line);
+        AppendAttrString(out, display.length > 0 ? display : @" ", mathFont, fg, bg, 0, 0);
+        AppendAttrString(out, @"\n", mathFont, fg, bg, 0, 0);
     }
-    AppendAttrString(out, @"\n", mono, fg, nil, 0, 0);
+    AppendAttrString(out, @"\n", mathFont, fg, nil, 0, 0);
 }
 
 + (void)_appendHorizontalRuleTo:(NSMutableAttributedString *)out
@@ -1421,21 +1557,43 @@ static NSUInteger _MDTableColumns(NSString *s)
     return w;
 }
 
-// 按给定列宽裁剪/补齐一个单元格：超宽截断（不引入省略号字符，避免 iOS5 豆腐块），
-// 不足补空格。返回等列宽字符串，保证所有行同一列边界一致、且不折行。
-static NSString *_MDTableFit(NSString *s, NSUInteger cols)
+// v261207-B82 (笔记13.28 "第三条路")：按给定显示列宽把一个单元格折成多行。
+// 旧版 _MDTableFit 超宽直接 break 截断 —— b81 "不歪"是用丢字换来的。
+// 新做法：按列宽手动折行，中文按 2 列宽且不被切断（剩余不足时整体挪到下一行），
+// 每行补齐到 cols 列宽。配合 _appendTable 中"同行各 cell 取最大行数、短补空行"，
+// 做到【列对齐 + 字一个不丢】；表格变高是正确表现，不是 bug。
+// 折行后的串就是最终渲染串，boundingRect 直接量它 —— 高度测量天然同源。
+static NSArray *_MDTableWrapCell(NSString *s, NSUInteger cols)
 {
-    NSMutableString *r = [NSMutableString stringWithCapacity:cols];
+    if (cols < 2) cols = 2;
+    NSMutableArray *lines = [NSMutableArray arrayWithCapacity:2];
+    NSMutableString *cur = [NSMutableString stringWithCapacity:cols];
     NSUInteger w = 0;
-    for (NSUInteger i = 0; i < [s length]; i++) {
+    NSUInteger i = 0;
+    NSUInteger len = [s length];
+    while (i < len) {
         unichar c = [s characterAtIndex:i];
+        NSUInteger step = 1;
         NSUInteger cw = (c > 0x7F) ? 2 : 1;
-        if (w + cw > cols) break;
-        [r appendFormat:@"%C", c];
+        // 代理对（emoji/扩展字符）当整体处理，占 2 列宽，不被从中切断。
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
+            unichar lo = [s characterAtIndex:i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) { step = 2; cw = 2; }
+        }
+        if (w + cw > cols && w > 0) {
+            while (w < cols) { [cur appendString:@" "]; w++; }
+            [lines addObject:[NSString stringWithString:cur]];
+            [cur setString:@""];
+            w = 0;
+        }
+        if (step == 2) [cur appendFormat:@"%C%C", c, [s characterAtIndex:i + 1]];
+        else           [cur appendFormat:@"%C", c];
         w += cw;
+        i += step;
     }
-    while (w < cols) { [r appendString:@" "]; w++; }
-    return r;
+    while (w < cols) { [cur appendString:@" "]; w++; }
+    [lines addObject:[NSString stringWithString:cur]];
+    return lines;
 }
 
 + (void)_appendTable:(NSArray *)rows
@@ -1492,19 +1650,32 @@ static NSString *_MDTableFit(NSString *s, NSUInteger cols)
         }
     }
 
-    // 总宽受可用宽度约束：超限时按比例缩减各列，保证整行不折行（折行=列散架）。
+    // v261207-B82：折行方案下列宽策略随之调整 —— 不再无限压缩到"整行不折行"，
+    // 而是给每列一个有界的宽度：太长的内容交给 _MDTableWrapCell 折行，太短的
+    // 列保底。这样各列宽度稳定、对齐线固定，超长 cell 折成多行但字不丢。
     NSUInteger gapCols = (maxCols > 1) ? (maxCols - 1) * 2 : 0;  // 列间 2 空格
     NSUInteger idealTotal = gapCols;
     for (NSUInteger c = 0; c < maxCols; c++) idealTotal += [[colWidths objectAtIndex:c] unsignedIntegerValue];
     NSUInteger availCols = (width > 0.0f) ? (NSUInteger)floorf((width - 8.0f) / charW) : idealTotal;
     if (availCols < 10) availCols = 10;
-    if (idealTotal > availCols && idealTotal > 0) {
-        NSUInteger budget = (availCols > gapCols) ? (availCols - gapCols) : maxCols;
-        NSUInteger sum = idealTotal - gapCols;
+    NSUInteger budget = (availCols > gapCols) ? (availCols - gapCols) : maxCols;
+    // 每列上限：不超过可用预算的 60%，避免单行独占整表；下限 4 列宽（2 个中文）。
+    NSUInteger upper = (budget > 0) ? (NSUInteger)lroundf((CGFloat)budget * 0.6f) : 20;
+    if (upper < 6) upper = 6;
+    for (NSUInteger c = 0; c < maxCols; c++) {
+        NSUInteger w = [[colWidths objectAtIndex:c] unsignedIntegerValue];
+        if (w > upper) w = upper;
+        if (w < 4) w = 4;
+        [colWidths replaceObjectAtIndex:c withObject:@(w)];
+    }
+    // 若各列上限之和仍超预算（列数多），再按比例收缩但不低于 4。
+    NSUInteger cappedTotal = 0;
+    for (NSUInteger c = 0; c < maxCols; c++) cappedTotal += [[colWidths objectAtIndex:c] unsignedIntegerValue];
+    if (cappedTotal > budget && cappedTotal > 0) {
         for (NSUInteger c = 0; c < maxCols; c++) {
             NSUInteger w = [[colWidths objectAtIndex:c] unsignedIntegerValue];
-            NSUInteger scaled = (sum > 0) ? (NSUInteger)lroundf((CGFloat)w * budget / sum) : 2;
-            if (scaled < 2) scaled = 2;
+            NSUInteger scaled = (NSUInteger)lroundf((CGFloat)w * budget / cappedTotal);
+            if (scaled < 4) scaled = 4;
             [colWidths replaceObjectAtIndex:c withObject:@(scaled)];
         }
     }
@@ -1536,16 +1707,33 @@ static NSString *_MDTableFit(NSString *s, NSUInteger cols)
         UIFont *rowFont = isHeader ? monoBold : mono;
         UIColor *rowColor = isHeader ? headerColor : textColor;
 
+        // v261207-B82：每格按列宽折行，同行取最大折行数；短的格补空行对齐。
+        NSUInteger maxLines = 1;
+        NSMutableArray *wrappedCells = [NSMutableArray arrayWithCapacity:maxCols];
         for (NSUInteger c = 0; c < maxCols; c++) {
             NSString *cell = c < [row count] ? [row objectAtIndex:c] : @"";
             NSUInteger targetW = [[colWidths objectAtIndex:c] unsignedIntegerValue];
-            NSString *fitted = _MDTableFit(cell, targetW);
-            if (c > 0) {
-                AppendAttrString(out, @"  ", rowFont, rowColor, rowBg, 0, 0);  // 列间空格，无字符竖线
-            }
-            AppendAttrString(out, fitted, rowFont, rowColor, rowBg, 0, 0);
+            NSArray *cellLines = _MDTableWrapCell(cell, targetW);
+            [wrappedCells addObject:cellLines];
+            if ([cellLines count] > maxLines) maxLines = [cellLines count];
         }
-        AppendAttrString(out, @"\n", rowFont, rowColor, rowBg, 0, 0);
+        for (NSUInteger ln = 0; ln < maxLines; ln++) {
+            for (NSUInteger c = 0; c < maxCols; c++) {
+                NSArray *cellLines = [wrappedCells objectAtIndex:c];
+                NSUInteger targetW = [[colWidths objectAtIndex:c] unsignedIntegerValue];
+                NSString *seg = ln < [cellLines count] ? [cellLines objectAtIndex:ln] : nil;
+                if (!seg) {
+                    NSMutableString *blank = [NSMutableString stringWithCapacity:targetW];
+                    for (NSUInteger k = 0; k < targetW; k++) [blank appendString:@" "];
+                    seg = blank;
+                }
+                if (c > 0) {
+                    AppendAttrString(out, @"  ", rowFont, rowColor, rowBg, 0, 0);  // 列间空格，无字符竖线
+                }
+                AppendAttrString(out, seg, rowFont, rowColor, rowBg, 0, 0);
+            }
+            AppendAttrString(out, @"\n", rowFont, rowColor, rowBg, 0, 0);
+        }
         dataRowIdx++;
     }
     AppendAttrString(out, @"\n", baseFont, textColor, nil, 0, 0);

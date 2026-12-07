@@ -46,6 +46,10 @@
     _chunkRemaining = -1;
     if (_chunkBuf) { [_chunkBuf release]; _chunkBuf = nil; }
     _chunkBuf = [[NSMutableData alloc] init];
+    // v261207-B82: 重置主线程投递合并缓冲。
+    if (_pendingOut) { [_pendingOut release]; _pendingOut = nil; }
+    _pendingOut = [[NSMutableData alloc] init];
+    _flushScheduled = NO;
 
     // 在后台线程跑 TLS（阻塞操作）
     self.networkThread = [[[NSThread alloc] initWithTarget:self
@@ -507,8 +511,8 @@ cleanup:
 {
     if (!bytes || [bytes length] == 0) return;
     if (!_chunked) {
-        [self performSelectorOnMainThread:@selector(_deliverData:)
-                               withObject:bytes waitUntilDone:NO];
+        // v261207-B82: 合并投递，避免每个 socket read 都往主线程塞一个 selector。
+        [self _queueDataForMainThread:bytes];
         return;
     }
 
@@ -586,8 +590,66 @@ cleanup:
         [_chunkBuf replaceBytesInRange:NSMakeRange(0, consumed) withBytes:NULL length:0];
     }
     if ([decoded length] > 0) {
-        [self performSelectorOnMainThread:@selector(_deliverData:)
-                               withObject:decoded waitUntilDone:NO];
+        // v261207-B82: 合并投递（同上）。
+        [self _queueDataForMainThread:decoded];
+    }
+}
+
+// v261207-B82：后台线程把数据累积到 _pendingOut，只排队一次主线程 drain。
+// 这样多次 socket read 合并成一次 _deliverData:，消除主线程 selector 排队 burst。
+// 线程安全：_pendingOut/_flushScheduled 均在 @synchronized(self) 内读写。
+- (void)_queueDataForMainThread:(NSData *)data
+{
+    if (!data || [data length] == 0) return;
+    BOOL needSchedule = NO;
+    @synchronized(self) {
+        if (!_pendingOut) _pendingOut = [[NSMutableData alloc] init];
+        [_pendingOut appendData:data];
+        if (!_flushScheduled) {
+            _flushScheduled = YES;
+            needSchedule = YES;
+        }
+    }
+    if (needSchedule) {
+        [self performSelectorOnMainThread:@selector(_drainPendingOut)
+                               withObject:nil waitUntilDone:NO];
+    }
+}
+
+// 同步取出并投递当前累积数据一次（不重新 schedule）。finish 前也调用，兜底尾部数据。
+- (void)_drainPendingOutOnce
+{
+    NSData *batch = nil;
+    @synchronized(self) {
+        if (_pendingOut && [_pendingOut length] > 0) {
+            batch = [NSData dataWithData:_pendingOut];
+            [_pendingOut setLength:0];
+        }
+    }
+    if (batch && !self.cancelled) {
+        [self _deliverData:batch];
+    }
+}
+
+// 主线程：取出并清空累积数据，一次性投递给 delegate；
+// 若 drain 期间后台又写入则再排一次，杜绝数据滞留。
+- (void)_drainPendingOut
+{
+    [self _drainPendingOutOnce];
+    BOOL more = NO;
+    @synchronized(self) {
+        if (self.cancelled) {
+            // 取消后不再递归排 drain（否则 target 释放前会无限自我调度），清空即可。
+            [_pendingOut setLength:0];
+            _flushScheduled = NO;
+        } else {
+            more = (_pendingOut && [_pendingOut length] > 0);
+            if (!more) _flushScheduled = NO;
+        }
+    }
+    if (more) {
+        [self performSelectorOnMainThread:@selector(_drainPendingOut)
+                               withObject:nil waitUntilDone:NO];
     }
 }
 
@@ -611,6 +673,9 @@ cleanup:
 
 - (void)_deliverFinish
 {
+    // v261207-B82: 合并投递可能在队列里还有残留数据，finish 前同步清空并投递，
+    // 否则最后一段 SSE（含 [DONE] 前的末 chunk）会被 finish 抢先、内容截断。
+    [self _drainPendingOutOnce];
     if (self.cancelled) return;
     if ([self.delegate respondsToSelector:@selector(httpClientDidFinish:)]) {
         [self.delegate httpClientDidFinish:self];
@@ -652,6 +717,7 @@ cleanup:
     [_requestBody release];
     [_networkThread release];
     [_chunkBuf release];  // v261122-3
+    [_pendingOut release];  // v261207-B82
     [super dealloc];
 }
 
