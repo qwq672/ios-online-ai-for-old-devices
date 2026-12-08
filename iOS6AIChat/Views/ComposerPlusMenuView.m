@@ -338,14 +338,49 @@ enum {
     NSArray *old = [cell.contentView.subviews copy];
     for (UIView *v in old) [v removeFromSuperview];
     [old release];
-    cell.backgroundColor = [iOS6Theme bubbleAssistantColor];
+
+    // v261208-UI: 菜单项做成「按钮块」——普通态中性银灰块，高亮态拟物内凹。
+    // 用 backgroundView / selectedBackgroundView 承载可拉伸图，左右留 8pt inset
+    // 让每格读作独立按钮；iOS7+ 图返回 nil → 退回系统扁平默认。
+    if (!IsIOS7OrLater()) {
+        UIImage *normalImg = [iOS6Theme menuCellButtonImage];
+        UIImage *pressedImg = [iOS6Theme menuCellButtonPressedImage];
+        if (normalImg) {
+            if (![cell.backgroundView isKindOfClass:[UIImageView class]]) {
+                cell.backgroundView = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
+            }
+            ((UIImageView *)cell.backgroundView).image = normalImg;
+            ((UIImageView *)cell.backgroundView).autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        } else {
+            cell.backgroundView = nil;
+        }
+        if (pressedImg) {
+            if (![cell.selectedBackgroundView isKindOfClass:[UIImageView class]]) {
+                cell.selectedBackgroundView = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
+            }
+            ((UIImageView *)cell.selectedBackgroundView).image = pressedImg;
+            ((UIImageView *)cell.selectedBackgroundView).autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        } else {
+            cell.selectedBackgroundView = nil;
+        }
+        cell.backgroundColor = [UIColor clearColor];
+        // 必须保留非 None —— selectionStyle=None 时 UIKit 不显示
+        // selectedBackgroundView，自绘拟物高亮会失效。用 Blue 让
+        // selectedBackgroundView 接管背景（系统蓝被替换），文字选中反白
+        // 正好是拟物按下态想要的效果。
+        cell.selectionStyle = UITableViewCellSelectionStyleBlue;
+    } else {
+        cell.backgroundView = nil;
+        cell.selectedBackgroundView = nil;
+        cell.backgroundColor = [iOS6Theme bubbleAssistantColor];
+        cell.selectionStyle = UITableViewCellSelectionStyleBlue;
+    }
     cell.textLabel.backgroundColor = [UIColor clearColor];
     cell.textLabel.opaque = NO;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.textLabel.text = @"";
     cell.textLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:16]];
     cell.textLabel.textColor = [iOS6Theme textColor];
-    cell.selectionStyle = UITableViewCellSelectionStyleBlue;
 
     if (indexPath.section == kPMSectionToggles) {
         NSString *label = nil;

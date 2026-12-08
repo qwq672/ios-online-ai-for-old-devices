@@ -730,6 +730,52 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 // iOS 6 system-drawn grouped-table section headers (and footers) have an
 // opaque LIGHT background strip. On a dark-mode table with a clear
 // backgroundColor, those strips show up as bright white bars behind the
+// v261208-UI: 抽屉菜单分组栏 —— iFile/QQ 满幅渐变条，theme-aware。
+// iOS6 系统原生分组头是写死的浅色条，深色下成白条突兀；这里自绘一条
+// 满幅渐变（复用 barBackground 的深浅色板）+ 上下 bevel + 左侧文字，
+// 深浅主题都协调。iOS7+ 返回 nil 保持系统扁平。
++ (UIView *)menuSectionBarViewWithTitle:(NSString *)title
+                                  width:(CGFloat)width
+{
+    if (IsIOS7OrLater()) return nil;
+    if (width < 50) width = [UIScreen mainScreen].bounds.size.width;
+    CGFloat h = 22.0f;
+    UIView *bar = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, width, h)] autorelease];
+    bar.opaque = YES;
+    bar.backgroundColor = [UIColor clearColor];
+
+    // 满幅渐变背景：1pt 宽可拉伸，色板与导航条同源（深灰/银灰）。
+    UIImage *bg = [self barBackgroundImageWithHeight:h];
+    if (bg) {
+        UIImageView *bgv = [[[UIImageView alloc] initWithImage:bg] autorelease];
+        bgv.frame = CGRectMake(0, 0, width, h);
+        bgv.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [bar addSubview:bgv];
+    } else {
+        bar.backgroundColor = [self isDarkMode]
+            ? [UIColor colorWithWhite:0.16f alpha:1.0f]
+            : [UIColor colorWithWhite:0.87f alpha:1.0f];
+    }
+
+    if (title.length > 0) {
+        UILabel *label = [[[UILabel alloc] initWithFrame:CGRectMake(16, 2, width - 32, h - 4)] autorelease];
+        label.text = title;
+        label.font = [UIFont boldSystemFontOfSize:[self fontPointSizeForBase:13]];
+        label.textColor = [self isDarkMode]
+            ? [UIColor colorWithWhite:0.86f alpha:1.0f]
+            : [UIColor colorWithWhite:0.22f alpha:1.0f];
+        label.backgroundColor = [UIColor clearColor];
+        label.opaque = NO;
+        label.shadowColor = [self isDarkMode]
+            ? [UIColor colorWithWhite:0.0f alpha:0.7f]
+            : [UIColor colorWithWhite:1.0f alpha:0.85f];
+        label.shadowOffset = CGSizeMake(0, 1);
+        label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [bar addSubview:label];
+    }
+    return bar;
+}
+
 // section text — the user reported exactly this ("每个文字都有白色背景，
 // 深色模式特别突兀"). These helpers give every grouped table in the app a
 // transparent, theme-aware replacement.
@@ -1710,9 +1756,11 @@ static const uint8_t kNoiseCells[24] = {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) { UIGraphicsEndImageContext(); return nil; }
 
-    // 底色：深色压暗的青灰铝 / 浅色提亮的银灰铝
-    UIColor *base = dark ? [self colorWithHex:@"#20292E"]
-                         : [self colorWithHex:@"#D9DFDA"];
+    // v261208-UI: 去青灰泛绿 —— 原深色 #20292E / 浅色 #D9DFDA 的 G 通道
+    // 比 R 高 6~9，暗底上读作"发青发绿"。压成中性银灰（R=G，微蓝收尾），
+    // 保留拉丝纹理与明暗层级，只去色相偏斜。
+    UIColor *base = dark ? [self colorWithHex:@"#2A2A2D"]
+                         : [self colorWithHex:@"#DBDBDB"];
     [base setFill];
     CGContextFillRect(ctx, CGRectMake(0, 0, S, S));
 
@@ -1763,9 +1811,11 @@ static const uint8_t kNoiseCells[24] = {
 // QQ 式紧挨分组行背景：奇偶交替的明暗，读作紧挨的一块板而非独立卡片。
 + (UIColor *)compactRowColorForIndex:(NSUInteger)index
 {
+    // v261208-UI: 去青灰泛绿 —— 原 #F7F8F5 / #20292D / #242E32 的 G 比 R 高
+    // 9~10，暗底上发青。压成中性灰，只去色相偏斜，明暗层级不变。
     BOOL odd = (index % 2) == 1;
-    return [self _colorLight:(odd ? @"#F7F8F5" : @"#FFFFFF")
-                        dark:(odd ? @"#20292D" : @"#242E32")];
+    return [self _colorLight:(odd ? @"#F7F7F7" : @"#FFFFFF")
+                        dark:(odd ? @"#2A2A2C" : @"#2E2E31")];
 }
 
 // --- Stretchable recessed slot -------------------------------------------
@@ -1983,6 +2033,105 @@ static const uint8_t kNoiseCells[24] = {
     if (img) [cache setObject:img forKey:key];
     return img;
 }
+
+// v261208-UI: 菜单项「按钮块」——中性银灰玻璃，无绿。普通态与按压态
+// 都画成可拉伸模板（leftCap 小），深浅各一张缓存。只还原原生按钮块的
+// 圆角/渐变/bevel 形态，不改布局。
+static NSString * const kMenuCellBtnNormal = @"menuCellBtn_normal";
+static NSString * const kMenuCellBtnPressed = @"menuCellBtn_pressed";
+
++ (UIImage *)_menuCellButtonImagePressed:(BOOL)pressed
+{
+    if (IsIOS7OrLater()) return nil;
+    NSMutableDictionary *cache = [self _themeImageCache];
+    NSString *key = pressed ? kMenuCellBtnPressed : kMenuCellBtnNormal;
+    UIImage *cached = [cache objectForKey:key];
+    if (cached) return cached;
+
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale < 1) scale = 1;
+    CGFloat W = 40.0f, H = 42.0f;   // 拉伸中心区，左右各留 cap
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(W, H), NO, scale);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) { UIGraphicsEndImageContext(); return nil; }
+
+    BOOL dark = [self isDarkMode];
+    CGFloat r = 7.0f;
+    CGRect rect = CGRectMake(0.5f, 1.0f, W - 1.0f, H - 2.0f);
+    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:r];
+
+    // 外阴影（按钮"浮起"）——按压态不画，读作沉下去。
+    if (!pressed) {
+        CGContextSaveGState(ctx);
+        CGContextSetShadowWithColor(ctx, CGSizeMake(0, 1.0f), 1.2f,
+            [UIColor colorWithWhite:0.0f alpha:(dark ? 0.45f : 0.20f)].CGColor);
+        CGContextSetFillColorWithColor(ctx, [UIColor whiteColor].CGColor);
+        CGContextAddPath(ctx, path.CGPath);
+        CGContextFillPath(ctx);
+        CGContextRestoreGState(ctx);
+    }
+
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextClip(ctx);
+    // 中性银灰 3 色标（R≈G≈B，无绿）；按压态整体压暗 + 上下翻转读作内凹。
+    NSString *top = dark ? @"#46464B" : @"#FFFFFF";
+    NSString *mid = dark ? @"#38383D" : @"#F1F1F3";
+    NSString *bot = dark ? @"#2A2A2F" : @"#DEDEE2";
+    if (pressed) {
+        top = dark ? @"#26262A" : @"#D2D2D6";
+        mid = dark ? @"#2E2E33" : @"#DDDDE1";
+        bot = dark ? @"#3A3A3F" : @"#F0F0F2";
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    if (space) {
+        CGColorRef c0 = CGColorRetain([self colorWithHex:top].CGColor);
+        CGColorRef c1 = CGColorRetain([self colorWithHex:mid].CGColor);
+        CGColorRef c2 = CGColorRetain([self colorWithHex:bot].CGColor);
+        if (c0 && c1 && c2) {
+            const void *vals[] = { c0, c1, c2 };
+            CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 3, &kCFTypeArrayCallBacks);
+            if (colors) {
+                CGFloat locs[] = { 0.0f, 0.48f, 1.0f };
+                CGGradientRef grad = CGGradientCreateWithColors(space, colors, locs);
+                if (grad) {
+                    CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, rect.origin.y),
+                                                CGPointMake(0, CGRectGetMaxY(rect)), 0);
+                    CGGradientRelease(grad);
+                }
+                CFRelease(colors);
+            }
+        }
+        if (c2) CGColorRelease(c2);
+        if (c1) CGColorRelease(c1);
+        if (c0) CGColorRelease(c0);
+        CGColorSpaceRelease(space);
+    }
+    // 内高光 / 内阴影：按压态翻转。
+    CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:1.0f
+        alpha:(pressed ? (dark ? 0.06f : 0.25f) : (dark ? 0.16f : 0.85f))].CGColor);
+    CGContextFillRect(ctx, CGRectMake(4, rect.origin.y + 1, W - 8, 1));
+    CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0.0f
+        alpha:(pressed ? (dark ? 0.30f : 0.18f) : 0.12f)].CGColor);
+    CGContextFillRect(ctx, CGRectMake(4, CGRectGetMaxY(rect) - 2, W - 8, 1));
+    CGContextRestoreGState(ctx);
+
+    // 描边：中性 hairline。
+    CGContextSetStrokeColorWithColor(ctx, [self colorWithHex:
+        (dark ? @"#1C1C20" : @"#B8B8BE")].CGColor);
+    CGContextSetLineWidth(ctx, 1.0f);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextStrokePath(ctx);
+
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    UIImage *stretch = [img stretchableImageWithLeftCapWidth:12 topCapHeight:12] ?: img;
+    if (stretch) [cache setObject:stretch forKey:key];
+    return stretch;
+}
+
++ (UIImage *)menuCellButtonImage { return [self _menuCellButtonImagePressed:NO]; }
++ (UIImage *)menuCellButtonPressedImage { return [self _menuCellButtonImagePressed:YES]; }
 
 // --- Messages-green glossy send button ------------------------------------
 + (UIImage *)greenGlassButtonImageOfSize:(CGSize)size

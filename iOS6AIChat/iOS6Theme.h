@@ -223,6 +223,12 @@ typedef enum {
 // with vertical gradient + noise grain + stitched bottom hairline.
 + (UIImage *)menuLeatherBarImage;
 
+// v261208-UI: 菜单项「按钮块」背景（中性银灰玻璃，无绿）+ 拟物按压态。
+// 可拉伸 1pt-cap 图，普通态圆角+3色渐变+bevel，高亮态内凹压暗。
+// iOS7+ 返回 nil（保持系统扁平）。
++ (UIImage *)menuCellButtonImage;
++ (UIImage *)menuCellButtonPressedImage;
+
 // Messages-green glossy send button (drawn at exact size like the other
 // glass buttons — green glass + gloss + darker green hairline).
 + (UIImage *)greenGlassButtonImageOfSize:(CGSize)size;
@@ -263,6 +269,12 @@ typedef enum {
                                         width:(CGFloat)width;
 + (CGFloat)groupedSectionFooterHeightForTitle:(NSString *)title
                                         width:(CGFloat)width;
+
+// v261208-UI: 抽屉菜单分组栏（iFile/QQ 满幅渐变条）——theme-aware。
+// iOS6 用深浅自绘渐变条替代系统原生浅色条（原生条在深色下是白条，突兀）；
+// iOS7+ 返回 nil 走系统默认。传入 title 与整行宽度，高度内部固定 22pt。
++ (UIView *)menuSectionBarViewWithTitle:(NSString *)title
+                                  width:(CGFloat)width;
 
 // === UIKit chrome styling ==============================================
 

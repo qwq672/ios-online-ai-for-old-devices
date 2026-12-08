@@ -376,6 +376,34 @@ static NSString *_MDFormatInlineMathSegments(NSString *s)
     return r;
 }
 
+// v261208-UI: 完成态横滑卡片 —— 用 NSAttributedString 自定义属性承载内容。
+// 字符串里只放一个透明占位符（" "），boundingRect 只算 1 行、不会把整张表
+// 当文字算进高度；真正的卡片内容（type + 原始行）挂在 @"ScrollCard" 属性上，
+// ChatMessageCell 遍历属性建独立 UIScrollView。自定义属性在增量 append 和
+// emoji-font pass 中都会被保留，安全。只在完成态（fast=NO）输出。
+NSString * const kScrollCardAttribute = @"ScrollCard";
+
+static void AppendScrollMarker(NSMutableAttributedString *out,
+                               NSString *type,
+                               NSArray *lines,
+                               UIFont *baseFont)
+{
+    if (!lines || [lines count] == 0) return;
+    NSDictionary *card = [NSDictionary dictionaryWithObjectsAndKeys:
+        type ?: @"T", @"type",
+        lines, @"lines",
+        nil];
+    // 用换行符做占位：既是段落分隔，又天然只占一行高度（cell 端建卡片高度时
+    // 会把这一行从 textRect 扣除，见 ChatMessageCell 滚动卡片处理）。
+    NSMutableAttributedString *ph = [[NSMutableAttributedString alloc]
+        initWithString:@"\n"
+        attributes:@{NSFontAttributeName: baseFont,
+                     NSForegroundColorAttributeName: [UIColor clearColor]}];
+    [ph addAttribute:kScrollCardAttribute value:card range:NSMakeRange(0, [ph length])];
+    [out appendAttributedString:ph];
+    [ph release];
+}
+
 // v261207-B82：轻量 LaTeX 子集 → 可读数学显示串（笔记：数学符号衬线体渲染）。
 // iOS5/6 没有 MathML/CoreText 公式排版，这里用 Unicode 数学符号 + 上下标字符
 // 做低成本近似，全部落在衬线体（Times New Roman）字形覆盖内；衬线体缺字时由
@@ -591,6 +619,9 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     BOOL inParagraph = NO;
     NSMutableArray *tableBuffer = [NSMutableArray array];
     BOOL inTable = NO;
+    // v261208-UI: 完成态（fast=NO）把表格/代码块输出成横滑标记，流式保持文字。
+    // 高度测量端也走 fast=NO → 同样输出标记 → 与渲染同源。
+    BOOL emitScroll = !fast;
 
     while (i < [lines count]) {
         NSString *rawLine = [lines objectAtIndex:i];
@@ -651,9 +682,9 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                     }
                 }
                 if (isTable) {
-                    [self _appendTable:fencedLines to:out baseFont:baseFont width:width];
+                    [self _appendTable:fencedLines to:out baseFont:baseFont width:width emitScroll:emitScroll];
                 } else {
-                    [self _appendFencedCode:fencedLines to:out baseFont:baseFont width:width];
+                    [self _appendFencedCode:fencedLines to:out baseFont:baseFont width:width emitScroll:emitScroll];
                 }
                 inFence = NO;
                 [fencedLines removeAllObjects];
@@ -722,7 +753,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             continue;
         } else if (inTable) {
             // End of table — flush.
-            [self _appendTable:tableBuffer to:out baseFont:baseFont width:width];
+            [self _appendTable:tableBuffer to:out baseFont:baseFont width:width emitScroll:emitScroll];
             inTable = NO;
             [tableBuffer removeAllObjects];
             // Don't advance i — let the current line be processed.
@@ -988,13 +1019,13 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
 
     // Flush any open blocks.
     if (inFence) {
-        [self _appendFencedCode:fencedLines to:out baseFont:baseFont width:width];
+        [self _appendFencedCode:fencedLines to:out baseFont:baseFont width:width emitScroll:emitScroll];
     }
     if (inMathBlock) {
         [self _appendMathBlock:mathLines to:out baseFont:baseFont];
     }
     if (inTable) {
-        [self _appendTable:tableBuffer to:out baseFont:baseFont width:width];
+        [self _appendTable:tableBuffer to:out baseFont:baseFont width:width emitScroll:emitScroll];
     }
     // v261126-5: flush 未闭合的 :::tool / :::thinking 块。流式输出被
     // stopGenerating / 流中断 / agent 多轮切换打断时，结尾的 ::: 可能
@@ -1612,6 +1643,20 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                  baseFont:(UIFont *)baseFont
                     width:(CGFloat)width
 {
+    [self _appendFencedCode:lines to:out baseFont:baseFont width:width emitScroll:NO];
+}
+
++ (void)_appendFencedCode:(NSArray *)lines
+                       to:(NSMutableAttributedString *)out
+                 baseFont:(UIFont *)baseFont
+                    width:(CGFloat)width
+               emitScroll:(BOOL)emitScroll
+{
+    // v261208-UI: 完成态 —— 输出横滑卡片属性而非折行文字（长行不切断，缩进完整）。
+    if (emitScroll) {
+        AppendScrollMarker(out, @"C", lines, baseFont);
+        return;
+    }
     // v261202: 概念稿「深色终端」重绘 —— 深底浅字 + 行号 gutter + 语法高亮。
     // 刻意不用字符画窗口栏/三色灯/分隔线：用户明确反对"用字符代替 UI，会污染"，
     // 且几何 Unicode 在 iOS5 会渲染成豆腐块。
@@ -1771,6 +1816,20 @@ static NSArray *_MDTableWrapCell(NSString *s, NSUInteger cols)
             baseFont:(UIFont *)baseFont
                width:(CGFloat)width
 {
+    [self _appendTable:rows to:out baseFont:baseFont width:width emitScroll:NO];
+}
+
++ (void)_appendTable:(NSArray *)rows
+                  to:(NSMutableAttributedString *)out
+            baseFont:(UIFont *)baseFont
+               width:(CGFloat)width
+          emitScroll:(BOOL)emitScroll
+{
+    // v261208-UI: 完成态 —— 输出横滑卡片属性（原始表格行，列多也不散架）。
+    if (emitScroll) {
+        AppendScrollMarker(out, @"T", rows, baseFont);
+        return;
+    }
     // v261206-FIX (笔记13.28)：表格列错位的三个根因一次修掉——
     //   ① 列宽按 cell.length 字符数算，比例字体下中英文视觉宽度不同 → 改用
     //      Courier 等宽字体 + 显示列宽（中文=2列），各行列界落在同一位置；

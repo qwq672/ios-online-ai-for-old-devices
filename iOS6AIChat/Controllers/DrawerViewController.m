@@ -1187,11 +1187,17 @@ replacementString:(NSString *)string
 // viewForHeaderInSection: takes precedence over titleForHeaderInSection:.
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section
 {
-    // v261206-BIG2 (笔记13.25): 分组栏 = 系统原生组件（iFile/QQ 同款满幅
-    // 银灰渐变条），不手搓、不刷绿。iOS6 Plain 样式返回 nil → 系统自动用
-    // titleForHeaderInSection 画原生满幅条，正是 iFile 那效果。
-    if (!IsIOS7OrLater()) return nil;
+    // v261206-BIG2 (笔记13.25): 分组栏 = 满幅渐变条（iFile/QQ 同款）。
+    // v261208-UI: iOS6 下系统原生的分组头写死浅色，深色主题里成白条突兀。
+    // 改用 theme-aware 的自绘渐变条（复用导航条深浅色板），深色也协调；
+    // iOS7+ 仍走系统扁平默认。仍坚持"系统组件观感"——自绘只还原原生条的
+    // 满幅渐变形态，不引入字符画/绿色。
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
+    if (title.length == 0) return nil;
+    if (!IsIOS7OrLater()) {
+        return [iOS6Theme menuSectionBarViewWithTitle:title
+                                                width:tableView.bounds.size.width];
+    }
     return [iOS6Theme groupedSectionHeaderViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -1199,7 +1205,9 @@ replacementString:(NSString *)string
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section
 {
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
-    return (title.length > 0) ? 26.0f : 8.0f;
+    if (title.length == 0) return 8.0f;
+    // v261208-UI: iOS6 自绘分组条内部高 22pt，与 menuSectionBarViewWithTitle 同源。
+    return IsIOS7OrLater() ? 26.0f : 22.0f;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView

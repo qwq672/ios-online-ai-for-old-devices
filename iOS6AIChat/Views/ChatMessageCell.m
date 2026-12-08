@@ -44,6 +44,12 @@ static CGFloat const kAvatarHeaderH = 34.0f;
 // v261205: 时间格式化器（单例，NSDateFormatter 创建昂贵）
 static NSDateFormatter *gTimeFormatter = nil;
 
+// v261208-UI: 横滑卡片 —— 与 MarkdownParser 里 kScrollCardAttribute 同名字符串。
+// 属性值是 {type:"T"|"C", lines:NSArray} 的 NSDictionary。
+static NSString * const kScrollCardAttr = @"ScrollCard";
+static CGFloat const kScrollCardRowH = 18.0f;   // 每行高度（Courier 13pt + leading）
+static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
+
 @interface ChatMessageCell () {
     BOOL _thinkingCollapsed;
     NSMutableArray *_imageViews;
@@ -824,6 +830,146 @@ static NSDateFormatter *gTimeFormatter = nil;
     }
 }
 
+// v261208-UI: 横滑卡片 —— 遍历渲染串的 ScrollCard 属性，把带属性的区间
+// 建成独立可横滑 UIScrollView（内容不折行、横向滑动看全），其余区间做文字段。
+// 与 THINK 路径互斥：只在"含 ScrollCard 属性且不含 THINK 标记"时调用。
+// 高度同源：卡片高度存入 sec[@"height"]，布局端与 heightForMessage 都用同一算法。
+- (void)_parseScrollCardSections:(NSAttributedString *)rendered
+                         message:(Message *)message
+                      availWidth:(CGFloat)availTextWidth
+{
+    // 清理旧 sections
+    if (_inlineSections) {
+        for (UIView *sub in [_sectionsContainer subviews]) [sub removeFromSuperview];
+        [_inlineSections removeAllObjects];
+    } else {
+        self.inlineSections = [NSMutableArray array];
+    }
+
+    if (!rendered || [rendered length] == 0) {
+        _textView.hidden = NO;
+        return;
+    }
+
+    UIFont *baseFont = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
+    UIFont *mono = [UIFont fontWithName:@"Courier" size:[iOS6Theme fontPointSizeForBase:12]] ?: baseFont;
+    NSAttributedString *attr = rendered;
+    NSUInteger len = [attr length];
+
+    // 逐字符扫描，聚合同类型的连续区间。
+    NSUInteger pos = 0;
+    while (pos < len) {
+        NSDictionary *cardAtPos = [attr attribute:kScrollCardAttr atIndex:pos effectiveRange:NULL];
+        NSUInteger runEnd = pos;
+        if (cardAtPos) {
+            // 连续同属性对象视为一个卡片区间（占位符一般只有 1 个 \n）。
+            NSRange eff;
+            [attr attribute:kScrollCardAttr atIndex:pos effectiveRange:&eff];
+            runEnd = NSMaxRange(eff);
+            NSDictionary *card = cardAtPos;
+            NSString *type = [card objectForKey:@"type"];
+            NSArray *lines = [card objectForKey:@"lines"];
+            NSArray *safeLines = [lines isKindOfClass:[NSArray class]] ? lines : [NSArray array];
+
+            // 组装不折行内容串（表格等宽 + 列间空格；代码原样保留缩进）。
+            NSMutableString *body = [NSMutableString string];
+            if ([type isEqualToString:@"T"]) {
+                NSUInteger maxCols = 0;
+                for (NSString *ln in safeLines) {
+                    NSUInteger cols = 0;
+                    for (NSUInteger k = 0; k < [ln length]; k++) {
+                        unichar ch = [ln characterAtIndex:k];
+                        cols += (ch > 0x7F) ? 2 : 1;
+                    }
+                    if (cols > maxCols) maxCols = cols;
+                }
+                for (NSString *ln in safeLines) {
+                    NSUInteger cols = 0;
+                    for (NSUInteger k = 0; k < [ln length]; k++) {
+                        unichar ch = [ln characterAtIndex:k];
+                        cols += (ch > 0x7F) ? 2 : 1;
+                    }
+                    [body appendString:ln];
+                    for (NSUInteger p = cols; p < maxCols; p++) [body appendString:@" "];
+                    [body appendString:@"\n"];
+                }
+            } else {
+                for (NSString *ln in safeLines) {
+                    [body appendString:ln];
+                    [body appendString:@"\n"];
+                }
+            }
+            if (body.length == 0) { pos = runEnd; continue; }
+
+            // 内容自然宽（不折行）——按最长行算。
+            CGFloat maxW = 0;
+            NSArray *bodyLines = [body componentsSeparatedByString:@"\n"];
+            for (NSString *ln in bodyLines) {
+                CGFloat w = [ln sizeWithFont:mono].width;
+                if (w > maxW) maxW = w;
+            }
+            NSUInteger rowCount = [bodyLines count];
+            if (rowCount > 0 && [[bodyLines lastObject] length] == 0) rowCount--;  // 末尾 \n
+            if (rowCount < 1) rowCount = 1;
+            CGFloat cardH = rowCount * kScrollCardRowH + kScrollCardPad * 2;
+
+            // 横滑视图：视口宽 = 可用宽，内容宽 = 自然宽 + 边距。
+            NSString *show = [body stringByTrimmingCharactersInSet:
+                              [NSCharacterSet newlineCharacterSet]];
+            UIScrollView *scroll = [[[UIScrollView alloc] initWithFrame:CGRectZero] autorelease];
+            scroll.showsHorizontalScrollIndicator = NO;
+            scroll.bounces = YES;
+            scroll.backgroundColor = [iOS6Theme codeTerminalBgColor];
+            scroll.layer.cornerRadius = 6.0f;
+            scroll.clipsToBounds = YES;
+            UILabel *content = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+            content.text = show;
+            content.font = mono;
+            content.textColor = [iOS6Theme codeTerminalTextColor];
+            content.backgroundColor = [UIColor clearColor];
+            content.numberOfLines = 0;
+            content.lineBreakMode = NSLineBreakByClipping;
+            content.frame = CGRectMake(kScrollCardPad, 0, maxW + kScrollCardPad * 2, cardH);
+            [scroll addSubview:content];
+            scroll.contentSize = CGSizeMake(maxW + kScrollCardPad * 2, cardH);
+            [_sectionsContainer addSubview:scroll];
+
+            NSMutableDictionary *sec = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                @"scroll", @"type",
+                scroll, @"view",
+                [NSNumber numberWithFloat:cardH], @"height",
+                nil];
+            [_inlineSections addObject:sec];
+            pos = runEnd;
+        } else {
+            // 普通文字段：收集到下一个卡片起点。
+            NSUInteger next = pos;
+            BOOL found = NO;
+            while (next < len) {
+                NSDictionary *a = [attr attribute:kScrollCardAttr atIndex:next effectiveRange:NULL];
+                if (a) { found = YES; break; }
+                next++;
+            }
+            NSRange segRange = NSMakeRange(pos, next - pos);
+            NSAttributedString *segAttr = [attr attributedSubstringFromRange:segRange];
+            if (segAttr.length > 0) {
+                UILabel *textLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+                textLabel.numberOfLines = 0;
+                textLabel.attributedText = segAttr;
+                textLabel.lineBreakMode = NSLineBreakByWordWrapping;
+                textLabel.backgroundColor = [UIColor clearColor];
+                [_sectionsContainer addSubview:textLabel];
+                [_inlineSections addObject:[NSMutableDictionary dictionaryWithObjectsAndKeys:
+                    @"text", @"type", textLabel, @"label", nil]];
+            }
+            pos = found ? next : len;
+        }
+    }
+
+    _textView.hidden = YES;
+    _sectionsContainer.hidden = NO;
+}
+
 // v261103-22: 多段思考卡片的 toggle — sender.tag = segment index
 // v261103-33: 解析 \x00THINK\x00 标记，创建穿插可折叠卡片
 // 标记格式: \x00THINK\x00标题\x01内容\x00END\x00
@@ -1225,6 +1371,25 @@ static NSDateFormatter *gTimeFormatter = nil;
     NSString *renderedString = _renderedAttr ? [_renderedAttr string] : @"";
     BOOL hasInlineThinking = [renderedString rangeOfString:@"\x00THINK\x00"].location != NSNotFound;
     BOOL isStreaming = [ChatMessageCell isMessageStreaming:message.messageID];
+    // v261208-UI: 检测渲染串是否带 ScrollCard 属性（完成态表格/代码块横滑卡片）。
+    // 遍历属性区间，找到即停。流式态 emitScroll=NO 不产生该属性，自然走 else 文字路径。
+    BOOL hasScrollCard = NO;
+    if (_renderedAttr && [_renderedAttr length] > 0) {
+        NSUInteger scanPos = 0;
+        while (scanPos < [_renderedAttr length]) {
+            NSRange eff;
+            id v = [_renderedAttr attribute:kScrollCardAttr atIndex:scanPos effectiveRange:&eff];
+            if (v) { hasScrollCard = YES; break; }
+            if (eff.length == 0) break;
+            scanPos = NSMaxRange(eff);
+        }
+    }
+    // 横滑卡片与思考卡片互斥：含 ScrollCard 且无 THINK 标记时走横滑穿插布局。
+    if (hasScrollCard && !hasInlineThinking && !message.isUser) {
+        [self _parseScrollCardSections:_renderedAttr message:message availWidth:textWidth];
+        _thinkingBlock.hidden = YES;
+        return;
+    }
     // v261129-2: 卡片门控不再依赖 isStreaming。
     // 根因：agent 工具调用多轮期间消息恒为 streaming，旧的 !isStreaming 门控
     // 让思考卡片永远建不出来，退化成 :1134 的 "[思考]" 纯文本 —— 用户所见
@@ -1720,6 +1885,10 @@ static NSDateFormatter *gTimeFormatter = nil;
                                                        context:nil].size;
                     inlineSectionsH += ceilf(sz.height) + 4;
                 }
+            } else if ([type isEqualToString:@"scroll"]) {
+                // v261208-UI: 横滑卡片 — 高度建视图时已算好存入 sec，直接取（同源）。
+                CGFloat ch = [[sec objectForKey:@"height"] floatValue];
+                inlineSectionsH += ch + 4;
             } else {
                 // thinking 卡片
                 BOOL collapsed = [[sec objectForKey:@"collapsed"] boolValue];
@@ -1830,6 +1999,12 @@ static NSDateFormatter *gTimeFormatter = nil;
                     textLabel.frame = CGRectMake(2, sectionY, contentW - 4, textH);
                     sectionY += textH + 4;
                 }
+            } else if ([type isEqualToString:@"scroll"]) {
+                // v261208-UI: 横滑卡片 — 视口宽=内容宽，高度取建视图时的值。
+                UIScrollView *scroll = [sec objectForKey:@"view"];
+                CGFloat ch = [[sec objectForKey:@"height"] floatValue];
+                scroll.frame = CGRectMake(2, sectionY, contentW - 4, ch);
+                sectionY += ch + 4;
             } else {
                 // thinking 卡片
                 UIView *cardView = [sec objectForKey:@"view"];
@@ -2144,6 +2319,18 @@ static NSDateFormatter *gTimeFormatter = nil;
     NSString *renderedStrForCheck = attr ? [attr string] : @"";
     BOOL hasInlineThinkMarker = [renderedStrForCheck rangeOfString:@"\x00THINK\x00"].location != NSNotFound;
     BOOL hasInlineThinkingForCalc = [dispContentForCalc rangeOfString:@":::thinking"].location != NSNotFound || hasInlineThinkMarker;
+    // v261208-UI: 横滑卡片布局检测（与 cell applyMessage 端同源）。
+    BOOL hasScrollLayout = NO;
+    if (attr && [attr length] > 0) {
+        NSUInteger sp = 0;
+        while (sp < [attr length]) {
+            NSRange seff;
+            id sv = [attr attribute:kScrollCardAttr atIndex:sp effectiveRange:&seff];
+            if (sv) { hasScrollLayout = YES; break; }
+            if (seff.length == 0) break;
+            sp = NSMaxRange(seff);
+        }
+    }
 
     // v261103-40: 穿插布局高度计算 — 文字段 + 卡片交替
     // 文字段用 MarkdownParser 渲染算高度，卡片按折叠状态算高度
@@ -2246,6 +2433,30 @@ static NSDateFormatter *gTimeFormatter = nil;
         textRect.size.height = 0;
     }
 
+    // v261208-UI: 横滑卡片高度（完成态表格/代码块）——与 cell 建视图同源。
+    // 遍历 attr 的 ScrollCard 属性，每张卡片 = 行数×rowH + pad×2。
+    // 占位符 "\n" 已被 textRect 算了 1 行，这里扣掉避免双算。
+    CGFloat inlineScrollH = 0;
+    if (hasScrollLayout) {
+        NSUInteger cardPos = 0;
+        while (cardPos < [attr length]) {
+            NSRange eff;
+            NSDictionary *card = [attr attribute:kScrollCardAttr atIndex:cardPos effectiveRange:&eff];
+            if (!card) {
+                if (eff.length == 0) break;
+                cardPos = NSMaxRange(eff);
+                continue;
+            }
+            NSArray *lines = [card objectForKey:@"lines"];
+            NSUInteger rows = [lines isKindOfClass:[NSArray class]] ? [lines count] : 1;
+            if (rows < 1) rows = 1;
+            inlineScrollH += rows * kScrollCardRowH + kScrollCardPad * 2;
+            cardPos = NSMaxRange(eff);
+        }
+        // 文字段高度已被 textHidden 归零（见下方 hasInlineLayout），
+        // 卡片高度全部由 inlineScrollH 承载 —— 与 cell 建视图同源。
+    }
+
     CGFloat thinkingH = 0;
     if (dispThinkingForCalc.length > 0 && !message.isUser && !hasInlineThinkingForCalc) {
         // v261103-28: 多段思考卡片高度计算 — 按分隔符拆分，每段独立计算
@@ -2328,7 +2539,7 @@ static NSDateFormatter *gTimeFormatter = nil;
     // v261103-48: 流式时（fast）不走穿插布局（用 _textView 显示），
     // 所以 hasInlineLayout 要加 !fast 条件 — 否则 heightForMessage 算穿插
     // 布局高度（文字段拆分），但实际渲染用 _textView（整体文字），高度不一致 → 空白/溢出
-    BOOL hasInlineLayout = hasInlineThinkMarker && !message.isUser && !fast;
+    BOOL hasInlineLayout = (hasInlineThinkMarker || hasScrollLayout) && !message.isUser && !fast;
     // v261202: 纯图片消息（无可见文字）归零文字坑 — 与 _layoutInternal 一致
     BOOL textIsEmpty = (!attr || attr.length == 0);
     // v261112: 用共享核心计算（消除重复代码）
@@ -2338,7 +2549,7 @@ static NSDateFormatter *gTimeFormatter = nil;
                                               textHidden:(hasInlineLayout || textIsEmpty)
                                                useBubble:useBubble
                                                 headerH:headerH];
-    CGFloat bubbleHeight = coreH + thinkingH + imagesH + inlineThinkH;
+    CGFloat bubbleHeight = coreH + thinkingH + imagesH + inlineThinkH + inlineScrollH;
     CGFloat result = bubbleHeight + 2 * verticalPad + buttonH;
     if (result < 50) result = 50;
 
