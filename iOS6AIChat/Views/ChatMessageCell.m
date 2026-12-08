@@ -26,6 +26,11 @@
 // ---- Global image cache (one per app, shared across cells) --------------
 // NSCache auto-evicts under memory pressure so we don't blow up.
 static NSCache *gImageCache = nil;
+// v261208-b85: 缩略图"烘焙后"缓存（圆角+描边已合成进位图）。
+// gImageCache 只存原始解码图，导致每个带图用户气泡每次滚入可视区都要在
+// 主线程重跑 roundedImage（BeginImageContext + clip + drawInRect + stroke）。
+// 这里缓存最终成图，命中后主线程直接赋值，零离屏绘制。key 用 messageID_i。
+static NSCache *gThumbCache = nil;
 static NSCache *gHeightCache = nil;   // messageID@width -> NSNumber height
 static NSCache *gRenderedAttrCache = nil;  // messageID+contentLen -> NSAttributedString
                                           // shared between cell render + height calc
@@ -120,6 +125,10 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         gImageCache = [[NSCache alloc] init];
         [gImageCache setCountLimit:64];           // up to 64 decoded images
         [gImageCache setTotalCostLimit:32 * 1024 * 1024];  // 32 MB cap
+        // v261208-b85: 烘焙后缩略图 90x90 RGBA≈32KB，128 张≈4MB，上限 8MB 足够。
+        gThumbCache = [[NSCache alloc] init];
+        [gThumbCache setCountLimit:128];
+        [gThumbCache setTotalCostLimit:8 * 1024 * 1024];
         gHeightCache = [[NSCache alloc] init];
         [gHeightCache setCountLimit:512];
         gRenderedAttrCache = [[NSCache alloc] init];
@@ -392,6 +401,9 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
 
 // Run base64 decode + UIImage creation on a background queue, then call
 // back on main. Uses messageID+imageIndex as cache key.
+// v261208-b85: 缩略图已改走 bakedThumbnailForDataURL:key:borderColor:callback:
+// （后台烘焙圆角并缓存成图）。本方法保留仅供 decodeImageWithFile: 注释参照，
+// 缩略图路径不要再调用它 —— 它只缓存原图，会让主线程重做圆角烘焙。
 + (void)decodeImageWithDataURL:(NSString *)dataURL
                           key:(NSString *)key
                        callback:(void (^)(UIImage *))callback
@@ -429,6 +441,61 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
             dispatch_async(dispatch_get_main_queue(), ^{
                 callback(img);
             });
+        }
+    });
+}
+
+// v261208-b85: 缩略图专用 —— 后台解码 + 圆角/描边烘焙一步到位，成图缓存进
+// gThumbCache；主线程拿到的是现成 UIImage，直接赋值，零离屏绘制。
+// 这是"每个用户气泡滚到都卡一下"的根治：旧代码在 main_queue 回调里跑
+// roundedImage（BeginImageContext + clip + drawInRect + stroke），且
+// gImageCache 只存原图 → 每滚到一次重烘焙一次。命中缓存时同步回调
+// （applyMessage 调用方本就在主线程，无需再 dispatch）。
++ (void)bakedThumbnailForDataURL:(NSString *)dataURL
+                             key:(NSString *)key
+                      borderColor:(UIColor *)borderColor
+                        callback:(void (^)(UIImage *))callback
+{
+    [self _initializeCaches];
+    UIImage *baked = [gThumbCache objectForKey:key];
+    if (baked) {
+        if (callback) callback(baked);
+        return;
+    }
+    // MRC: block 捕获对象不自动 retain，手动 retain/copy 并在末尾配平。
+    UIColor *border = [borderColor retain];
+    NSString *urlCopy = [dataURL copy];
+    NSString *keyCopy = [key copy];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
+            NSString *base64 = urlCopy;
+            NSRange comma = [urlCopy rangeOfString:@","];
+            if (comma.location != NSNotFound) {
+                base64 = [urlCopy substringFromIndex:comma.location + comma.length];
+            }
+            NSData *imgData = [NSData dataFromBase64String:base64];
+            UIImage *out = nil;
+            if (imgData && [imgData length] > 0) {
+                UIImage *img = [UIImage imageWithData:imgData];
+                if (img) {
+                    out = [IconDrawing roundedImage:img
+                                         targetSize:CGSizeMake(90, 90)
+                                             radius:10.0f
+                                        borderColor:border
+                                        borderWidth:1.0f];
+                    if (!out) out = img;
+                    // 存入 NSCache = retain，保证主线程 callback 时 out 仍有效。
+                    [gThumbCache setObject:out forKey:keyCopy cost:90 * 90 * 4];
+                }
+            }
+            // out 非 nil 时已被 cache 持有；nil 时回调 nil 无生命周期问题。
+            UIImage *result = out;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (callback) callback(result);
+            });
+            [border release];
+            [urlCopy release];
+            [keyCopy release];
         }
     });
 }
@@ -1615,28 +1682,30 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         // v261103-52: 去掉 "\n 张图片" 文字（缩略图本身能看出，文字多余）;
         self.renderedAttr = [withImages autorelease];
 
-        // v261204-2-PERF: 圆角/描边改为在后台预烘焙进位图，主线程不再设
-        // layer.cornerRadius/clipsToBounds/border —— 彻底消除缩略图离屏渲染。
-        // 边框宿主色仍在回调里取，保留 ivar 以维持 dealloc 平衡（无害）。
+        // v261208-b85: 圆角/描边在后台烘焙进位图并缓存成图（gThumbCache），
+        // 主线程拿到即赋值、零离屏绘制 —— 根治"每个用户气泡滚到都卡一下"。
+        // 边框宿主色 retain 住 CGColor 以维持 dealloc 平衡（无害）。
         [_thumbHairlineUIColor release];
         _thumbHairlineUIColor = [[iOS6Theme hairlineColor] retain];
+        UIColor *borderForThumb = _thumbHairlineUIColor;
+        NSUInteger borderHash = [borderForThumb hash];
         CGFloat imgW = 90, imgH = 90;
         NSUInteger imgCount = MIN([message.images count], 3);
         for (NSUInteger i = 0; i < imgCount; i++) {
             NSString *dataUrl = [message.images objectAtIndex:i];
             UIImageView *iv = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
             iv.contentMode = UIViewContentModeScaleAspectFill;
-            // v261204-2-PERF: 去掉 layer.cornerRadius/clipsToBounds/border ——
-            // 三者叠加让每个缩略图每帧走离屏渲染，是"滑到用户消息就卡一下"的元凶。
-            // 圆角+描边改为在后台解码回调里烘焙进位图（见下方 roundedImage）。
-            // 只用占位底色，等预渲染图回调赋值。
+            // 圆角+描边已在后台烘焙进位图，主线程不再设 layer.cornerRadius /
+            // clipsToBounds / border（三者叠加每帧离屏渲染）。占位底色等成图回调。
             iv.backgroundColor = [iOS6Theme codeBackgroundColor];  // placeholder bg
             iv.tag = 9000 + (NSInteger)i;
             [_bubble addSubview:iv];
             [_imageViews addObject:iv];
 
-            // Cache key per message + image index.
-            NSString *cacheKey = [NSString stringWithFormat:@"%@_%d", message.messageID, (int)i];
+            // v261208-b85: key 加边框色 hash —— 切换深/浅主题时 hairlineColor
+            // 变化，让旧烘焙图自动失效重新烘焙，避免边框色残留。
+            NSString *cacheKey = [NSString stringWithFormat:@"%@_%d_%lu",
+                                  message.messageID, (int)i, (unsigned long)borderHash];
             // v261129-fix: block 异步回调捕获的 iv 在 cell 复用后可能已归
             // 另一条消息所有或被释放。__block 显式 retain 保证生命周期，
             // 回调时校验 messageID + tag 双重匹配，过期直接丢弃。
@@ -1645,8 +1714,9 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
             // MRC: __block 保证 block copy 到堆时不额外 retain，由我们手动配平；
             // 若用普通局部变量，block copy 会自动 retain，回调里再 release 就过度释放。
             __block NSString *capturedMsgID = [message.messageID copy];
-            [ChatMessageCell decodeImageWithDataURL:dataUrl
-                                                 key:cacheKey
+            [ChatMessageCell bakedThumbnailForDataURL:dataUrl
+                                                  key:cacheKey
+                                           borderColor:borderForThumb
                                               callback:^(UIImage *img) {
                 NSString *currentKey = self->_currentMessageKey;
                 BOOL stale = ![currentKey isEqualToString:capturedMsgID]
@@ -1657,23 +1727,16 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                     return;
                 }
                 if (img) {
-                    // v261204-2-PERF: 圆角+描边已在后台烘焙进位图，
-                    // 主线程直接赋值，滚动零离屏渲染。
-                    UIColor *border = [iOS6Theme hairlineColor];
-                    UIImage *rounded = [IconDrawing roundedImage:img
-                                                     targetSize:CGSizeMake(90, 90)
-                                                         radius:10.0f
-                                                    borderColor:border
-                                                    borderWidth:1.0f];
-                    capturedIV.image = rounded ?: img;
+                    // v261208-b85: img 已是后台烘焙好的成图（圆角+描边），
+                    // 主线程仅赋值，零离屏绘制。
+                    capturedIV.image = img;
                 } else {
                     capturedIV.backgroundColor = [iOS6Theme secondaryTextColor];
                 }
                 [capturedIV release];
                 [capturedMsgID release];
-                // v261204-2-PERF: 3 张图回调各触发一次整 cell _layoutInternal
-                // (内含多次 boundingRect) —— 图尺寸固定 90x90、frame 已在
-                // layout 时算好，赋值 image 后无需重排，直接渲染即可。
+                // 图尺寸固定 90x90、frame 已在 layout 时算好，赋值 image
+                // 后无需重排，直接渲染即可。
             }];
         }
     }

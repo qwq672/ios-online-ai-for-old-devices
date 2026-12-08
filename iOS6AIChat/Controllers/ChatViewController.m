@@ -150,6 +150,12 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 // v261025-10: plus-button slide-up menu (lazy-initialized on first show;
 // reused thereafter).
 @property (nonatomic, retain) ComposerPlusMenuView *plusMenu;
+// v261208-b85: 流式期间手势保护 —— 用户正在拖拽/惯性滚动时，禁止
+// _refreshLastRowForce 里的 setContentOffset 与 beginUpdates 打断手势。
+@property (nonatomic, assign) BOOL tableViewUserDragging;
+// v261208-b85: 自动跟随开关 —— 用户主动上滑离开底部后置 NO（不再被拽回）；
+// 发送新消息/主动滚回底部时恢复 YES。
+@property (nonatomic, assign) BOOL autoFollowStream;
 @end
 
 @implementation ChatViewController
@@ -269,6 +275,9 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     _tableView = [[UITableView alloc] initWithFrame:tableFrame style:UITableViewStylePlain];
     _tableView.dataSource = self;
     _tableView.delegate = self;
+    // v261208-b85: 默认开启流式自动跟随；用户上滑看历史时关闭，发新消息恢复。
+    self.autoFollowStream = YES;
+    self.tableViewUserDragging = NO;
     _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
     _tableView.backgroundColor = [UIColor clearColor];
     _tableView.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
@@ -504,6 +513,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     }
     self.conversation = conversation;
     [self _reload];
+    // v261208-b85: 切换会话 → 恢复自动跟随（新会话从底部看起）。
+    self.autoFollowStream = YES;
     [self _scrollToBottomAnimated:NO];
 }
 
@@ -565,6 +576,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 - (void)_reload
 {
     [_tableView reloadData];
+    // v261208-b85: 整表重载总是落在最新位置 → 恢复自动跟随。
+    self.autoFollowStream = YES;
     [self _scrollToBottomAnimated:NO];
     [self _updateEmptyPlaceholder];
 }
@@ -1153,6 +1166,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     [_conversation appendMessage:assistantMsg];
     [[ConversationStore sharedStore] saveConversation:_conversation];
     [_tableView reloadData];
+    // v261208-b85: 发新请求 → 恢复自动跟随。
+    self.autoFollowStream = YES;
     [self _scrollToBottomAnimated:YES];
     [self _updateEmptyPlaceholder];
 
@@ -1505,6 +1520,9 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // 往返重叠，降低用户感知的首字延迟。消息仍在发送当刻就进入数组，不丢。
 
     [_tableView reloadData];
+    // v261208-b85: 发新消息 = 用户明确要看最新回复 → 恢复自动跟随，
+    // 覆盖掉此前"上滑看历史"关闭的状态。否则新回复不会自动滚底。
+    self.autoFollowStream = YES;
     // v261206-FIX (13.33 节点A)：发送时带动画滚底，会在第一个 chunk 到来时被
     // 流式刷新的 _scrollToBottomAnimated:NO 直接打断（setContentOffset 会取消
     // 在途动画并瞬移）→ 生成刚开始时"跳一下"。改成无动画立即就位，与后续
@@ -2052,14 +2070,18 @@ didFailForConversationID:(NSString *)conversationID
     // 实测本次刷新耗时，供下一次动态调度使用（含 applyMessage + 高度计算 + 布局）。
     NSTimeInterval refreshStart = [NSDate timeIntervalSinceReferenceDate];
 
-    // v261122-2: 记录刷新前用户是否停在底部附近 —— 只有"本来就在底部"才
-    // 自动跟随流式输出滚动。用户上滑查看历史时不再被每 300ms 强行拽回底部。
+    // v261122-2 + v261208-b85: 记录刷新前用户是否停在底部附近 —— 只有
+    // "本来就在底部"且未主动上滑、未在拖拽时才跟随。三重条件缺一不可：
+    //   ① wasNearBottom: 位置判断（刷新前，避免 applyMessage 改变 contentSize 后误判）
+    //   ② autoFollowStream: 用户主动上滑看历史后关闭，发新消息/手动回底恢复
+    //   ③ !tableViewUserDragging: 手指正拖拽/惯性滚动时绝不碰 contentOffset
     CGFloat contentH0 = _tableView.contentSize.height;
     CGFloat viewH0 = _tableView.bounds.size.height;
     CGFloat offsetY0 = _tableView.contentOffset.y;
     CGFloat insetBottom0 = _tableView.contentInset.bottom;
     // 距底部 80pt 内视为"在底部"
     BOOL wasNearBottom = (contentH0 - viewH0 - offsetY0 + insetBottom0) < 80.0f;
+    BOOL shouldFollow = wasNearBottom && self.autoFollowStream && !self.tableViewUserDragging;
 
     NSIndexPath *lastIdx = [NSIndexPath indexPathForRow:[_conversation.messages count] - 1
                                               inSection:0];
@@ -2081,28 +2103,77 @@ didFailForConversationID:(NSString *)conversationID
             CGFloat oldRowH = [_tableView rectForRowAtIndexPath:lastIdx].size.height;
             [cell applyMessage:m];
             CGFloat newRowH = [self tableView:_tableView heightForRowAtIndexPath:lastIdx];
-            if (newRowH - oldRowH > 0.5f || oldRowH - newRowH > 0.5f) {
-                [_tableView beginUpdates];
-                [_tableView endUpdates];
+            BOOL heightChanged = (newRowH - oldRowH > 0.5f || oldRowH - newRowH > 0.5f);
+            if (heightChanged) {
+                // v261208-b85: 用户正在拖拽/惯性滚动时，beginUpdates/endUpdates
+                // 会让 tableView 重排可见行 + 微调 contentOffset，直接打断手势
+                // （"流式划不到底"根因）。拖拽中只布局 cell 自身、不碰 table；
+                // 手势结束后的下一次刷新会补齐行高。
+                if (!self.tableViewUserDragging) {
+                    [_tableView beginUpdates];
+                    [_tableView endUpdates];
+                }
                 // cell.frame 更新后强制立即布局（消除新文字短暂溢出被盖住）。
                 [cell layoutIfNeeded];
             }
-        } else {
+        } else if (!self.tableViewUserDragging) {
             // v261122-2: 末行 cell 不在可视区（用户上滑看历史）时，旧代码
             // 走整表 reloadData —— 每 300ms 全量重载所有可见 cell 的 Markdown
             // 渲染，既卡顿又无必要。改为只重载这一行。
+            // v261208-b85: 拖拽中连这一行也跳过 —— reloadRows 会触发 table
+            // 内部 update，破坏手势连续性；末行本就不可见，停手后下个 chunk
+            // 会补上。
             [_tableView reloadRowsAtIndexPaths:[NSArray arrayWithObject:lastIdx]
                               withRowAnimation:UITableViewRowAnimationNone];
         }
     }
-    // v261122-2: 仅当用户原本就在底部附近才跟随滚动；上滑看历史时不打断。
-    if (wasNearBottom) {
+    // v261122-2 + v261208-b85: 仅当"在底部 + 未主动上滑 + 未拖拽"才跟随。
+    // setContentOffset:animated:NO 会立即取消在途手势且不恢复 —— 必须在
+    // 拖拽期间彻底跳过，这是"流式输出时划不动"的直接修复。
+    if (shouldFollow) {
         [self _scrollToBottomAnimated:NO];
     }
     // v261207-B82：记录实测刷新耗时（平滑上一值，避免单帧抖动误导调度）。
     NSTimeInterval cost = [NSDate timeIntervalSinceReferenceDate] - refreshStart;
     self.lastRefreshCost = (self.lastRefreshCost > 0)
         ? (self.lastRefreshCost * 0.6 + cost * 0.4) : cost;
+}
+
+#pragma mark - Scroll gesture tracking (v261208-b85)
+
+// 用户手指按下开始拖动 —— 立刻标记，流式刷新见到此标志就跳过
+// setContentOffset / beginUpdates，手势不再被打断。
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView
+{
+    self.tableViewUserDragging = YES;
+}
+
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate
+{
+    // 松手后还会惯性滚动一段，仍算"用户在动"，等 didEndDecelerating 才解除。
+    if (!decelerate) {
+        self.tableViewUserDragging = NO;
+        [self _updateAutoFollowAfterUserScroll];
+    }
+}
+
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView
+{
+    self.tableViewUserDragging = NO;
+    [self _updateAutoFollowAfterUserScroll];
+}
+
+// 用户滚动停下后，按当前位置决定是否恢复自动跟随：
+// 停在底部附近 → 恢复跟随（用户想继续看新输出）；
+// 停在中上部看历史 → 保持关闭，不被后续 chunk 拽回底部。
+- (void)_updateAutoFollowAfterUserScroll
+{
+    CGFloat contentH = _tableView.contentSize.height;
+    CGFloat viewH = _tableView.bounds.size.height;
+    CGFloat offsetY = _tableView.contentOffset.y;
+    CGFloat insetBottom = _tableView.contentInset.bottom;
+    CGFloat distToBottom = contentH - viewH - offsetY + insetBottom;
+    self.autoFollowStream = (distToBottom < 80.0f);
 }
 
 #pragma mark - Table data source
