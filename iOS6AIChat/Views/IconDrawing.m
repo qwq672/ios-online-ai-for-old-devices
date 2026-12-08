@@ -705,6 +705,24 @@
 + (UIImage *)avatarPlateImageForAI:(BOOL)isAI size:(CGSize)size flat:(BOOL)flat
 {
     if (size.width <= 0 || size.height <= 0) return nil;
+    // v261208-PERF（笔记 13.30 卡顿链）：铭牌底板是纯几何渐变，一旦
+    // 「是否 AI + 尺寸 + 扁平 + 深浅色」确定就永远长一样，但
+    // ChatMessageCell._layoutInternal 每次布局都会调本方法 —— 于是每条 AI
+    // 消息每次出现在屏幕上，都要在主线程新建一遍 bitmap 上下文、画渐变和
+    // 描边、再把图从上下文读回来（UIGraphicsBeginImageContextWithOptions 是
+    // 老设备上的重活）。按这四个维度缓存，滚动复用直接命中。
+    // 深色标志进 key → 切主题天然得到新图，无需跨文件清缓存。
+    static NSMutableDictionary *sPlateCache = nil;
+    static dispatch_once_t sPlateOnce;
+    dispatch_once(&sPlateOnce, ^{
+        sPlateCache = [[NSMutableDictionary alloc] init];
+    });
+    NSString *cacheKey = [NSString stringWithFormat:@"%d_%.1f_%.1f_%d_%d",
+                          (int)isAI, (double)size.width, (double)size.height,
+                          (int)flat, (int)[iOS6Theme isDarkMode]];
+    UIImage *cachedPlate = [sPlateCache objectForKey:cacheKey];
+    if (cachedPlate) return cachedPlate;
+
     UIGraphicsBeginImageContextWithOptions(size, NO, 0.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGRect r = CGRectMake(0.5f, 0.5f, size.width - 1.0f, size.height - 1.0f);
@@ -755,6 +773,10 @@
 
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
+    // 上限 24 条（实际只有 2 主题 × 少数几种尺寸），防止异常调用把字典撑大。
+    if (img && [sPlateCache count] < 24) {
+        [sPlateCache setObject:img forKey:cacheKey];
+    }
     return img;
 }
 

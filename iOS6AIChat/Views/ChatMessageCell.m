@@ -76,6 +76,15 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // 每个 section = NSMutableDictionary: {type, title, content, toggle, label, sep, collapsed, height}
     // type: "thinking" / "text" / "tool"
     NSMutableArray *_inlineSections;
+    // v261208-PERF: 时间 meta 的字符串缓存（messageID → "HH:mm"）。
+    // _layoutInternal 每次布局都调 NSDateFormatter 重新格式化同一个日期，
+    // 而 cell 复用后时间字符串绝大多数情况下不会变 —— 按 messageID 记忆即可。
+    NSString *_timeTextCacheID;
+    NSString *_timeTextCacheValue;
+    // v261208-PERF: 上一次真正赋给 _textView 的 attributed string（身份比较用）。
+    // 同一个 attr 再赋一次，iOS 5/6 的 WebKit UITextView 仍会整篇重新装载，
+    // 而增量流式刷新 / 键盘弹出 / 主题切换都会用同一份 attr 重复 apply。
+    NSAttributedString *_appliedAttrRef;
 }
 @property (nonatomic, retain) UIView *thinkingBlock;
 @property (nonatomic, retain) UIButton *thinkingToggle;
@@ -130,7 +139,13 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         [gThumbCache setCountLimit:128];
         [gThumbCache setTotalCostLimit:8 * 1024 * 1024];
         gHeightCache = [[NSCache alloc] init];
-        [gHeightCache setCountLimit:512];
+        // v261208-PERF: 512 → 2048。高度缓存每条只有一个 float（key 字符串
+        // 约 60 字节），2048 条也就几百 KB，对 4s 的 256MB 内存无压力。
+        // 而 512 条对长对话是不够的：往上翻历史时旧行会被挤掉，每挤掉一条，
+        // 该行再次进入屏幕时 heightForRow 就要重新测量——带 :::thinking 的
+        // 回答更是要按段重跑 MarkdownParser，于是"划到某条消息就卡一下"。
+        // 提高上限让历史行的高度长期命中，是本轮针对该现象的低风险改动。
+        [gHeightCache setCountLimit:2048];
         gRenderedAttrCache = [[NSCache alloc] init];
         [gRenderedAttrCache setCountLimit:256];   // up to 256 rendered attrs
         // v261125-5 (bug1 fix): 给 attr 缓存加总内存上限。
@@ -812,7 +827,16 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     _thinkingSep.hidden = YES;
     _thinkingCollapsed = YES;
     self.renderedAttr = nil;
-    _textView.attributedText = nil;
+    // v261208-PERF: 复用后必须清掉"已赋给文本视图的 attr"记录，
+    // 否则下一条消息若恰好复用到同一份 attr 对象会被误判为"已装载"。
+    [_appliedAttrRef release];
+    _appliedAttrRef = nil;
+    // v261208-PERF（笔记 13.30/13.40）：删掉 `_textView.attributedText = nil`。
+    // cell 被复用后必然在 cellForRow 里走 applyMessage 重设 attributedText，
+    // 这次多余的 nil 赋值在 iOS 5/6 的 WebKit 版 UITextView 上等于【多做一次
+    // 整篇文档装载】（生成 HTML + WebKit 重排），是"每划到一条消息卡一下"里
+    // 单笔最贵的重复开销之一，等于每条消息都要装载两次文本。
+    // 复用中的 cell 不在屏幕上，不清空不会露出上一条消息的文字。
     _regenerateButton.hidden = YES;
     _clipboardButton.hidden = YES;
     // v261025-6: hide the new edit + pager buttons on reuse.
@@ -1383,7 +1407,13 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // is the real render path.)
     // v261103-45: 用户气泡改成灰色后，文字用 textColor（和 AI 一样），
     // 不再用白色（白色在浅灰背景上对比度不够）
-    _textView.textColor = [iOS6Theme textColor];
+    // v261208-PERF: 加等值守卫。iOS 5/6 的 UITextView 是 WebKit 实现，
+    // 每次 setTextColor: 都会重新序列化整篇文档并触发重排；而这里绝大多数
+    // 情况下颜色和 init / 主题切换时设的是同一个 token，赋值纯属白跑。
+    UIColor *baseTextColor = [iOS6Theme textColor];
+    if (!(_textView.textColor && [_textView.textColor isEqual:baseTextColor])) {
+        _textView.textColor = baseTextColor;
+    }
 
     // Compute text width — MUST use the same unified width as
     // heightForMessage and _layoutInternal so the Markdown re-wrap and
@@ -1740,7 +1770,14 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
             }];
         }
     }
-    _textView.attributedText = _renderedAttr;
+    // v261208-PERF: 仅当这是【另一份】attr 时才真正赋给 UITextView。
+    // 身份相同说明文本视图里已经是它了，再赋一次只会让 WebKit 重新装载整篇
+    // 文档（主线程 + Web 线程各一次布局）。
+    if (!(_appliedAttrRef != nil && _appliedAttrRef == _renderedAttr)) {
+        [_appliedAttrRef release];
+        _appliedAttrRef = [_renderedAttr retain];
+        _textView.attributedText = _renderedAttr;
+    }
     [self setNeedsLayout];
 }
 
@@ -2030,7 +2067,28 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                                             40.0f, 16.0f);
         // 时间放 header 右侧（弱显示）
         _timeLabel.hidden = NO;
-        _timeLabel.text = [ChatMessageCell _timeStringForMessage:_message];
+        // v261208-PERF: 时间字符串按 messageID 记忆。_layoutInternal 每次
+        // 布局都会跑到这里（cell 复用、流式长高、旋转、展开思考都会重排），
+        // 旧代码每次都重新走一遍 NSDateFormatter（formatter 解析 + 分配字符串）。
+        // 同一个消息的时间永远不变，命中缓存后只剩一次字符串比较。
+        NSString *timeID = _message.messageID;
+        BOOL timeCacheValid = (_timeTextCacheValue != nil) &&
+            (timeID != nil) &&
+            ((_timeTextCacheID == timeID) || [_timeTextCacheID isEqualToString:timeID]);
+        if (!timeCacheValid) {
+            // 先把新值 copy 出来再释放旧值 —— 避免 messageID 指针恰好相同时
+            // 先 release 后 copy 造成悬空读取。
+            NSString *newID = [timeID copy];
+            NSString *newVal = [[ChatMessageCell _timeStringForMessage:_message] copy];
+            [_timeTextCacheID release];
+            _timeTextCacheID = newID;
+            [_timeTextCacheValue release];
+            _timeTextCacheValue = newVal;
+        }
+        if (_timeTextCacheValue &&
+            !(_timeLabel.text && [_timeLabel.text isEqualToString:_timeTextCacheValue])) {
+            _timeLabel.text = _timeTextCacheValue;
+        }
         _timeLabel.frame = CGRectMake(plateX + contentW - 56.0f,
                                       plateY + (plateSide - 16.0f) / 2.0f,
                                       54.0f, 16.0f);
@@ -2660,6 +2718,11 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     UIView *secCont = _sectionsContainer; _sectionsContainer = nil;
     NSMutableArray *ivs = _imageViews;      _imageViews = nil;
     NSString *cmk = _currentMessageKey;     _currentMessageKey = nil;
+    // v261208-PERF: 时间字符串缓存（纯内存字符串，无 CGColor 依赖 → 顺序无关）
+    NSString *ttcID = _timeTextCacheID;     _timeTextCacheID = nil;
+    NSString *ttcVal = _timeTextCacheValue; _timeTextCacheValue = nil;
+    // v261208-PERF: 已装载 attr 的身份记录
+    NSAttributedString *appliedAttr = _appliedAttrRef; _appliedAttrRef = nil;
     UIButton *rb = _regenerateButton;       _regenerateButton = nil;
     UIButton *cb = _clipboardButton;        _clipboardButton = nil;
     // v261025-6: new buttons + label.
@@ -2696,6 +2759,9 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     [secCont release]; // v261103-33: sectionsContainer
     [ivs release];
     [cmk release];
+    [ttcID release];
+    [ttcVal release];
+    [appliedAttr release];
     [rb release];
     [cb release];
     // v261025-6: new buttons + label.
