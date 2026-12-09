@@ -178,6 +178,19 @@ static const MDMathCmd kMDMathCmds[] = {
     {@"sum", @"∑"}, {@"prod", @"∏"}, {@"int", @"∫"},
     {@"in", @"∈"}, {@"cup", @"∪"}, {@"cap", @"∩"}, {@"neg", @"¬"},
     {@"le", @"≤"}, {@"ge", @"≥"}, {@"ne", @"≠"},
+    // v261209 (反馈 22:31 "部分符号仍然未渲染")：补齐一批高频关系/运算符号。
+    // 都是 Unicode 基本多文种平面的常见字形，iOS 5/6 Helvetica 稳定渲染；
+    // 纯表项追加，不改变精确匹配机制 —— 渲染/高度/缓存三处同源不受影响。
+    {@"equiv", @"≡"}, {@"cong", @"≅"}, {@"sim", @"∼"}, {@"simeq", @"≃"},
+    {@"propto", @"∝"}, {@"ll", @"≪"}, {@"gg", @"≫"},
+    {@"oplus", @"⊕"}, {@"otimes", @"⊗"}, {@"odot", @"⊙"}, {@"circ", @"∘"},
+    {@"bullet", @"•"}, {@"star", @"★"}, {@"dagger", @"†"},
+    {@"subseteq", @"⊆"}, {@"supseteq", @"⊇"}, {@"nsubseteq", @"⊈"},
+    {@"ni", @"∋"}, {@"varnothing", @"∅"},
+    {@"uparrow", @"↑"}, {@"downarrow", @"↓"},
+    {@"Uparrow", @"⇑"}, {@"Downarrow", @"⇓"},
+    {@"updownarrow", @"↕"}, {@"nearrow", @"↗"}, {@"searrow", @"↘"},
+    {@"angle", @"∠"}, {@"triangle", @"△"}, {@"perp", @"⊥"}, {@"parallel", @"∥"},
     // 希腊字母
     {@"alpha", @"α"}, {@"beta", @"β"}, {@"gamma", @"γ"}, {@"delta", @"δ"},
     {@"epsilon", @"ε"}, {@"varepsilon", @"ε"}, {@"zeta", @"ζ"},

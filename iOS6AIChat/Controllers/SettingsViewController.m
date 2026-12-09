@@ -1201,29 +1201,47 @@ titleForFooterInSection:(NSInteger)section
     if ([[NSUserDefaults standardUserDefaults] objectForKey:@"streamingInterval"]) {
         interval = [[NSUserDefaults standardUserDefaults] integerForKey:@"streamingInterval"];
     }
-    if (interval < 160) interval = 160;
+    // v261209-FIX (反馈 22:31)：下限 160 → 10ms，允许高频自定义。
+    if (interval < 10) interval = 10;
     if (interval > 1000) interval = 1000;
 
     UILabel *titleLabel = [self _labelWithText:NSLocalizedString(@"刷新频率", nil)];
     titleLabel.textColor = streamingOn ? titleLabel.textColor : [UIColor grayColor];
     [cell.contentView addSubview:titleLabel];
 
-    // 值标签
-    UILabel *valLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
-    valLabel.text = [NSString stringWithFormat:@"%ldms", (long)interval];
-    valLabel.font = [UIFont systemFontOfSize:13];
-    valLabel.textColor = streamingOn ? [iOS6Theme secondaryTextColor] : [UIColor grayColor];
-    valLabel.backgroundColor = [UIColor clearColor];
-    valLabel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     CGRect f = cell.contentView.bounds;
-    // v261103-48: valLabel 右对齐（row 1 没有开关，不用 -79）
-    valLabel.frame = CGRectMake(f.size.width - kPad - 55, (kRowH - 20) / 2, 55, 20);
-    valLabel.tag = 999;  // 用于 slider 回调更新
-    [cell.contentView addSubview:valLabel];
+    // v261209-FIX (反馈 22:31)：值标签改为可直接输入的数值框（10-1000ms）。
+    // slider 步进粗（1-1000ms 内很难精确选到 10ms），用户明确要求"允许自定义
+    // 在输入框输入数值"，故加 numberPad 输入框，输入即写回 -> 下次刷新生效。
+    UITextField *numField = [[[UITextField alloc] initWithFrame:
+        CGRectMake(f.size.width - kPad - 62, (kRowH - 26) / 2, 62, 26)] autorelease];
+    numField.text = [NSString stringWithFormat:@"%ld", (long)interval];
+    numField.font = [UIFont systemFontOfSize:13];
+    numField.textColor = streamingOn ? [iOS6Theme textColor] : [UIColor grayColor];
+    numField.textAlignment = NSTextAlignmentCenter;
+    numField.borderStyle = UITextBorderStyleRoundedRect;
+    numField.keyboardType = UIKeyboardTypeNumberPad;
+    numField.returnKeyType = UIReturnKeyDone;
+    numField.autocorrectionType = UITextAutocorrectionTypeNo;
+    numField.delegate = self;
+    numField.tag = 997;  // 与 _persistField 的普通输入框区分
+    numField.userInteractionEnabled = streamingOn;
+    numField.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [cell.contentView addSubview:numField];
 
-    // Slider
+    // 单位 "ms" 小标签（数值框左侧）
+    UILabel *unitLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+    unitLabel.text = @"ms";
+    unitLabel.font = [UIFont systemFontOfSize:11];
+    unitLabel.textColor = streamingOn ? [iOS6Theme secondaryTextColor] : [UIColor grayColor];
+    unitLabel.backgroundColor = [UIColor clearColor];
+    unitLabel.frame = CGRectMake(numField.frame.origin.x - 22, (kRowH - 20) / 2, 20, 20);
+    unitLabel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [cell.contentView addSubview:unitLabel];
+
+    // Slider —— 下限 10ms（配合上面的数值框精确输入）
     UISlider *slider = [[[UISlider alloc] initWithFrame:CGRectZero] autorelease];
-    slider.minimumValue = 160;
+    slider.minimumValue = 10;
     slider.maximumValue = 1000;
     slider.value = interval;
     slider.continuous = YES;
@@ -1234,10 +1252,9 @@ titleForFooterInSection:(NSInteger)section
     slider.userInteractionEnabled = streamingOn;
     slider.alpha = streamingOn ? 1.0 : 0.4;
     [cell.contentView addSubview:slider];
-    // v261103-48: slider 在 label 右边到 valLabel 左边之间
     CGFloat sliderX = kPad + 78;
-    CGFloat sliderW = valLabel.frame.origin.x - sliderX - 8;
-    if (sliderW < 80) sliderW = 80;
+    CGFloat sliderW = unitLabel.frame.origin.x - sliderX - 8;
+    if (sliderW < 60) sliderW = 60;
     slider.frame = CGRectMake(sliderX, (kRowH - 30) / 2, sliderW, 30);
 
     return cell;
@@ -1264,15 +1281,27 @@ titleForFooterInSection:(NSInteger)section
 - (IBAction)_streamingIntervalChanged:(UISlider *)slider
 {
     NSInteger val = (NSInteger)slider.value;
-    if (val < 160) val = 160;
+    if (val < 10) val = 10;
     if (val > 1000) val = 1000;
     [[NSUserDefaults standardUserDefaults] setInteger:val forKey:@"streamingInterval"];
-    // 更新值标签
+    // v261209-FIX：同步数值输入框（tag 997）
     UIView *cellView = slider.superview;
-    UILabel *valLabel = (UILabel *)[cellView viewWithTag:999];
-    if (valLabel) {
-        valLabel.text = [NSString stringWithFormat:@"%ldms", (long)val];
-    }
+    UITextField *numField = (UITextField *)[cellView viewWithTag:997];
+    if (numField) numField.text = [NSString stringWithFormat:@"%ld", (long)val];
+}
+
+// v261209-FIX (反馈 22:31)：数值框输入完成 —— clamp 10-1000 并写回。
+- (void)_streamingIntervalInputDone:(UITextField *)field
+{
+    NSInteger val = [field.text integerValue];
+    if (val < 10) val = 10;
+    if (val > 1000) val = 1000;
+    field.text = [NSString stringWithFormat:@"%ld", (long)val];
+    [[NSUserDefaults standardUserDefaults] setInteger:val forKey:@"streamingInterval"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    // 同步 slider
+    UISlider *slider = (UISlider *)[[field superview] viewWithTag:998];
+    if (slider) slider.value = val;
 }
 
 - (UITableViewCell *)_aboutCellForRow:(NSInteger)row cell:(UITableViewCell *)cell
@@ -1792,6 +1821,12 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
 
 - (void)textFieldDidEndEditing:(UITextField *)textField
 {
+    // v261209-FIX：刷新频率数值框（tag 997）—— clamp 写回 integer，
+    // 不能走 _persistField 的字符串路径（否则 integerForKey 读到字符串）。
+    if (textField.tag == 997) {
+        [self _streamingIntervalInputDone:textField];
+        return;
+    }
     [self _persistField:textField];
 }
 
@@ -1801,8 +1836,22 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     return YES;
 }
 
+// v261209-FIX：数值框每敲一个数字就即时写回（numberPad 无 Return 键，
+// 用户输完直接划走也能生效），didEndEditing 再做最终 clamp 归一化。
+- (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)string
+{
+    if (textField.tag != 997) return YES;
+    NSString *next = [textField.text stringByReplacingCharactersInRange:range withString:string];
+    NSInteger val = [next integerValue];
+    if (val > 0) {
+        [[NSUserDefaults standardUserDefaults] setInteger:val forKey:@"streamingInterval"];
+    }
+    return YES;
+}
+
 - (void)_fieldChanged:(UITextField *)field
 {
+    if (field.tag == 997) { [self _streamingIntervalInputDone:field]; return; }
     [self _persistField:field];
 }
 

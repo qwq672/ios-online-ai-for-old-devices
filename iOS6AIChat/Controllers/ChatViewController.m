@@ -2042,22 +2042,23 @@ didFailForConversationID:(NSString *)conversationID
 - (void)_refreshLastRowForce:(BOOL)force
 {
     if ([_conversation.messages count] == 0) return;
-    // v261103-47: throttle 从设置页读取（默认 300ms，范围 160-1000ms）
-    // 流式 OFF 时不用 throttle（非流式模式一次性返回）
+    // v261209-FIX (反馈 #[AICHAT] 2026.12.09 22:31)：范围放宽到 10-1000ms，
+    // 允许用户输入 10ms 高频刷新。流式 OFF 时不用 throttle（非流式一次性返回）。
     NSTimeInterval throttleInterval = 0.3;
-    if ([[NSUserDefaults standardUserDefaults] objectForKey:@"streamingInterval"]) {
+    BOOL userSetInterval = [[NSUserDefaults standardUserDefaults] objectForKey:@"streamingInterval"] != nil;
+    if (userSetInterval) {
         NSInteger ms = [[NSUserDefaults standardUserDefaults] integerForKey:@"streamingInterval"];
-        if (ms < 160) ms = 160;
+        if (ms < 10) ms = 10;
         if (ms > 1000) ms = 1000;
         throttleInterval = (NSTimeInterval)ms / 1000.0;
     }
-    // v261207-B82：删掉旧的"按字数 0.5/0.7/1.0s"自适应惩罚 —— 那是长回答
-    // 被压到 1 秒一刷、"卡一下跳一大段"的元凶。改为【按上次刷新实测耗时动态】：
-    // 刷新快 → 用设置的下限匀速快出字；单次刷新真的贵（耗时逼近/超过间隔）时
-    // 才按比例退让，给主线程喘息但不无脑按字数放大。force（完成/失败）跳过。
-    // 出字节奏不再随内容变长而劣化，只随设备真实负载退让。
-    if (!force && self.lastRefreshCost > 0 && throttleInterval < 0.45) {
-        // 留出 1.4 倍安全系数：耗时占间隔 70% 以内不干预。
+    // v261209-FIX（"流式输出越来越慢"根治）：旧 b82 动态节流会把间隔按
+    // lastRefreshCost*1.4 撑大 —— 内容越长 lastRefreshCost 越大 → 间隔越大 →
+    // 越输出越慢，且会悄悄覆盖用户在设置页选定的值。改为：
+    //   · 用户显式设置过刷新频率（含 <160ms 的高频）→ 完全尊重设定，不再动态撑大；
+    //   · 从未设置、走默认 300ms 的用户 → 保留原动态退让，保护慢设备不被刷爆。
+    // force（完成/失败）仍跳过节流。
+    if (!force && !userSetInterval && self.lastRefreshCost > 0 && throttleInterval < 0.45) {
         NSTimeInterval need = self.lastRefreshCost * 1.4;
         if (need > throttleInterval && need <= 0.9) {
             throttleInterval = need;
