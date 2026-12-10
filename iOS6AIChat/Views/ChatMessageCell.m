@@ -932,64 +932,58 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     NSArray *lines = [card objectForKey:@"lines"];
     NSArray *safeLines = [lines isKindOfClass:[NSArray class]] ? lines : [NSArray array];
 
-    NSMutableString *body = [NSMutableString string];
-    if ([type isEqualToString:@"T"]) {
-        NSUInteger maxCols = 0;
-        for (NSString *ln in safeLines) {
-            NSUInteger cols = 0;
-            for (NSUInteger k = 0; k < [ln length]; k++) {
-                unichar ch = [ln characterAtIndex:k];
-                cols += (ch > 0x7F) ? 2 : 1;
-            }
-            if (cols > maxCols) maxCols = cols;
-        }
-        for (NSString *ln in safeLines) {
-            NSUInteger cols = 0;
-            for (NSUInteger k = 0; k < [ln length]; k++) {
-                unichar ch = [ln characterAtIndex:k];
-                cols += (ch > 0x7F) ? 2 : 1;
-            }
-            [body appendString:ln];
-            for (NSUInteger p = cols; p < maxCols; p++) [body appendString:@" "];
-            [body appendString:@"\n"];
-        }
-    } else {
-        for (NSString *ln in safeLines) {
-            [body appendString:ln];
-            [body appendString:@"\n"];
-        }
-    }
-    if (body.length == 0) return;
+    // v261211: 卡片内容不再当纯文本塞进深色 UILabel（表格丢表头/斑马纹且带
+    // "|"，代码块丢高亮/行号 —— 用户："表格像借了隔壁代码块的渲染，代码块
+    // 本身又不渲染了"）。改由 MarkdownParser 按类型生成带样式的 attributed
+    // 内容；显示行数与高度都取自同一个 scrollCardDisplayLinesForType:，
+    // 与行高测量严格同源。
+    NSArray *displayLines = [MarkdownParser scrollCardDisplayLinesForType:type rows:safeLines];
+    if ([displayLines count] == 0) return;
+
+    if (!mono) mono = [UIFont fontWithName:@"Courier"
+                                     size:[iOS6Theme fontPointSizeForBase:12]];
+    if (!mono) mono = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
 
     CGFloat maxW = 0;
-    NSArray *bodyLines = [body componentsSeparatedByString:@"\n"];
-    for (NSString *ln in bodyLines) {
+    for (NSString *ln in displayLines) {
         CGFloat w = [ln sizeWithFont:mono].width;
         if (w > maxW) maxW = w;
     }
-    NSUInteger rowCount = [bodyLines count];
-    if (rowCount > 0 && [[bodyLines lastObject] length] == 0) rowCount--;
-    if (rowCount < 1) rowCount = 1;
-    CGFloat cardH = rowCount * kScrollCardRowH + kScrollCardPad * 2;
+    NSUInteger rowCount = [displayLines count];
+    CGFloat textH = rowCount * kScrollCardRowH;
+    CGFloat cardH = textH + kScrollCardPad * 2;
+    CGFloat contentW = maxW + 2.0f;   // 右侧留 2pt，避免最后一个字贴边
 
-    NSString *show = [body stringByTrimmingCharactersInSet:
-                      [NSCharacterSet newlineCharacterSet]];
+    NSAttributedString *cardAttr = [MarkdownParser scrollCardAttributedStringForType:type
+                                                                               rows:safeLines
+                                                                           baseFont:mono
+                                                                          rowHeight:kScrollCardRowH];
+
     UIScrollView *scroll = [[[UIScrollView alloc] initWithFrame:CGRectZero] autorelease];
     scroll.showsHorizontalScrollIndicator = NO;
     scroll.bounces = YES;
-    scroll.backgroundColor = [iOS6Theme codeTerminalBgColor];
+    // 表格用纸面色（单元格自带表头/斑马纹底色，纸面色只在右/下留白处露出），
+    // 代码块沿用深色终端底。
+    scroll.backgroundColor = [type isEqualToString:@"T"]
+        ? [iOS6Theme codeBackgroundColor]
+        : [iOS6Theme codeTerminalBgColor];
     scroll.layer.cornerRadius = 6.0f;
     scroll.clipsToBounds = YES;
     UILabel *content = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
-    content.text = show;
-    content.font = mono;
-    content.textColor = [iOS6Theme codeTerminalTextColor];
+    if (cardAttr) {
+        content.attributedText = cardAttr;
+    } else {
+        // 兜底（理论上不会走到）：纯文本，仍保证行数/高度同源。
+        content.text = [displayLines componentsJoinedByString:@"\n"];
+        content.font = mono;
+        content.textColor = [iOS6Theme codeTerminalTextColor];
+    }
     content.backgroundColor = [UIColor clearColor];
     content.numberOfLines = 0;
     content.lineBreakMode = NSLineBreakByClipping;
-    content.frame = CGRectMake(kScrollCardPad, 0, maxW + kScrollCardPad * 2, cardH);
+    content.frame = CGRectMake(kScrollCardPad, kScrollCardPad, contentW, textH);
     [scroll addSubview:content];
-    scroll.contentSize = CGSizeMake(maxW + kScrollCardPad * 2, cardH);
+    scroll.contentSize = CGSizeMake(contentW + kScrollCardPad * 2, cardH);
     [_sectionsContainer addSubview:scroll];
 
     NSMutableDictionary *sec = [NSMutableDictionary dictionaryWithObjectsAndKeys:
@@ -2008,6 +2002,12 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     CGFloat inlineSectionsH = 0;
     if (_inlineSections && [_inlineSections count] > 0) {
         CGFloat toggleH = 22;
+        // v261211（"下面一大空"直接根因）：sections 里文字段/思考正文实际是
+        // 按 contentW-4 / contentW-8 画的（contentW = bubbleWidth-12），这里
+        // 却用 availTextWidth(=contentW-42) 量 —— 同一段文字在测量里窄 38pt、
+        // 行数偏多，气泡被撑高，多出来的就是底部那一大块空白。统一到 contentW。
+        CGFloat secW = bubbleWidth - (useBubble ? 8.0f : 12.0f);
+        if (secW < 60.0f) secW = 60.0f;
         for (NSInteger i = 0; i < (NSInteger)[_inlineSections count]; i++) {
             NSDictionary *sec = [_inlineSections objectAtIndex:i];
             NSString *type = [sec objectForKey:@"type"];
@@ -2016,11 +2016,10 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                 UILabel *textLabel = [sec objectForKey:@"label"];
                 NSAttributedString *textAttr = textLabel.attributedText;
                 if (textAttr && textAttr.length > 0) {
-                    CGSize sz = [textAttr boundingRectWithSize:CGSizeMake(availTextWidth - 4, CGFLOAT_MAX)
-                                                       options:(NSStringDrawingUsesLineFragmentOrigin |
-                                                                NSStringDrawingUsesFontLeading)
-                                                       context:nil].size;
-                    inlineSectionsH += ceilf(sz.height) + 4;
+                    // 与堆叠循环同一个函数，保证「气泡里的段高」=「画出来的段高」
+                    CGFloat th = [ChatMessageCell _textSectionHeightForAttr:textAttr
+                                                                      width:secW - 4.0f];
+                    inlineSectionsH += th + 4.0f;
                 }
             } else if ([type isEqualToString:@"scroll"]) {
                 // v261208-UI: 横滑卡片 — 高度建视图时已算好存入 sec，直接取（同源）。
@@ -2037,7 +2036,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                         NSAttributedString *attr = [[[NSAttributedString alloc]
                             initWithString:thinkText
                                 attributes:@{NSFontAttributeName: thinkFont}] autorelease];
-                        CGSize sz = [attr boundingRectWithSize:CGSizeMake(availTextWidth - 8, CGFLOAT_MAX)
+                        CGSize sz = [attr boundingRectWithSize:CGSizeMake(secW - 8.0f, CGFLOAT_MAX)
                                                        options:(NSStringDrawingUsesLineFragmentOrigin |
                                                                 NSStringDrawingUsesFontLeading)
                                                        context:nil].size;
@@ -2149,11 +2148,10 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                 UILabel *textLabel = [sec objectForKey:@"label"];
                 NSAttributedString *textAttr = textLabel.attributedText;
                 if (textAttr && textAttr.length > 0) {
-                    CGSize sz = [textAttr boundingRectWithSize:CGSizeMake(contentW - 4, CGFLOAT_MAX)
-                                                       options:(NSStringDrawingUsesLineFragmentOrigin |
-                                                                NSStringDrawingUsesFontLeading)
-                                                       context:nil].size;
-                    CGFloat textH = ceilf(sz.height) + 4;
+                    // v261211: 与行高测量同一个函数（宽度 contentW-4），保证
+                    // 「画出来的段高」= 「量出来的段高」。
+                    CGFloat textH = [ChatMessageCell _textSectionHeightForAttr:textAttr
+                                                                        width:contentW - 4];
                     textLabel.frame = CGRectMake(2, sectionY, contentW - 4, textH);
                     sectionY += textH + 4;
                 }
@@ -2361,6 +2359,171 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     return textHeight + insetV + 2 * vPad + tailH + safety + headerH;
 }
 
+// v261211（反馈 2026.12.10 22:55 第 2/3 条：AI 回复下面一大空 + 截断）：
+// sections 布局高度必须与 _layoutInternal 的堆叠循环逐段同源。
+// 旧实现有三个不同源点：
+//   ① 文字段按 aiTextWidth(contentW-42) 量，布局按 contentW-4 画 —— 测量窄
+//      38pt → 行数偏多 → 气泡比实际内容高出一大截（"下面一大空"）；
+//   ② 文字段用 MarkdownParser 重新解析原文量高，布局却用已渲染 attributed
+//      串切片 —— 同一段 markdown 重解析行数可能不同；
+//   ③ 横滑卡片只加卡片高、漏掉布局每段 +4 的间隙。
+// 现在统一走「切已渲染串 → 同一宽度量 → 每段 +4」，且卡片行数取自
+// MarkdownParser scrollCardDisplayLinesForType:（与 cell 建视图同一来源）。
++ (CGFloat)_textSectionHeightForAttr:(NSAttributedString *)a width:(CGFloat)w
+{
+    if (!a || a.length == 0) return 0;
+    if (w < 20.0f) w = 20.0f;
+    CGSize sz = [a boundingRectWithSize:CGSizeMake(w, CGFLOAT_MAX)
+                                options:(NSStringDrawingUsesLineFragmentOrigin |
+                                         NSStringDrawingUsesFontLeading)
+                                context:nil].size;
+    return ceilf(sz.height) + 4.0f;
+}
+
++ (CGFloat)_scrollCardHeightForCard:(NSDictionary *)card
+{
+    if (!card) return 0;
+    NSArray *disp = [MarkdownParser scrollCardDisplayLinesForType:[card objectForKey:@"type"]
+                                                             rows:[card objectForKey:@"lines"]];
+    NSUInteger rows = [disp count];
+    if (rows < 1) return 0;
+    return rows * kScrollCardRowH + kScrollCardPad * 2;
+}
+
++ (BOOL)hasClosedThinkingMarkers:(NSString *)s
+{
+    if (!s) return NO;
+    NSString *tag = @"\x00THINK\x00";
+    NSString *endTag = @"\x00END\x00";
+    if ([s rangeOfString:tag].location == NSNotFound) return NO;
+    NSUInteger tl = [tag length], el = [endTag length];
+    NSUInteger pos = 0, thinkCount = 0, endCount = 0, len = [s length];
+    while (pos < len) {
+        NSRange r = [s rangeOfString:tag options:0 range:NSMakeRange(pos, len - pos)];
+        if (r.location == NSNotFound) break;
+        thinkCount++;
+        pos = NSMaxRange(r);
+    }
+    pos = 0;
+    while (pos < len) {
+        NSRange r = [s rangeOfString:endTag options:0 range:NSMakeRange(pos, len - pos)];
+        if (r.location == NSNotFound) break;
+        endCount++;
+        pos = NSMaxRange(r);
+    }
+    (void)tl; (void)el;
+    return (thinkCount > 0 && thinkCount == endCount);
+}
+
+// 返回 NO 表示该消息不使用 sections 布局（调用方按 _textView 路径算高）。
++ (BOOL)_sectionsHeight:(CGFloat *)outH
+                   attr:(NSAttributedString *)attr
+               contentW:(CGFloat)contentW
+              messageID:(NSString *)mid
+{
+    if (outH) *outH = 0;
+    if (!attr || attr.length == 0) return NO;
+    NSString *s = [attr string];
+    NSUInteger len = s.length;
+    if (len == 0) return NO;
+
+    CGFloat textW = contentW - 4.0f;
+    if (textW < 40.0f) textW = 40.0f;
+    CGFloat total = 0;
+
+    BOOL hasThink = ([s rangeOfString:@"\x00THINK\x00"].location != NSNotFound);
+    if (hasThink && ![ChatMessageCell hasClosedThinkingMarkers:s]) return NO;
+
+    // 文字段范围（THINK 段本身不进文字流，单独按卡片算）
+    NSMutableArray *textRanges = [NSMutableArray array];
+    NSMutableArray *thinkBodies = [NSMutableArray array];
+    if (!hasThink) {
+        [textRanges addObject:[NSValue valueWithRange:NSMakeRange(0, len)]];
+    } else {
+        NSUInteger pos = 0;
+        while (pos < len) {
+            NSRange tr = [s rangeOfString:@"\x00THINK\x00"
+                                  options:0
+                                    range:NSMakeRange(pos, len - pos)];
+            if (tr.location == NSNotFound) {
+                if (len > pos) [textRanges addObject:[NSValue valueWithRange:NSMakeRange(pos, len - pos)]];
+                break;
+            }
+            if (tr.location > pos) {
+                [textRanges addObject:[NSValue valueWithRange:NSMakeRange(pos, tr.location - pos)]];
+            }
+            NSRange er = [s rangeOfString:@"\x00END\x00"
+                                  options:0
+                                    range:NSMakeRange(NSMaxRange(tr), len - NSMaxRange(tr))];
+            if (er.location == NSNotFound) return NO;  // 理论上不会（已判闭合）
+            [thinkBodies addObject:[s substringWithRange:
+                NSMakeRange(NSMaxRange(tr), er.location - NSMaxRange(tr))]];
+            pos = NSMaxRange(er);
+        }
+    }
+
+    // 1) 思考卡片：toggle 22 + 4；展开时再加正文高 + 6 + 4（与布局同式）
+    UIFont *thinkFont = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
+    for (NSUInteger i = 0; i < [thinkBodies count]; i++) {
+        NSString *body = [thinkBodies objectAtIndex:i];
+        NSRange sep = [body rangeOfString:@"\x01"];
+        NSString *thinkText = (sep.location != NSNotFound)
+            ? [body substringFromIndex:NSMaxRange(sep)] : body;
+        NSString *secKey = [NSString stringWithFormat:@"%@_inline_%ld", mid ?: @"", (long)i];
+        BOOL collapsed = ![ChatMessageCell _isThinkingExpanded:secKey];
+        CGFloat cardH = 22.0f + 4.0f;
+        if (!collapsed && thinkText.length > 0) {
+            NSAttributedString *ta = [[[NSAttributedString alloc]
+                initWithString:thinkText
+                    attributes:@{NSFontAttributeName: thinkFont}] autorelease];
+            CGSize sz = [ta boundingRectWithSize:CGSizeMake(contentW - 8.0f, CGFLOAT_MAX)
+                                         options:(NSStringDrawingUsesLineFragmentOrigin |
+                                                  NSStringDrawingUsesFontLeading)
+                                         context:nil].size;
+            cardH += ceilf(sz.height) + 6.0f + 4.0f;
+        }
+        total += cardH + 4.0f;
+    }
+
+    // 2) 文字段：按 ScrollCard 属性切段（与 cell 的 addTextSection 同源）
+    for (NSValue *v in textRanges) {
+        NSRange r = [v rangeValue];
+        NSUInteger end = NSMaxRange(r);
+        NSUInteger p = r.location;
+        if (r.length == 0) continue;
+        while (p < end) {
+            NSRange eff;
+            id card = [attr attribute:kScrollCardAttr atIndex:p effectiveRange:&eff];
+            if (eff.length == 0) break;
+            NSUInteger segEnd = MIN(NSMaxRange(eff), end);
+            if (card) {
+                CGFloat ch = [self _scrollCardHeightForCard:card];
+                if (ch > 0) total += ch + 4.0f;
+                p = segEnd;
+                continue;
+            }
+            // 合并后续所有非卡片 run（文字段整体放一个 UILabel 里测量）
+            NSUInteger q = segEnd;
+            while (q < end) {
+                NSRange e2;
+                id c2 = [attr attribute:kScrollCardAttr atIndex:q effectiveRange:&e2];
+                if (c2) break;
+                if (e2.length == 0) { q = end; break; }
+                q = MIN(NSMaxRange(e2), end);
+            }
+            if (q > p) {
+                NSAttributedString *slice = [attr attributedSubstringFromRange:NSMakeRange(p, q - p)];
+                CGFloat th = [self _textSectionHeightForAttr:slice width:textW];
+                if (th > 0) total += th + 4.0f;
+            }
+            p = q;
+        }
+    }
+
+    if (outH) *outH = total;
+    return YES;
+}
+
 + (CGFloat)_heightForMessageInternal:(Message *)message width:(CGFloat)width
 {
     [self _initializeCaches];
@@ -2490,130 +2653,33 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         }
     }
 
-    // v261103-40: 穿插布局高度计算 — 文字段 + 卡片交替
-    // 文字段用 MarkdownParser 渲染算高度，卡片按折叠状态算高度
-    // v261207：曾尝试加 !fast 修"流式思考不同源"，但复核发现流式时思考
-    // 可能已闭合（布局端 1253 hasClosedThinking 走 sections 卡片），加
-    // !fast 反会制造新的不同源。时序无法静态确定，撤销、维持原状。
-    CGFloat inlineThinkH = 0;
-    if (hasInlineThinkMarker && !message.isUser) {
-        NSString *thinkTag = @"\x00THINK\x00";
-        NSString *endTag = @"\x00END\x00";
-        NSString *thinkSep = @"\x01";
-        NSUInteger searchStart = 0;
-        CGFloat toggleH = 22;
-        NSInteger thinkIdx = 0;
-        UIFont *baseFont = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
-        // v261202-3 半屏空隙根因：THINK 标记只存在于【渲染串】(renderedStrForCheck)，
-        // 原始 content 里没有。旧实现在 dispContentForCalc(原文) 上找标记 → 永远
-        // NSNotFound → 落"剩余全文"分支，把整段 :::thinking 推理按 15pt 正文算
-        // 进行高；而 layout 把思考折叠成 22pt 卡片 → 行高几百pt / 实画几十pt
-        // = 半屏空白。改为在渲染串上定位标记，与 layout(:822) 同源。
-        NSString *calcStr = renderedStrForCheck;
-        while (searchStart < [calcStr length]) {
-            NSRange thinkRange = [calcStr rangeOfString:thinkTag
-                                                           options:0
-                                                             range:NSMakeRange(searchStart, [calcStr length] - searchStart)];
-            if (thinkRange.location == NSNotFound) {
-                // v261103-40: 剩余文字段 — 算高度
-                NSString *remaining = [calcStr substringFromIndex:searchStart];
-                if (remaining.length > 0) {
-                    // v261103-44: 流式时用 plain text 高度（快速），完成后用 MarkdownParser
-                    NSAttributedString *textAttr;
-                    if (fast) {
-                        textAttr = [[[NSAttributedString alloc] initWithString:remaining
-                            attributes:@{NSFontAttributeName: baseFont}] autorelease];
-                    } else {
-                        textAttr = [MarkdownParser attributedStringFromMarkdown:remaining
-                                                                           baseFont:baseFont
-                                                                              width:availTextWidth];
-                    };
-                    CGSize sz = [textAttr boundingRectWithSize:CGSizeMake(availTextWidth - 4, CGFLOAT_MAX)
-                                                       options:(NSStringDrawingUsesLineFragmentOrigin |
-                                                                NSStringDrawingUsesFontLeading)
-                                                       context:nil].size;
-                    inlineThinkH += ceilf(sz.height) + 4;
-                }
-                break;
-            }
-            // v261103-40: 标记前的文字段 — 算高度
-            if (thinkRange.location > searchStart) {
-                NSString *textBefore = [calcStr substringWithRange:NSMakeRange(searchStart, thinkRange.location - searchStart)];
-                if (textBefore.length > 0) {
-                    // v261103-44: 流式时用 plain text 高度（快速）
-                    NSAttributedString *textAttr;
-                    if (fast) {
-                        textAttr = [[[NSAttributedString alloc] initWithString:textBefore
-                            attributes:@{NSFontAttributeName: baseFont}] autorelease];
-                    } else {
-                        textAttr = [MarkdownParser attributedStringFromMarkdown:textBefore
-                                                                           baseFont:baseFont
-                                                                              width:availTextWidth];
-                    };
-                    CGSize sz = [textAttr boundingRectWithSize:CGSizeMake(availTextWidth - 4, CGFLOAT_MAX)
-                                                       options:(NSStringDrawingUsesLineFragmentOrigin |
-                                                                NSStringDrawingUsesFontLeading)
-                                                       context:nil].size;
-                    inlineThinkH += ceilf(sz.height) + 4;
-                }
-            }
-            NSUInteger endSearchStart = thinkRange.location + thinkRange.length;
-            NSRange endRange = [calcStr rangeOfString:endTag
-                                                          options:0
-                                                            range:NSMakeRange(endSearchStart, [calcStr length] - endSearchStart)];
-            if (endRange.location == NSNotFound) break;
-            NSString *thinkContent = [calcStr substringWithRange:NSMakeRange(endSearchStart, endRange.location - endSearchStart)];
-            NSRange sepRange = [thinkContent rangeOfString:thinkSep];
-            NSString *thinkText = sepRange.location != NSNotFound ? [thinkContent substringFromIndex:sepRange.location + sepRange.length] : thinkContent;
-
-            // 检查展开状态
-            NSString *secKey = [NSString stringWithFormat:@"%@_inline_%ld", message.messageID, (long)thinkIdx];
-            BOOL collapsed = ![self _isThinkingExpanded:secKey];
-
-            CGFloat cardH = toggleH + 4;
-            if (!collapsed && thinkText.length > 0) {
-                UIFont *thinkFont = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
-                NSAttributedString *attr = [[[NSAttributedString alloc]
-                    initWithString:thinkText
-                        attributes:@{NSFontAttributeName: thinkFont}] autorelease];
-                CGSize sz = [attr boundingRectWithSize:CGSizeMake(availTextWidth - 8, CGFLOAT_MAX)
-                                               options:(NSStringDrawingUsesLineFragmentOrigin |
-                                                        NSStringDrawingUsesFontLeading)
-                                               context:nil].size;
-                cardH += ceilf(sz.height) + 6 + 4;
-            }
-            inlineThinkH += cardH + 4;
-            thinkIdx++;
-            searchStart = endRange.location + endRange.length;
-        }
-        // v261103-40: 有穿插思考时，_textView 隐藏，textRect 高度归零
-        // （文字高度已算进 inlineThinkH）
-        textRect.size.height = 0;
-    }
-
-    // v261208-UI: 横滑卡片高度（完成态表格/代码块）——与 cell 建视图同源。
-    // 遍历 attr 的 ScrollCard 属性，每张卡片 = 行数×rowH + pad×2。
-    // 占位符 "\n" 已被 textRect 算了 1 行，这里扣掉避免双算。
+    // v261211（反馈 2026.12.10 22:55 第 2/3 条「下面一大空 + 截断 + 划不到底」）：
+    // sections 高度统一交给 _sectionsHeight: 计算 —— 与 _layoutInternal 的
+    // 堆叠循环逐段同源。旧代码在这里另起一套算法：文字段按 aiTextWidth
+    // (contentW-42) 量、布局按 contentW-4 画（窄 38pt → 行数偏多），文字段
+    // 还重新解析 Markdown 而不是切已渲染串，横滑卡片又漏掉布局每段 +4 的
+    // 间隙 —— 几项叠加让行高比实际内容高出一大截（"下面一大空"），且重进
+    // 会话按错误的 contentSize 算底部，永远滑不到 AI 回复下面。
+    CGFloat inlineThinkH = 0;      // 兼容旧字段（高度已并入 inlineScrollH）
     CGFloat inlineScrollH = 0;
-    if (hasScrollLayout) {
-        NSUInteger cardPos = 0;
-        while (cardPos < [attr length]) {
-            NSRange eff;
-            NSDictionary *card = [attr attribute:kScrollCardAttr atIndex:cardPos effectiveRange:&eff];
-            if (!card) {
-                if (eff.length == 0) break;
-                cardPos = NSMaxRange(eff);
-                continue;
-            }
-            NSArray *lines = [card objectForKey:@"lines"];
-            NSUInteger rows = [lines isKindOfClass:[NSArray class]] ? [lines count] : 1;
-            if (rows < 1) rows = 1;
-            inlineScrollH += rows * kScrollCardRowH + kScrollCardPad * 2;
-            cardPos = NSMaxRange(eff);
+    BOOL useSectionsForMeasure = NO;
+    // 仅当确实存在卡片/思考标记时才走 sections 计算 —— 普通消息保持一次
+    // boundingRect 的原有成本（流式每 chunk × 可见行，不能白付）。
+    if (!message.isUser && (hasScrollLayout || hasInlineThinkMarker)) {
+        CGFloat secContentW = [ChatMessageCell contentMaxWidthForOuterWidth:width] - 12.0f;
+        CGFloat sectionTotal = 0;
+        useSectionsForMeasure = [self _sectionsHeight:&sectionTotal
+                                                 attr:attr
+                                             contentW:secContentW
+                                            messageID:message.messageID];
+        if (useSectionsForMeasure) {
+            inlineScrollH = sectionTotal;
+            textRect.size.height = 0;   // 文字由 sections 承载，不再计入 textRect
         }
-        // 文字段高度已被 textHidden 归零（见下方 hasInlineLayout），
-        // 卡片高度全部由 inlineScrollH 承载 —— 与 cell 建视图同源。
     }
+    (void)hasScrollLayout;
+    (void)hasInlineThinkMarker;
+    (void)renderedStrForCheck;
 
     CGFloat thinkingH = 0;
     if (dispThinkingForCalc.length > 0 && !message.isUser && !hasInlineThinkingForCalc) {
@@ -2697,7 +2763,9 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // v261103-48: 流式时（fast）不走穿插布局（用 _textView 显示），
     // 所以 hasInlineLayout 要加 !fast 条件 — 否则 heightForMessage 算穿插
     // 布局高度（文字段拆分），但实际渲染用 _textView（整体文字），高度不一致 → 空白/溢出
-    BOOL hasInlineLayout = (hasInlineThinkMarker || hasScrollLayout) && !message.isUser && !fast;
+    // v261211: sections 布局判定与 _applyMessageInternal 完全一致（不再加 !fast）——
+    // 测量用的是与布局同一份 sections 高度，流式/完成切换不会留下过期行高。
+    BOOL hasInlineLayout = useSectionsForMeasure;
     // v261202: 纯图片消息（无可见文字）归零文字坑 — 与 _layoutInternal 一致
     BOOL textIsEmpty = (!attr || attr.length == 0);
     // v261112: 用共享核心计算（消除重复代码）

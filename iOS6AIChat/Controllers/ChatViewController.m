@@ -114,6 +114,11 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 @property (nonatomic, assign) NSTimeInterval lastRowReloadTime;
 // v261207-B82: 上一次末行刷新的实测耗时，用于动态节流（快则匀速出字，慢才退让）。
 @property (nonatomic, assign) NSTimeInterval lastRefreshCost;
+// v261211（反馈 2026.12.10 22:55「稍长回复卡死」）：流式看门狗。90s 内没有
+// 任何 chunk / 思考 / 工具状态 → 判定流已僵死，强制解锁输入框、把末条消息
+// 标记完成并提示重试。旧版"解卡死"只有 didFail 一条路，而僵死的连接往往
+// 既不回调 error 也不再送数据，输入框永久锁死。
+@property (nonatomic, retain) NSTimer *streamWatchdog;
 // v261025-5: empty-state placeholder shown when the conversation has no
 // messages (screenshot IMG_0452 showed the chat as a blank dark void
 // with no clue what to do — fix is a centered hint label).
@@ -226,6 +231,10 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     _plusMenu.delegate = nil;
 
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    // v261211: 看门狗是 target=self 的 NSTimer，必须先失效再让 VC 释放，
+    // 否则 timer 会持有已释放的 self（iOS 6 无弱引用）→ 野指针崩溃。
+    [_streamWatchdog invalidate];
+    _streamWatchdog = nil;
     [_tableView release];
     [_conversation release];
     [_networkService release];
@@ -1050,6 +1059,47 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     (void)enabled;
     [_composer refreshPlusButtonVisuals];
 }
+
+#pragma mark - v261211 流式看门狗（解卡死）
+
+- (void)_armStreamWatchdog
+{
+    [self _disarmStreamWatchdog];
+    self.streamWatchdog = [NSTimer scheduledTimerWithTimeInterval:90.0
+                                                           target:self
+                                                         selector:@selector(_streamWatchdogFired:)
+                                                         userInfo:nil
+                                                          repeats:NO];
+}
+
+- (void)_disarmStreamWatchdog
+{
+    if (_streamWatchdog) {
+        [_streamWatchdog invalidate];
+        self.streamWatchdog = nil;
+    }
+}
+
+- (void)_streamWatchdogFired:(NSTimer *)timer
+{
+    self.streamWatchdog = nil;
+    if (!_composer.isStreaming) return;
+    [[Logger sharedLogger] error:@"WATCHDOG: 90s 无任何数据，判定流僵死，强制解锁"];
+    [_networkService cancelStream];
+    if ([_conversation.messages count] > 0) {
+        Message *last = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
+        if ([last isAssistant]) {
+            [ChatMessageCell markMessageDone:last.messageID];
+            if (last.content.length == 0) {
+                [_conversation updateLastAssistantMessageContent:
+                    @"⚠️ 响应超时（长时间没有任何数据），已自动解除锁定。可点「重新生成」重试。"];
+            }
+            [[ConversationStore sharedStore] saveConversation:_conversation];
+        }
+    }
+    [self _forceUnlockComposer];
+    [self _refreshLastRowForce:YES];
+}
 - (void)plusMenu:(ComposerPlusMenuView *)menu
   webSearchEnabledChanged:(BOOL)enabled
 {
@@ -1172,6 +1222,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     [self _updateEmptyPlaceholder];
 
     _composer.isStreaming = YES;
+    [self _armStreamWatchdog];
     _imageGenInProgress = YES;
     _imageGenCancelled = NO;
     self.imageGenAssistantMessage = assistantMsg;
@@ -1536,6 +1587,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 
     // Disable composer while streaming.
     _composer.isStreaming = YES;
+    [self _armStreamWatchdog];
     // v261103-1: mark the assistant message as "streaming" so the cell
     // uses the FAST render path (no emoji-font / color-remap / table /
     // math passes). Cleared in didFinish/didFail/didGenerateImage.
@@ -1792,6 +1844,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 didReceiveChunkForConversationID:(NSString *)conversationID
                    fullText:(NSString *)fullText
 {
+    [self _armStreamWatchdog];   // 有数据 → 重置看门狗
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
     [_conversation updateLastAssistantMessageContent:fullText];
     // Don't save to disk on every chunk — only on finish/thinking-change.
@@ -1806,6 +1859,7 @@ didReceiveChunkForConversationID:(NSString *)conversationID
 didReceiveThinkingForConversationID:(NSString *)conversationID
                   thinkingText:(NSString *)thinkingText
 {
+    [self _armStreamWatchdog];
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
     if ([_conversation.messages count] == 0) return;
     Message *lastMsg = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
@@ -1821,6 +1875,7 @@ didReceiveToolCallForConversationID:(NSString *)conversationID
                           toolName:(NSString *)toolName
 {
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
+    [self _armStreamWatchdog];
     // Show status banner indicating the AI is calling a search tool.
     NSString *status = [NSString stringWithFormat:@"调用工具: %@", toolName ?: @"unknown"];
     [self _showSearchStatus:status];
@@ -1830,6 +1885,7 @@ didReceiveToolCallForConversationID:(NSString *)conversationID
 didReceiveToolCallStartedForConversationID:(NSString *)conversationID
 {
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
+    [self _armStreamWatchdog];
     [self _showSearchStatus:@"正在执行搜索…"];
 }
 
@@ -1837,6 +1893,7 @@ didReceiveToolCallStartedForConversationID:(NSString *)conversationID
 didGenerateImageForConversationID:(NSString *)conversationID
             imageDataURL:(NSString *)imageDataURL
 {
+    [self _armStreamWatchdog];
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
     if (!imageDataURL || imageDataURL.length == 0) return;
     if ([_conversation.messages count] == 0) return;
@@ -1926,6 +1983,7 @@ didFinishForConversationID:(NSString *)conversationID
             }
         }
     }
+    [self _disarmStreamWatchdog];
     [self _refreshLastRowForce:YES];
     _composer.isStreaming = NO;
     [self _hideSearchStatus];
@@ -2026,6 +2084,7 @@ didFailForConversationID:(NSString *)conversationID
 // 通过 performSelectorOnMainThread 到达，保证 UI 状态在主线程更新。
 - (void)_forceUnlockComposer
 {
+    [self _disarmStreamWatchdog];
     _composer.isStreaming = NO;
     [self _hideSearchStatus];
     // v261202-4: 旧代码用 respondsToSelector:@selector(refreshToggleVisuals)，

@@ -1929,6 +1929,27 @@ static NSArray *_MDTableWrapCell(NSString *s, NSUInteger cols)
     return lines;
 }
 
+// v261211: 表格配色抽成静态函数 —— 文档内表格与完成态横滑卡片共用同一套颜色，
+// 避免两处各写一份后走样（用户："表格像借了隔壁代码块的渲染"）。
+static UIColor *_MDTableHeaderBg(void)
+{
+    return [iOS6Theme isDarkMode]
+        ? [UIColor colorWithRed:0.15f green:0.18f blue:0.25f alpha:1.0f]
+        : [UIColor colorWithRed:0.90f green:0.93f blue:0.97f alpha:1.0f];
+}
+static UIColor *_MDTableBodyBg1(void)
+{
+    return [iOS6Theme isDarkMode]
+        ? [UIColor colorWithRed:0.10f green:0.10f blue:0.12f alpha:1.0f]
+        : [UIColor colorWithRed:0.97f green:0.97f blue:0.97f alpha:1.0f];
+}
+static UIColor *_MDTableHeaderColor(void)
+{
+    return [iOS6Theme isDarkMode]
+        ? [UIColor colorWithRed:0.85f green:0.88f blue:0.95f alpha:1.0f]
+        : [UIColor colorWithRed:0.15f green:0.20f blue:0.35f alpha:1.0f];
+}
+
 + (void)_appendTable:(NSArray *)rows
                   to:(NSMutableAttributedString *)out
             baseFont:(UIFont *)baseFont
@@ -2035,17 +2056,11 @@ static NSArray *_MDTableWrapCell(NSString *s, NSUInteger cols)
     }
 
     // Colors.
-    UIColor *headerBg = [iOS6Theme isDarkMode]
-        ? [UIColor colorWithRed:0.15f green:0.18f blue:0.25f alpha:1.0f]
-        : [UIColor colorWithRed:0.90f green:0.93f blue:0.97f alpha:1.0f];
-    UIColor *bodyBg1 = [iOS6Theme isDarkMode]
-        ? [UIColor colorWithRed:0.10f green:0.10f blue:0.12f alpha:1.0f]
-        : [UIColor colorWithRed:0.97f green:0.97f blue:0.97f alpha:1.0f];
+    UIColor *headerBg = _MDTableHeaderBg();
+    UIColor *bodyBg1 = _MDTableBodyBg1();
     UIColor *bodyBg2 = [iOS6Theme codeBackgroundColor];
     UIColor *textColor = [iOS6Theme textColor];
-    UIColor *headerColor = [iOS6Theme isDarkMode]
-        ? [UIColor colorWithRed:0.85f green:0.88f blue:0.95f alpha:1.0f]
-        : [UIColor colorWithRed:0.15f green:0.20f blue:0.35f alpha:1.0f];
+    UIColor *headerColor = _MDTableHeaderColor();
 
     NSUInteger dataRowIdx = 0;
     for (NSUInteger r = 0; r < [table count]; r++) {
@@ -2157,6 +2172,148 @@ static NSArray *_MDTableWrapCell(NSString *s, NSUInteger cols)
         }
         i++;
     }
+}
+
++ (NSArray *)scrollCardDisplayLinesForType:(NSString *)type rows:(NSArray *)rows
+{
+    if (![rows isKindOfClass:[NSArray class]] || [rows count] == 0) return [NSArray array];
+
+    if ([type isEqualToString:@"T"]) {
+        // 表格：每行格式化成定宽列（列间 2 空格、无 "|"、不折行）。
+        // 横滑卡片本来就允许横向滚动，所以列宽取「该列最宽内容」，不再压缩
+        // 折行 —— 字一个不丢，列也对齐。
+        NSMutableArray *table = [NSMutableArray arrayWithCapacity:[rows count]];
+        NSUInteger maxCols = 0;
+        for (NSString *row in rows) {
+            if (![row isKindOfClass:[NSString class]]) continue;
+            NSString *body = row;
+            if ([body hasPrefix:@"|"]) body = [body substringFromIndex:1];
+            if ([body hasSuffix:@"|"] && body.length > 0) body = [body substringToIndex:body.length - 1];
+            NSArray *cells = [body componentsSeparatedByString:@"|"];
+            NSMutableArray *trimmed = [NSMutableArray arrayWithCapacity:[cells count]];
+            for (NSString *c in cells) {
+                NSString *clean = _MDCleanCellMarkup(c);
+                [trimmed addObject:[clean stringByTrimmingCharactersInSet:
+                                    [NSCharacterSet whitespaceCharacterSet]]];
+            }
+            BOOL isSeparator = YES;
+            for (NSString *c in trimmed) {
+                if (![c hasPrefix:@"-"] && c.length > 0) { isSeparator = NO; break; }
+            }
+            if (isSeparator) continue;   // 与文档内表格一致：分隔行不显示
+            [table addObject:trimmed];
+            if ([trimmed count] > maxCols) maxCols = [trimmed count];
+        }
+        if (maxCols == 0 || [table count] == 0) return [NSArray array];
+
+        NSMutableArray *widths = [NSMutableArray arrayWithCapacity:maxCols];
+        for (NSUInteger c = 0; c < maxCols; c++) [widths addObject:@(2)];
+        for (NSArray *row in table) {
+            for (NSUInteger c = 0; c < [row count] && c < maxCols; c++) {
+                NSUInteger w = _MDTableColumns([row objectAtIndex:c]);
+                if (w > [[widths objectAtIndex:c] unsignedIntegerValue]) {
+                    [widths replaceObjectAtIndex:c withObject:@(w)];
+                }
+            }
+        }
+
+        NSMutableArray *lines = [NSMutableArray arrayWithCapacity:[table count]];
+        for (NSArray *row in table) {
+            NSMutableString *ln = [NSMutableString string];
+            for (NSUInteger c = 0; c < maxCols; c++) {
+                if (c > 0) [ln appendString:@"  "];
+                NSString *cell = c < [row count] ? [row objectAtIndex:c] : @"";
+                [ln appendString:cell];
+                NSUInteger w = _MDTableColumns(cell);
+                NSUInteger target = [[widths objectAtIndex:c] unsignedIntegerValue];
+                while (w < target) { [ln appendString:@" "]; w++; }
+            }
+            [lines addObject:ln];
+        }
+        return lines;
+    }
+
+    // 代码块：保留原始行；tab 展开成 4 空格（UILabel 不做 tab stop，展开后
+    // 列对齐才正确），空行用 1 个空格占位以保证行数不变。
+    NSMutableArray *lines = [NSMutableArray arrayWithCapacity:[rows count]];
+    for (NSString *ln in rows) {
+        if (![ln isKindOfClass:[NSString class]]) continue;
+        NSString *s = [ln stringByReplacingOccurrencesOfString:@"\t" withString:@"    "];
+        [lines addObject:s.length > 0 ? s : @" "];
+    }
+    return lines;
+}
+
++ (NSAttributedString *)scrollCardAttributedStringForType:(NSString *)type
+                                                    rows:(NSArray *)rows
+                                                baseFont:(UIFont *)baseFont
+                                               rowHeight:(CGFloat)rowHeight
+{
+    NSArray *lines = [self scrollCardDisplayLinesForType:type rows:rows];
+    if ([lines count] == 0) return nil;
+
+    CGFloat rh = (rowHeight > 0.0f) ? rowHeight : 18.0f;
+    UIFont *mono = [UIFont fontWithName:@"Courier" size:baseFont.pointSize] ?: baseFont;
+    NSMutableAttributedString *out = [[[NSMutableAttributedString alloc]
+        initWithString:@""] autorelease];
+
+    if ([type isEqualToString:@"T"]) {
+        UIFont *monoBold = [UIFont fontWithName:@"Courier-Bold" size:baseFont.pointSize] ?: mono;
+        UIColor *headerBg = _MDTableHeaderBg();
+        UIColor *bodyBg1 = _MDTableBodyBg1();
+        UIColor *bodyBg2 = [iOS6Theme codeBackgroundColor];
+        UIColor *textColor = [iOS6Theme textColor];
+        UIColor *headerColor = _MDTableHeaderColor();
+        NSUInteger r = 0;
+        for (NSString *line in lines) {
+            BOOL isHeader = (r == 0);
+            UIColor *bg = isHeader ? headerBg : ((r % 2 == 1) ? bodyBg1 : bodyBg2);
+            AppendAttrString(out, line,
+                             isHeader ? monoBold : mono,
+                             isHeader ? headerColor : textColor,
+                             bg, 0, 0);
+            AppendAttrString(out, @"\n", mono, textColor, bg, 0, 0);
+            r++;
+        }
+    } else {
+        // 代码块：行号 gutter + 语法高亮，与文档内 _appendFencedCode 同一套
+        // 函数与配色；不折行（横滑看全）。
+        UIColor *codeBG = [iOS6Theme codeTerminalBgColor];
+        UIColor *codeFG = [iOS6Theme codeTerminalTextColor];
+        UIColor *gutter = [iOS6Theme codeTerminalGutterColor];
+        NSUInteger total = [lines count];
+        NSString *cntStr = [NSString stringWithFormat:@"%lu", (unsigned long)total];
+        NSUInteger digits = [cntStr length];
+        if (digits < 2) digits = 2;
+        NSUInteger lineNo = 1;
+        for (NSString *line in lines) {
+            NSString *numStr = [NSString stringWithFormat:@"%lu", (unsigned long)lineNo++];
+            NSMutableString *ln = [NSMutableString string];
+            for (NSUInteger p = [numStr length]; p < digits; p++) [ln appendString:@" "];
+            [ln appendString:numStr];
+            [ln appendString:@"  "];
+            AppendAttrString(out, ln, mono, gutter, codeBG, 0, 0);
+            AppendHighlightedCodeLine(out, line, mono, codeFG, codeBG);
+            AppendAttrString(out, @"\n", mono, codeFG, codeBG, 0, 0);
+        }
+    }
+
+    if (out.length == 0) return nil;
+
+    // 行高锁死 rowHeight：与 ChatMessageCell 的 kScrollCardRowH 完全一致，
+    // 渲染出的每行高度 = 高度测量用的每行高度（三处同源，不会跳变）。
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.minimumLineHeight = rh;
+    ps.maximumLineHeight = rh;
+    ps.lineBreakMode = NSLineBreakByClipping;
+    [out addAttribute:NSParagraphStyleAttributeName value:ps range:NSMakeRange(0, out.length)];
+    [ps release];
+
+    // 去掉末尾换行，否则 UILabel 会多算出一行空行。
+    if ([[out string] hasSuffix:@"\n"]) {
+        [out deleteCharactersInRange:NSMakeRange(out.length - 1, 1)];
+    }
+    return out;
 }
 
 @end

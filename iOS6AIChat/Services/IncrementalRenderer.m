@@ -383,9 +383,12 @@ static NSCache *gIRStateCache = nil;
             st->_stableAttr = [stableOnlySnapshot retain];  // 只存前缀，不含尾部（st +1）
             [oldStable release];
             st->_stableCharCount = newStableLen;
-            NSAttributedString *oldAttr = st->_attr;
-            st->_attr = [result copy];  // _attr 存完整结果（含尾部）供同内容命中
-            [oldAttr release];
+            // v261211（反馈 2026.12.10 22:55「稍长回复卡死」）：删掉
+            //   st->_attr = [result copy];
+            // _attr 在增量路径里只写不读，却是「每 chunk 整串深拷贝」——
+            // 长回复 O(n²) 的拷贝量（n 到几十 KB 时每 chunk 几毫秒 × 数百
+            // chunk），是老设备主线程卡死的直接来源。首帧/完成态建立的
+            // _attr 也无任何读取方，不再维护。
         }
     }
     [stableOnlySnapshot release];  // 平衡 line 263 的 copy（st 接收时已额外 retain）
