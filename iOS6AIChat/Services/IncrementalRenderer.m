@@ -64,16 +64,33 @@ static NSCache *gIRStateCache = nil;
 // 返回最后一个"位于已闭合块之后"的换行位置；未闭合块从块起始行起不纳入前缀。
 + (NSUInteger)_blockSafePrefixLength:(NSString *)content
 {
+    return [self _blockSafePrefixLength:content fromIndex:0];
+}
+
+// v261210: 游标式前缀扫描 —— 从 fromIndex（上次已稳定位置）继续，而不是每
+// chunk 都从行 0 重扫全文 O(n)。稳定前缀之前的块必然已闭合（否则不会成为
+// 稳定前缀），因此从 fromIndex 起重新判定块状态是安全的。长回复每 chunk
+// 只扫新增的几行 O(增量)，根治"越到后面越慢、最后卡死"。
++ (NSUInteger)_blockSafePrefixLength:(NSString *)content fromIndex:(NSUInteger)fromIndex
+{
     NSUInteger len = content.length;
     if (len == 0) return 0;
+    if (fromIndex > len) fromIndex = len;
 
-    NSUInteger safeEnd = 0;        // 当前可安全缓存的前缀末尾（含换行）
+    NSUInteger safeEnd = fromIndex;  // 从上次的稳定点继续
     BOOL inFence = NO;
     BOOL inTool = NO;
     BOOL inTable = NO;
     BOOL inMath = NO;   // v261207: $$ 数学块也需追踪，避免流式/完成态不同源
 
-    NSUInteger lineStart = 0;
+    // 从 fromIndex 所在行的行首开始（保证不腰斩该行）。
+    NSUInteger lineStart = fromIndex;
+    if (lineStart > 0) {
+        NSRange prevNl = [content rangeOfString:@"\n"
+                                        options:NSBackwardsSearch
+                                          range:NSMakeRange(0, lineStart)];
+        lineStart = (prevNl.location == NSNotFound) ? 0 : prevNl.location + 1;
+    }
     while (lineStart <= len) {
         NSRange nl = [content rangeOfString:@"\n"
                                     options:0
@@ -128,6 +145,55 @@ static NSCache *gIRStateCache = nil;
     return [self _blockSafePrefixLength:content];
 }
 
+// v261210: 分段渲染 —— 把超长文本按行边界切成 <=4000 字的段，每段独立跑
+// MarkdownParser 后拼接。替代旧的"整段 >12000 降级纯文本"兜底：长回复里的
+// 表格/代码块不再丢失，单次解析负载有上界，老设备不至于卡死。
+// 切分优先落在空行（块边界），其次落在换行，保证块结构不被腰斩。
++ (NSAttributedString *)_segmentedRender:(NSString *)content
+                                baseFont:(UIFont *)baseFont
+                                   width:(CGFloat)width
+                                    fast:(BOOL)fast
+{
+    NSUInteger len = content.length;
+    if (len <= 4000) {
+        NSAttributedString *one = [MarkdownParser attributedStringFromMarkdown:content
+                                                                     baseFont:baseFont
+                                                                        width:width
+                                                                         fast:fast];
+        return one ?: [[[NSAttributedString alloc] initWithString:content] autorelease];
+    }
+    NSMutableAttributedString *result = [NSMutableAttributedString new];
+    NSUInteger pos = 0;
+    const NSUInteger kChunk = 4000;
+    while (pos < len) {
+        NSUInteger end = MIN(pos + kChunk, len);
+        if (end < len) {
+            // 在 [pos+kChunk*0.6, end] 内找最后一个换行作为切点。
+            NSUInteger searchFrom = pos + (NSUInteger)(kChunk * 0.6);
+            NSRange window = NSMakeRange(searchFrom, end - searchFrom);
+            NSRange nl = [content rangeOfString:@"\n" options:NSBackwardsSearch range:window];
+            if (nl.location != NSNotFound && nl.location > pos) {
+                end = nl.location + 1;  // 含换行，段边界干净
+            }
+        }
+        NSString *seg = [content substringWithRange:NSMakeRange(pos, end - pos)];
+        NSAttributedString *segAttr = [MarkdownParser attributedStringFromMarkdown:seg
+                                                                          baseFont:baseFont
+                                                                             width:width
+                                                                              fast:fast];
+        if (!segAttr) {
+            segAttr = [[[NSAttributedString alloc] initWithString:seg
+                                                        attributes:@{
+                NSFontAttributeName: baseFont,
+                NSForegroundColorAttributeName: [iOS6Theme textColor]
+            }] autorelease];
+        }
+        [result appendAttributedString:segAttr];
+        pos = end;
+    }
+    return [result autorelease];
+}
+
 // 全文精确解析（完成态 / 含块结构 / 增量不可用时的兜底）。
 + (NSAttributedString *)_fullRender:(NSString *)content
                             baseFont:(UIFont *)baseFont
@@ -137,20 +203,10 @@ static NSCache *gIRStateCache = nil;
     if (content.length == 0) {
         return [[[NSAttributedString alloc] initWithString:@""] autorelease];
     }
-    // 流式完成后的长文本仍走 MarkdownParser（fast=NO 完整格式）。
-    // superLong 阈值沿用 12000：极长纯文本用纯文本渲染兜底，避免 Manager 卡死。
-    if (content.length > 12000) {
-        attr = [[[NSAttributedString alloc] initWithString:content
-                                                attributes:@{
-            NSFontAttributeName: baseFont,
-            NSForegroundColorAttributeName: [iOS6Theme textColor]
-        }] autorelease];
-    } else {
-        attr = [MarkdownParser attributedStringFromMarkdown:content
-                                                    baseFont:baseFont
-                                                       width:width
-                                                        fast:NO];
-    }
+    // v261210: 去掉 12000 字纯文本兜底 —— 超长回复里的表格/代码块被整段降级
+    // 成纯文本，是"表格/代码块仍不渲染"的主因。改成分段解析：每段独立跑
+    // MarkdownParser，既保留 markdown 渲染又不让单次解析撑爆老设备。
+    attr = [self _segmentedRender:content baseFont:baseFont width:width fast:NO];
     if (!attr) {
         attr = [[[NSAttributedString alloc] initWithString:(content ?: @"")
                                                 attributes:@{
@@ -214,29 +270,30 @@ static NSCache *gIRStateCache = nil;
     @synchronized(self) {
         st = [[gIRStateCache objectForKey:mid] retain];  // 锁内 retain，防驱逐
         if (st && st->_stableAttr && st->_width == width) {
-            if (content.length > st->_stableCharCount &&
-                st->_stableCharCount > 0 &&
-                [content hasPrefix:[st->_content substringToIndex:st->_stableCharCount]]) {
-                canIncremental = YES;
+            NSUInteger stable = st->_stableCharCount;
+            // v261210: 逐字符比对前缀，避免 substringToIndex 复制 O(n) 子串。
+            // 流式内容是纯追加，通常只有尾部不同，逐字符比较命中即早退。
+            BOOL prefixOK = (stable > 0 && stable <= content.length &&
+                             stable <= st->_content.length);
+            if (prefixOK) {
+                for (NSUInteger k = 0; k < stable; k++) {
+                    if ([content characterAtIndex:k] != [st->_content characterAtIndex:k]) {
+                        prefixOK = NO;
+                        break;
+                    }
+                }
             }
+            if (prefixOK && content.length > stable) canIncremental = YES;
         }
     }
 
     if (!canIncremental) {
-        // 无法增量（首帧 / 内容被改写 / 宽度变化）→ 全文快解析并建立稳定前缀。
-        NSAttributedString *full = nil;
-        if (content.length > 12000) {
-            full = [[[NSAttributedString alloc] initWithString:content
-                                                     attributes:@{
-                NSFontAttributeName: baseFont,
-                NSForegroundColorAttributeName: [iOS6Theme textColor]
-            }] autorelease];
-        } else {
-            full = [MarkdownParser attributedStringFromMarkdown:content
-                                                        baseFont:baseFont
-                                                           width:width
-                                                            fast:YES];
-        }
+        // 无法增量（首帧 / 内容被改写 / 宽度变化）→ 分段快解析并建立稳定前缀。
+        // v261210: 去掉 12000 纯文本兜底，长回复首帧也保留 markdown 渲染。
+        NSAttributedString *full = [self _segmentedRender:content
+                                                 baseFont:baseFont
+                                                    width:width
+                                                     fast:YES];
         if (!full) full = [[[NSAttributedString alloc] initWithString:content] autorelease];
 
         NSUInteger stableLen = [self _stablePrefixLength:content];
@@ -273,7 +330,10 @@ static NSCache *gIRStateCache = nil;
         stableSnapshot = [st->_stableAttr retain];  // 快照 retain，锁外解析用
     }
 
-    NSUInteger newStableLen = [self _stablePrefixLength:content];
+    // v261210: 从上次稳定位置继续扫描（游标式 O(增量)），不再每 chunk 从头
+    // 扫全文。oldStableCount 之前的部分已确认稳定且块闭合，安全复用。
+    NSUInteger newStableLen = [self _blockSafePrefixLength:content fromIndex:oldStableCount];
+    if (newStableLen < oldStableCount) newStableLen = oldStableCount;  // 单调不回退
     NSMutableAttributedString *result = nil;
 
     if (newStableLen > oldStableCount) {

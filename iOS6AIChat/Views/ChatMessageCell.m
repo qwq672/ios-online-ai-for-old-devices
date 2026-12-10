@@ -350,23 +350,18 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     if (cached) return cached;
     UIFont *base = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
     NSAttributedString *attr = nil;
-    // v261205: 阈值与 IncrementalRenderer 的 12000 统一 —— 旧值 10000 会让
-    // 10001-12000 字消息流式是彩色富文本、完成瞬间突变纯文本（用户 zero-tolerance
-    // 的"全是白色分不清"）。两边必须同值，完成态不降级。
-    if (content.length > 12000) {
+    // v261210: 去掉 12000 字纯文本兜底 —— 超长回复里的表格/代码块整段降级是
+    // "完成态表格/代码块不渲染"主因。改走 IncrementalRenderer 的分段渲染，
+    // 长文本按行边界切段各自跑 MarkdownParser，保留渲染且单次负载有上界。
+    attr = [IncrementalRenderer renderedAttributedStringForContent:content
+                                                         messageID:message.messageID
+                                                          baseFont:base
+                                                             width:width
+                                                         streaming:NO];
+    if (!attr) {
         attr = [[[NSAttributedString alloc] initWithString:content
                                                 attributes:@{NSFontAttributeName: base,
                                                               NSForegroundColorAttributeName: [iOS6Theme textColor]}] autorelease];
-    } else {
-        attr = [MarkdownParser attributedStringFromMarkdown:content
-                                                    baseFont:base
-                                                       width:width
-                                                        fast:NO];
-        if (!attr) {
-            attr = [[[NSAttributedString alloc] initWithString:content
-                                                    attributes:@{NSFontAttributeName: base,
-                                                                  NSForegroundColorAttributeName: [iOS6Theme textColor]}] autorelease];
-        }
     }
     if (attr) {
         [gRenderedAttrCache setObject:attr forKey:cacheKey
@@ -925,6 +920,86 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
 // 建成独立可横滑 UIScrollView（内容不折行、横向滑动看全），其余区间做文字段。
 // 与 THINK 路径互斥：只在"含 ScrollCard 属性且不含 THINK 标记"时调用。
 // 高度同源：卡片高度存入 sec[@"height"]，布局端与 heightForMessage 都用同一算法。
+// v261210: 从 ScrollCard 属性字典构建一个横滑 section 并加入 _inlineSections。
+// 抽成独立方法，供纯 ScrollCard 路径与 THINK+ScrollCard 混合路径共用，
+// 消除"两者互斥时表格/代码块内容消失"的根因。
+- (void)_addScrollSectionForCard:(NSDictionary *)card
+                        monoFont:(UIFont *)mono
+                      availWidth:(CGFloat)availTextWidth
+{
+    if (!card) return;
+    NSString *type = [card objectForKey:@"type"];
+    NSArray *lines = [card objectForKey:@"lines"];
+    NSArray *safeLines = [lines isKindOfClass:[NSArray class]] ? lines : [NSArray array];
+
+    NSMutableString *body = [NSMutableString string];
+    if ([type isEqualToString:@"T"]) {
+        NSUInteger maxCols = 0;
+        for (NSString *ln in safeLines) {
+            NSUInteger cols = 0;
+            for (NSUInteger k = 0; k < [ln length]; k++) {
+                unichar ch = [ln characterAtIndex:k];
+                cols += (ch > 0x7F) ? 2 : 1;
+            }
+            if (cols > maxCols) maxCols = cols;
+        }
+        for (NSString *ln in safeLines) {
+            NSUInteger cols = 0;
+            for (NSUInteger k = 0; k < [ln length]; k++) {
+                unichar ch = [ln characterAtIndex:k];
+                cols += (ch > 0x7F) ? 2 : 1;
+            }
+            [body appendString:ln];
+            for (NSUInteger p = cols; p < maxCols; p++) [body appendString:@" "];
+            [body appendString:@"\n"];
+        }
+    } else {
+        for (NSString *ln in safeLines) {
+            [body appendString:ln];
+            [body appendString:@"\n"];
+        }
+    }
+    if (body.length == 0) return;
+
+    CGFloat maxW = 0;
+    NSArray *bodyLines = [body componentsSeparatedByString:@"\n"];
+    for (NSString *ln in bodyLines) {
+        CGFloat w = [ln sizeWithFont:mono].width;
+        if (w > maxW) maxW = w;
+    }
+    NSUInteger rowCount = [bodyLines count];
+    if (rowCount > 0 && [[bodyLines lastObject] length] == 0) rowCount--;
+    if (rowCount < 1) rowCount = 1;
+    CGFloat cardH = rowCount * kScrollCardRowH + kScrollCardPad * 2;
+
+    NSString *show = [body stringByTrimmingCharactersInSet:
+                      [NSCharacterSet newlineCharacterSet]];
+    UIScrollView *scroll = [[[UIScrollView alloc] initWithFrame:CGRectZero] autorelease];
+    scroll.showsHorizontalScrollIndicator = NO;
+    scroll.bounces = YES;
+    scroll.backgroundColor = [iOS6Theme codeTerminalBgColor];
+    scroll.layer.cornerRadius = 6.0f;
+    scroll.clipsToBounds = YES;
+    UILabel *content = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+    content.text = show;
+    content.font = mono;
+    content.textColor = [iOS6Theme codeTerminalTextColor];
+    content.backgroundColor = [UIColor clearColor];
+    content.numberOfLines = 0;
+    content.lineBreakMode = NSLineBreakByClipping;
+    content.frame = CGRectMake(kScrollCardPad, 0, maxW + kScrollCardPad * 2, cardH);
+    [scroll addSubview:content];
+    scroll.contentSize = CGSizeMake(maxW + kScrollCardPad * 2, cardH);
+    [_sectionsContainer addSubview:scroll];
+
+    NSMutableDictionary *sec = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+        @"scroll", @"type",
+        scroll, @"view",
+        [NSNumber numberWithFloat:cardH], @"height",
+        nil];
+    [_inlineSections addObject:sec];
+}
+
 - (void)_parseScrollCardSections:(NSAttributedString *)rendered
                          message:(Message *)message
                       availWidth:(CGFloat)availTextWidth
@@ -957,80 +1032,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
             NSRange eff;
             [attr attribute:kScrollCardAttr atIndex:pos effectiveRange:&eff];
             runEnd = NSMaxRange(eff);
-            NSDictionary *card = cardAtPos;
-            NSString *type = [card objectForKey:@"type"];
-            NSArray *lines = [card objectForKey:@"lines"];
-            NSArray *safeLines = [lines isKindOfClass:[NSArray class]] ? lines : [NSArray array];
-
-            // 组装不折行内容串（表格等宽 + 列间空格；代码原样保留缩进）。
-            NSMutableString *body = [NSMutableString string];
-            if ([type isEqualToString:@"T"]) {
-                NSUInteger maxCols = 0;
-                for (NSString *ln in safeLines) {
-                    NSUInteger cols = 0;
-                    for (NSUInteger k = 0; k < [ln length]; k++) {
-                        unichar ch = [ln characterAtIndex:k];
-                        cols += (ch > 0x7F) ? 2 : 1;
-                    }
-                    if (cols > maxCols) maxCols = cols;
-                }
-                for (NSString *ln in safeLines) {
-                    NSUInteger cols = 0;
-                    for (NSUInteger k = 0; k < [ln length]; k++) {
-                        unichar ch = [ln characterAtIndex:k];
-                        cols += (ch > 0x7F) ? 2 : 1;
-                    }
-                    [body appendString:ln];
-                    for (NSUInteger p = cols; p < maxCols; p++) [body appendString:@" "];
-                    [body appendString:@"\n"];
-                }
-            } else {
-                for (NSString *ln in safeLines) {
-                    [body appendString:ln];
-                    [body appendString:@"\n"];
-                }
-            }
-            if (body.length == 0) { pos = runEnd; continue; }
-
-            // 内容自然宽（不折行）——按最长行算。
-            CGFloat maxW = 0;
-            NSArray *bodyLines = [body componentsSeparatedByString:@"\n"];
-            for (NSString *ln in bodyLines) {
-                CGFloat w = [ln sizeWithFont:mono].width;
-                if (w > maxW) maxW = w;
-            }
-            NSUInteger rowCount = [bodyLines count];
-            if (rowCount > 0 && [[bodyLines lastObject] length] == 0) rowCount--;  // 末尾 \n
-            if (rowCount < 1) rowCount = 1;
-            CGFloat cardH = rowCount * kScrollCardRowH + kScrollCardPad * 2;
-
-            // 横滑视图：视口宽 = 可用宽，内容宽 = 自然宽 + 边距。
-            NSString *show = [body stringByTrimmingCharactersInSet:
-                              [NSCharacterSet newlineCharacterSet]];
-            UIScrollView *scroll = [[[UIScrollView alloc] initWithFrame:CGRectZero] autorelease];
-            scroll.showsHorizontalScrollIndicator = NO;
-            scroll.bounces = YES;
-            scroll.backgroundColor = [iOS6Theme codeTerminalBgColor];
-            scroll.layer.cornerRadius = 6.0f;
-            scroll.clipsToBounds = YES;
-            UILabel *content = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
-            content.text = show;
-            content.font = mono;
-            content.textColor = [iOS6Theme codeTerminalTextColor];
-            content.backgroundColor = [UIColor clearColor];
-            content.numberOfLines = 0;
-            content.lineBreakMode = NSLineBreakByClipping;
-            content.frame = CGRectMake(kScrollCardPad, 0, maxW + kScrollCardPad * 2, cardH);
-            [scroll addSubview:content];
-            scroll.contentSize = CGSizeMake(maxW + kScrollCardPad * 2, cardH);
-            [_sectionsContainer addSubview:scroll];
-
-            NSMutableDictionary *sec = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-                @"scroll", @"type",
-                scroll, @"view",
-                [NSNumber numberWithFloat:cardH], @"height",
-                nil];
-            [_inlineSections addObject:sec];
+            [self _addScrollSectionForCard:cardAtPos monoFont:mono availWidth:availTextWidth];
             pos = runEnd;
         } else {
             // 普通文字段：收集到下一个卡片起点。
@@ -1104,39 +1106,63 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     void (^addTextSection)(NSRange) = ^(NSRange segRange) {
         if (segRange.location == NSNotFound || segRange.length == 0) return;
         if (NSMaxRange(segRange) > [content length]) return;
-        NSString *textSeg = [content substringWithRange:segRange];
-        UILabel *textLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        textLabel.numberOfLines = 0;
-        textLabel.font = baseFont;
-        textLabel.textColor = [iOS6Theme textColor];
-        textLabel.backgroundColor = [UIColor clearColor];
-        NSAttributedString *renderedText = nil;
+        // v261210: 混合块修复 —— 普通文字段里可能夹着 ScrollCard 占位符
+        // （思考块 + 表格/代码块共存时旧代码把卡片丢了）。按 ScrollCard 属性
+        // 把本段切成 [文字 | 横滑卡片 | 文字]，卡片复用统一构建方法。
+        NSAttributedString *segRendered = nil;
         if (rendered && NSMaxRange(segRange) <= [rendered length]) {
-            // 保留原属性（工具旁白灰色斜体 + 正文富文本），且不重复解析
-            renderedText = [rendered attributedSubstringFromRange:segRange];
+            segRendered = [rendered attributedSubstringFromRange:segRange];
         }
-        if (!renderedText || [renderedText length] == 0) {
-            // fallback：流式用 plain text（快速），完成态用 MarkdownParser
-            if (fast) {
-                renderedText = [[[NSAttributedString alloc] initWithString:textSeg
-                    attributes:@{NSFontAttributeName: baseFont,
-                                 NSForegroundColorAttributeName: [iOS6Theme textColor]}] autorelease];
-            } else {
-                renderedText = [MarkdownParser attributedStringFromMarkdown:textSeg
-                                                                   baseFont:baseFont
-                                                                      width:textWidth];
+        NSUInteger segLen = [segRendered length];
+        NSUInteger subPos = 0;
+        while (subPos < segLen) {
+            id cardVal = segLen > 0
+                ? [segRendered attribute:kScrollCardAttr atIndex:subPos effectiveRange:NULL]
+                : nil;
+            if (cardVal) {
+                NSRange eff;
+                [segRendered attribute:kScrollCardAttr atIndex:subPos effectiveRange:&eff];
+                [self _addScrollSectionForCard:cardVal
+                                      monoFont:[UIFont fontWithName:@"Courier"
+                                                  size:[iOS6Theme fontPointSizeForBase:12]] ?: baseFont
+                                    availWidth:textWidth];
+                subPos = NSMaxRange(eff);
+                continue;
             }
+            // 收集到下一个卡片起点之间的纯文字。
+            NSUInteger next = subPos;
+            while (next < segLen) {
+                if ([segRendered attribute:kScrollCardAttr atIndex:next effectiveRange:NULL]) break;
+                next++;
+            }
+            NSRange textRange = NSMakeRange(subPos, next - subPos);
+            if (textRange.length > 0) {
+                NSAttributedString *textAttr = [segRendered attributedSubstringFromRange:textRange];
+                NSString *textSeg = [content substringWithRange:
+                                     NSMakeRange(segRange.location + subPos, textRange.length)];
+                UILabel *textLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+                textLabel.numberOfLines = 0;
+                textLabel.font = baseFont;
+                textLabel.textColor = [iOS6Theme textColor];
+                textLabel.backgroundColor = [UIColor clearColor];
+                NSAttributedString *shown = (textAttr && textAttr.length > 0)
+                    ? textAttr
+                    : [MarkdownParser attributedStringFromMarkdown:textSeg
+                                                          baseFont:baseFont
+                                                             width:textWidth];
+                textLabel.attributedText = shown;
+                textLabel.lineBreakMode = NSLineBreakByWordWrapping;
+                [_sectionsContainer addSubview:textLabel];
+                NSMutableDictionary *textSec = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                    @"text", @"type",
+                    textSeg, @"content",
+                    textLabel, @"label",
+                    nil];
+                [_inlineSections addObject:textSec];
+                [textLabel release];
+            }
+            subPos = next;
         }
-        textLabel.attributedText = renderedText;
-        textLabel.lineBreakMode = NSLineBreakByWordWrapping;
-        [_sectionsContainer addSubview:textLabel];
-        NSMutableDictionary *textSec = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-            @"text", @"type",
-            textSeg, @"content",
-            textLabel, @"label",
-            nil];
-        [_inlineSections addObject:textSec];
-        [textLabel release];
     };
 
     while (searchStart < [content length]) {
@@ -1481,10 +1507,21 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
             scanPos = NSMaxRange(eff);
         }
     }
-    // 横滑卡片与思考卡片互斥：含 ScrollCard 且无 THINK 标记时走横滑穿插布局。
+    // v261210: ScrollCard 与 THINK 不再互斥 —— 两者都是往 _inlineSections
+    // 建卡片，可共存。旧门控 `hasScrollCard && !hasInlineThinking` 在"思考块
+    // + 表格/代码块"同时出现时跳过横滑解析，而卡片占位符是透明 \n → 表格
+    // 内容整块消失（用户报"表格/代码块仍不渲染"）。新策略：
+    //   · 有 ScrollCard 无闭合思考 → 纯横滑解析（快路径，行为不变）
+    //   · 有 ScrollCard 且有闭合思考 → 走 THINK 解析，其 addTextSection
+    //     已能识别 ScrollCard 属性并建卡片（见上方 v261210 改动）
+    //   · 有 ScrollCard 无闭合思考（完成态罕见）→ 纯横滑解析兜底
+    // 仅有 ScrollCard、无 THINK → 纯横滑解析（快路径）。
+    // ScrollCard + 闭合 THINK → 落到下方 THINK 解析，其 addTextSection
+    // 已能识别 ScrollCard 并建卡片（两种卡片共存，内容不再消失）。
     if (hasScrollCard && !hasInlineThinking && !message.isUser) {
         [self _parseScrollCardSections:_renderedAttr message:message availWidth:textWidth];
         _thinkingBlock.hidden = YES;
+        _sectionsContainer.hidden = NO;
         return;
     }
     // v261129-2: 卡片门控不再依赖 isStreaming。

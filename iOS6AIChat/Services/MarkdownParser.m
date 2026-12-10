@@ -178,9 +178,7 @@ static const MDMathCmd kMDMathCmds[] = {
     {@"sum", @"∑"}, {@"prod", @"∏"}, {@"int", @"∫"},
     {@"in", @"∈"}, {@"cup", @"∪"}, {@"cap", @"∩"}, {@"neg", @"¬"},
     {@"le", @"≤"}, {@"ge", @"≥"}, {@"ne", @"≠"},
-    // v261209 (反馈 22:31 "部分符号仍然未渲染")：补齐一批高频关系/运算符号。
-    // 都是 Unicode 基本多文种平面的常见字形，iOS 5/6 Helvetica 稳定渲染；
-    // 纯表项追加，不改变精确匹配机制 —— 渲染/高度/缓存三处同源不受影响。
+    // v261210 + b87(261209) 合并：补齐用户反馈"仍未支持"的常用符号（去重）
     {@"equiv", @"≡"}, {@"cong", @"≅"}, {@"sim", @"∼"}, {@"simeq", @"≃"},
     {@"propto", @"∝"}, {@"ll", @"≪"}, {@"gg", @"≫"},
     {@"oplus", @"⊕"}, {@"otimes", @"⊗"}, {@"odot", @"⊙"}, {@"circ", @"∘"},
@@ -190,7 +188,15 @@ static const MDMathCmd kMDMathCmds[] = {
     {@"uparrow", @"↑"}, {@"downarrow", @"↓"},
     {@"Uparrow", @"⇑"}, {@"Downarrow", @"⇓"},
     {@"updownarrow", @"↕"}, {@"nearrow", @"↗"}, {@"searrow", @"↘"},
-    {@"angle", @"∠"}, {@"triangle", @"△"}, {@"perp", @"⊥"}, {@"parallel", @"∥"},
+    {@"langle", @"⟨"}, {@"rangle", @"⟩"},
+    {@"lceil", @"⌈"}, {@"rceil", @"⌉"},
+    {@"lfloor", @"⌊"}, {@"rfloor", @"⌋"},
+    {@"hat", @"ˆ"}, {@"bar", @"¯"},
+    {@"angle", @"∠"}, {@"triangle", @"△"},
+    {@"perp", @"⊥"}, {@"parallel", @"∥"}, {@"mid", @"∣"},
+    {@"hbar", @"ℏ"}, {@"ell", @"ℓ"},
+    {@"Re", @"ℜ"}, {@"Im", @"ℑ"}, {@"aleph", @"ℵ"},
+    {@"degree", @"°"}, {@"prime", @"′"},
     // 希腊字母
     {@"alpha", @"α"}, {@"beta", @"β"}, {@"gamma", @"γ"}, {@"delta", @"δ"},
     {@"epsilon", @"ε"}, {@"varepsilon", @"ε"}, {@"zeta", @"ζ"},
@@ -211,6 +217,36 @@ static const MDMathCmd kMDMathCmds[] = {
 };
 
 static NSString *_MDMathToUnicode(NSString *src, BOOL full);
+
+// v261210: 单数字分数 → Unicode 预组合分数字形（真正的上下分数，单一字形，
+// 衬线体覆盖），解决"最基本的分数没渲染"——旧实现一律输出 (a)/(b) 斜杠近似。
+// 非单数字/无对应字形则返回 nil，由调用方退化到分数斜杠 ⁄ 形式。
+static NSString *_MDFractionGlyph(NSString *a, NSString *b)
+{
+    if (a.length != 1 || b.length != 1) return nil;
+    unichar ca = [a characterAtIndex:0], cb = [b characterAtIndex:0];
+    if (ca < '0' || ca > '9' || cb < '0' || cb > '9') return nil;
+    int x = ca - '0', y = cb - '0';
+    if (x == 1 && y == 2) return @"½";
+    if (x == 1 && y == 3) return @"⅓";
+    if (x == 2 && y == 3) return @"⅔";
+    if (x == 1 && y == 4) return @"¼";
+    if (x == 3 && y == 4) return @"¾";
+    if (x == 1 && y == 5) return @"⅕";
+    if (x == 2 && y == 5) return @"⅖";
+    if (x == 3 && y == 5) return @"⅗";
+    if (x == 4 && y == 5) return @"⅘";
+    if (x == 1 && y == 6) return @"⅙";
+    if (x == 5 && y == 6) return @"⅚";
+    if (x == 1 && y == 7) return @"⅐";
+    if (x == 1 && y == 8) return @"⅛";
+    if (x == 3 && y == 8) return @"⅜";
+    if (x == 5 && y == 8) return @"⅝";
+    if (x == 7 && y == 8) return @"⅞";
+    if (x == 1 && y == 9) return @"⅑";
+    if (x == 1 && y == 10) return @"⅒";
+    return nil;
+}
 
 static NSString *_MDMapScript(NSString *a, BOOL superScript)
 {
@@ -313,11 +349,27 @@ static NSString *_MDMathToUnicode(NSString *src, BOOL full)
                 if ([name isEqualToString:kMDMathCmds[k].name]) { cmd = &kMDMathCmds[k]; break; }
             }
             // 结构命令：\frac / \tfrac / \dfrac
+            // v261210: 真分数渲染 —— 单数字走 Unicode 预组合字形（½ ⅓ ¼…），
+            // 其余走分数斜杠 ⁄(U+2044)。仍是纯字符串，渲染/高度同源、零跳变。
             if ([name isEqualToString:@"frac"] || [name isEqualToString:@"tfrac"] ||
                 [name isEqualToString:@"dfrac"]) {
                 NSString *a = _MDReadArg(src, &i);
                 NSString *b = _MDReadArg(src, &i);
-                [r appendFormat:@"(%@)/(%@)",
+                NSString *da = _MDMathToUnicode(a, YES);
+                NSString *db = _MDMathToUnicode(b, YES);
+                NSString *glyph = _MDFractionGlyph(da, db);
+                if (glyph) {
+                    [r appendString:glyph];
+                } else {
+                    [r appendFormat:@"%@\u2044%@", da, db];
+                }
+                continue;
+            }
+            // v261210: \binom{n}{k} → C(n,k)，避免原样输出未渲染。
+            if ([name isEqualToString:@"binom"]) {
+                NSString *a = _MDReadArg(src, &i);
+                NSString *b = _MDReadArg(src, &i);
+                [r appendFormat:@"C(%@,%@)",
                     _MDMathToUnicode(a, YES), _MDMathToUnicode(b, YES)];
                 continue;
             }
@@ -431,6 +483,59 @@ static NSString *_MDMathDisplay(NSString *src)
     // 统一改走 _MDMathToUnicode：完整命令名精确匹配 + 上下标 + 结构命令，
     // 并清理上游已损坏的 ≤ft。仍是纯字符串变换，渲染/高度同源。
     return _MDMathToUnicode(src, YES);
+}
+
+// v261210: 表格单元格内的 markdown 内联标记清洗 —— 旧实现把单元格原文直接
+// 用等宽字体输出，**粗体** / `代码` / $公式$ 全是字面量（用户报"表格内
+// markdown 不渲染"）。这里做纯字符串变换：剥掉 ** * __ _ ` 包裹符、把
+// $...$ 走数学 Unicode 显示串，返回的仍是单行纯文本，列宽计算与渲染同源、
+// 不增行、流式到完成零跳变。
+static NSString *_MDCleanCellMarkup(NSString *cell)
+{
+    if (!cell || cell.length == 0) return cell ?: @"";
+    NSMutableString *r = [NSMutableString stringWithCapacity:cell.length];
+    NSUInteger i = 0, len = cell.length;
+    while (i < len) {
+        unichar c = [cell characterAtIndex:i];
+        // 行内公式 $...$ → 数学显示串
+        if (c == '$' && i + 1 < len) {
+            NSRange close = [cell rangeOfString:@"$"
+                                        options:0
+                                          range:NSMakeRange(i + 1, len - i - 1)];
+            if (close.location != NSNotFound && close.location > i + 1) {
+                NSString *expr = [cell substringWithRange:
+                                  NSMakeRange(i + 1, close.location - i - 1)];
+                [r appendString:_MDMathDisplay(expr)];
+                i = close.location + 1;
+                continue;
+            }
+        }
+        // 成对包裹符 ** / __ / ` / * / _ → 只取内容
+        BOOL handled = NO;
+        NSString *delim = nil;
+        if (i + 1 < len && c == '*' && [cell characterAtIndex:i + 1] == '*') delim = @"**";
+        else if (i + 1 < len && c == '_' && [cell characterAtIndex:i + 1] == '_') delim = @"__";
+        else if (c == '`') delim = @"`";
+        else if (c == '*') delim = @"*";
+        else if (c == '_') delim = @"_";
+        if (delim) {
+            NSUInteger d = delim.length;
+            NSRange close = [cell rangeOfString:delim
+                                        options:0
+                                          range:NSMakeRange(i + d, len - i - d)];
+            if (close.location != NSNotFound && close.location > i + d) {
+                NSString *content = [cell substringWithRange:
+                                     NSMakeRange(i + d, close.location - i - d)];
+                [r appendString:content];
+                i = close.location + d;
+                handled = YES;
+            }
+        }
+        if (handled) continue;
+        [r appendFormat:@"%C", c];
+        i++;
+    }
+    return r;
 }
 
 // 数学衬线字体：Times New Roman（数学排版正统选择），缺字回退 Georgia→baseFont。
@@ -1839,8 +1944,13 @@ static NSArray *_MDTableWrapCell(NSString *s, NSUInteger cols)
           emitScroll:(BOOL)emitScroll
 {
     // v261208-UI: 完成态 —— 输出横滑卡片属性（原始表格行，列多也不散架）。
+    // v261210: 先清洗单元格内的 markdown 内联标记，横滑卡片里也显示渲染后文本。
     if (emitScroll) {
-        AppendScrollMarker(out, @"T", rows, baseFont);
+        NSMutableArray *cleanRows = [NSMutableArray arrayWithCapacity:[rows count]];
+        for (NSString *row in rows) {
+            [cleanRows addObject:_MDCleanCellMarkup(row) ?: row];
+        }
+        AppendScrollMarker(out, @"T", cleanRows, baseFont);
         return;
     }
     // v261206-FIX (笔记13.28)：表格列错位的三个根因一次修掉——
@@ -1860,7 +1970,9 @@ static NSArray *_MDTableWrapCell(NSString *s, NSUInteger cols)
         NSArray *cells = [body componentsSeparatedByString:@"|"];
         NSMutableArray *trimmed = [NSMutableArray arrayWithCapacity:[cells count]];
         for (NSString *c in cells) {
-            [trimmed addObject:[c stringByTrimmingCharactersInSet:
+            // v261210: 剥掉单元格内 markdown 内联标记，列宽计算与渲染同源。
+            NSString *clean = _MDCleanCellMarkup(c);
+            [trimmed addObject:[clean stringByTrimmingCharactersInSet:
                                 [NSCharacterSet whitespaceCharacterSet]]];
         }
         [table addObject:trimmed];
