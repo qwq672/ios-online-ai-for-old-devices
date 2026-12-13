@@ -1999,10 +1999,23 @@ didFailForConversationID:(NSString *)conversationID
     // not unlock a newer stream that happens to be running now.
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
     NSUInteger failedGeneration = svc.streamGeneration;
+    // v261213-b91 (MRC 野指针修复): 本工程 MRC，block 捕获的 ObjC 对象不会自动
+    // retain。didFail 可能从后台网络线程回调（NetworkService 连接失败路径），此时
+    // 走 dispatch_async 把 block 拷到堆，方法随即返回。conversationID 是 autoreleased
+    // 参数、svc/self 也无强引用保证 —— block 在主队列执行时它们可能已释放 →
+    // bad memory access (iOS5 实测崩溃)。显式 copy/retain 捕获对象，block 末尾释放。
+    NSString *cid = [conversationID copy];
+    NetworkService *svcRef = [svc retain];   // 即 self.networkService
+    ChatViewController *selfRef = [self retain];
     void (^unlockIfCurrent)(void) = ^{
-        if (svc.streamGeneration != failedGeneration ||
-            ![conversationID isEqualToString:self.conversation.conversationID]) return;
-        [self _forceUnlockComposer];
+        BOOL stillCurrent = (svcRef.streamGeneration == failedGeneration &&
+                             [cid isEqualToString:selfRef.conversation.conversationID]);
+        if (stillCurrent) {
+            [selfRef _forceUnlockComposer];
+        }
+        [cid release];
+        [svcRef release];
+        [selfRef release];
     };
     if ([NSThread isMainThread]) {
         unlockIfCurrent();

@@ -143,13 +143,32 @@
         return;
     }
 
-    // host 结束于: 第一个 "/" 或 ":" (port) 或字符串末尾
+    // v261213-b91: 重写 host/port/path 解析，修两个真 bug：
+    //  (1) 原 host 扫描只认 '/' 和 ':'，漏了 '?' —— query-only URL
+    //      (https://api.com?key=v) 会把 "api.com?key=v" 整个当 host → DNS 失败。
+    //  (2) IPv6 字面量 (https://[::1]:8080/path) 里的 ':' 会被当成 port 分隔符
+    //      → host 截成 "[" → 连接失败。IPv6 的 ':' 必须包在 [...] 内跳过。
     NSUInteger hostEnd = urlLen;
-    for (NSUInteger i = hostStart; i < urlLen; i++) {
-        unichar c = [urlStr characterAtIndex:i];
-        if (c == '/' || c == ':') {
-            hostEnd = i;
-            break;
+    BOOL isIPv6 = (hostStart < urlLen && [urlStr characterAtIndex:hostStart] == '[');
+    if (isIPv6) {
+        // IPv6: host 从 '[' 到 ']'（含括号，mbedtls_net_connect 需要 "[::1]" 形式
+        // 还是裸 "::1"？mbedtls 期望裸地址，这里取括号内内容）。
+        NSRange closeBracket = [urlStr rangeOfString:@"]"
+                                             options:0
+                                               range:NSMakeRange(hostStart + 1, urlLen - hostStart - 1)];
+        if (closeBracket.location == NSNotFound) {
+            [self _failWithError:@"bad IPv6 literal: no ]"];
+            return;
+        }
+        hostEnd = closeBracket.location + 1;  // 指向 ']' 之后
+    } else {
+        // 普通 host 结束于 '/'、':' (port) 或 '?' (query) 或字符串末尾
+        for (NSUInteger i = hostStart; i < urlLen; i++) {
+            unichar c = [urlStr characterAtIndex:i];
+            if (c == '/' || c == ':' || c == '?') {
+                hostEnd = i;
+                break;
+            }
         }
     }
     if (hostEnd <= hostStart) {
@@ -157,8 +176,16 @@
         return;
     }
     NSString *host = [urlStr substringWithRange:NSMakeRange(hostStart, hostEnd - hostStart)];
+    if (isIPv6) {
+        // 去掉两端 '[', ']'，mbedtls 期望裸 IPv6 地址
+        host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
+        if (host.length == 0) {
+            [self _failWithError:@"empty IPv6 literal"];
+            return;
+        }
+    }
 
-    // 解析 port（如果有）
+    // 解析 port（如果有）—— 紧跟 host 之后的 ':'（IPv6 是 ']' 之后）
     NSInteger port = 443;
     if (hostEnd < urlLen && [urlStr characterAtIndex:hostEnd] == ':') {
         NSUInteger portStart = hostEnd + 1;
@@ -175,21 +202,27 @@
         hostEnd = portEnd;
     }
 
-    // path + query
+    // path + query（从 hostEnd 到末尾，含 '?' 后的 query）
     NSString *path = @"/";
     if (hostEnd < urlLen) {
-        path = [urlStr substringFromIndex:hostEnd];
+        NSString *rest = [urlStr substringFromIndex:hostEnd];
+        // query-only URL (以 '?' 开头) 的请求目标应为 "/?key=v"，补前导 '/'
+        path = ([rest hasPrefix:@"?"] || [rest hasPrefix:@"#"])
+            ? [@"/" stringByAppendingString:rest] : rest;
         if (path.length == 0) path = @"/";
     }
 
     // 构造 HTTP 请求
     NSMutableString *httpReq = [NSMutableString string];
     [httpReq appendFormat:@"%@ %@ HTTP/1.1\r\n", self.requestMethod ?: @"POST", path];
+    // v261213-b91: Host 头里 IPv6 字面量必须用方括号包裹（RFC 3986），
+    // 连接用的 host 仍是裸地址。SNI 见 :296，也用裸 host（正确）。
+    NSString *hostForHeader = isIPv6 ? [NSString stringWithFormat:@"[%@]", host] : host;
     // v261103-31: Host header 加 port（非标准端口时）
     if (port != 443) {
-        [httpReq appendFormat:@"Host: %@:%ld\r\n", host, (long)port];
+        [httpReq appendFormat:@"Host: %@:%ld\r\n", hostForHeader, (long)port];
     } else {
-        [httpReq appendFormat:@"Host: %@\r\n", host];
+        [httpReq appendFormat:@"Host: %@\r\n", hostForHeader];
     }
     // 添加 headers
     BOOL hasConnectionHeader = NO;  // v261103-36: 防止 Connection 头重复
@@ -396,12 +429,16 @@
             break;
         }
         if (ret < 0) {
-            // 读错误
-            if (totalRead > 0) {
-                // 已经收到一些数据，当作正常完成
-                break;
+            // v261213-b91: 区分「服务端发完后直接断开」与「真实读错误」。
+            // 原逻辑 totalRead>0 就 break 当正常完成 —— 但 SSE 流到一半网络中断、
+            // 连接 reset 也走这里，用户看到回复停在半截却不报错。
+            // mbedtls: PEER_CLOSE_NOTIFY / CONN_EOF 是对端正常关闭；其余是错误。
+            if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY ||
+                ret == MBEDTLS_ERR_SSL_CONN_EOF) {
+                break;  // 正常断连（含服务端发完直接关连接）
             }
-            [self _failWithError:[NSString stringWithFormat:@"ssl_read failed: %d", ret]];
+            // 真实读错误：无论是否收到过数据都报错，不静默当完成。
+            [self _failWithError:[NSString stringWithFormat:@"ssl_read failed: %d (read=%d)", ret, totalRead]];
             goto cleanup;
         }
 
@@ -549,18 +586,29 @@ cleanup:
             hex = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             unsigned long long chunkSize = 0;
             NSScanner *scan = [NSScanner scannerWithString:hex];
-            [scan scanHexLongLong:&chunkSize];
+            BOOL parsed = [scan scanHexLongLong:&chunkSize];
+            // v261213-b91: 必须确认整个 size 行被合法解析，且 scanner 走到末尾。
+            // 原来不检查返回值：畸形行（"garbage"/空串/半截 hex）会让 chunkSize
+            // 停留在 0 → 被当作"最后 chunk"→ 响应静默截断且不报错。真正畸形
+            // 数据必须走 fail，让用户看到网络错误而非"回复莫名断半截"。
+            BOOL fullyParsed = parsed && [scan isAtEnd] && hex.length > 0;
             consumed = lineEnd + 1;   // 跳过 \n
+            if (!fullyParsed) {
+                [self _failWithError:[NSString stringWithFormat:@"畸形 chunk size: %@", hex]];
+                _chunkRemaining = 0;
+                return;  // 非法 size：终止解码，不再投递后续数据
+            }
             if (chunkSize == 0) {
-                // 最后一个 chunk —— 忽略后续 trailer，直接结束解码
+                // 合法的最后一个 chunk（0\r\n）—— 忽略 trailer，正常结束解码
                 _chunkRemaining = 0;
                 break;
             }
-            // v261129-fix: 畸形/超大 chunk size 强转 NSInteger 会变负数，
+            // v261129-fix: 超大 chunk size 强转 NSInteger 会变负数，
             // 导致解码状态错乱甚至越界。钳制到合理上限（64MB）。
-            if (chunkSize == 0 || chunkSize > (unsigned long long)(64 * 1024 * 1024)) {
+            if (chunkSize > (unsigned long long)(64 * 1024 * 1024)) {
+                [self _failWithError:[NSString stringWithFormat:@"超大 chunk size: %llu", chunkSize]];
                 _chunkRemaining = 0;
-                break;  // 非法 size：当作流结束，避免负数状态
+                return;
             }
             _chunkRemaining = (NSInteger)chunkSize;
             continue;
