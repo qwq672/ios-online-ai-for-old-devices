@@ -22,6 +22,8 @@
 #import "MarkdownParser.h"
 #import "IconDrawing.h"
 #import "IncrementalRenderer.h"
+#import "Logger.h"          // v261213-DIAG: 分层耗时打点写入 App 内日志
+#import "DiagConfig.h"      // v261213-DIAG: 诊断开关（默认全关）
 
 // ---- Global image cache (one per app, shared across cells) --------------
 // NSCache auto-evicts under memory pressure so we don't blow up.
@@ -1429,7 +1431,23 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         _thinkingBlock.hidden = YES;
         return;
     }
+    // v261213-DIAG: kDiagNoRedraw 打开时把气泡 contentMode 从 Redraw 改回
+    // ScaleToFill，验证"bounds 变化即整块重绘"是否是滚入卡顿来源。默认全关
+    // 时目标值就是 Redraw（与 init 一致），加等值守卫确保零行为变化。
+    UIViewContentMode diagWantMode = DiagOn(kDiagNoRedraw)
+        ? UIViewContentModeScaleToFill : UIViewContentModeRedraw;
+    if (_bubble.contentMode != diagWantMode) _bubble.contentMode = diagWantMode;
+
+    // v261213-DIAG: 只对用户气泡 + 打点开关计时（用户所报"每个用户气泡卡一下"）。
+    BOOL diagTiming = DiagOn(kDiagTiming) && message.isUser;
+    NSTimeInterval diagT0 = diagTiming ? [NSDate timeIntervalSinceReferenceDate] : 0;
     [self _applyMessageInternal:message];
+    if (diagTiming) {
+        NSTimeInterval cost = ([NSDate timeIntervalSinceReferenceDate] - diagT0) * 1000.0;
+        [[Logger sharedLogger] warn:[NSString stringWithFormat:
+            @"[DIAG] applyMessage user len=%lu total=%.1fms",
+            (unsigned long)message.content.length, cost]];
+    }
 }
 
 - (void)_applyMessageInternal:(Message *)message
@@ -1585,20 +1603,25 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // 就建卡片（工具调用时思考是完整插入的，必然闭合）；未闭合（思考还在生成）
     // 仍走纯文本路径，避免中间态卡片闪烁。
     // 按标记出现次数配对判断，避免"多个块中某个未闭合"时误判
+    // v261213-DIAG: 开关⑤ 打开时跳过这两遍全串扫描（对照用）。
+    // 注意：即使纯文字用户气泡（hasInlineThinking=NO），这两遍 rangeOfString
+    // 仍会各扫一遍全串找不存在的标记，是可疑的每消息固定开销。
     NSUInteger thinkTagCount = 0, endTagCount = 0;
-    NSRange scan = NSMakeRange(0, [renderedString length]);
-    NSRange f = [renderedString rangeOfString:@"\x00THINK\x00" options:0 range:scan];
-    while (f.location != NSNotFound) {
-        thinkTagCount++;
-        scan = NSMakeRange(f.location + f.length, [renderedString length] - f.location - f.length);
-        f = [renderedString rangeOfString:@"\x00THINK\x00" options:0 range:scan];
-    }
-    scan = NSMakeRange(0, [renderedString length]);
-    NSRange e = [renderedString rangeOfString:@"\x00END\x00" options:0 range:scan];
-    while (e.location != NSNotFound) {
-        endTagCount++;
-        scan = NSMakeRange(e.location + e.length, [renderedString length] - e.location - e.length);
-        e = [renderedString rangeOfString:@"\x00END\x00" options:0 range:scan];
+    if (!DiagOn(kDiagNoThinkScan) && hasInlineThinking) {
+        NSRange scan = NSMakeRange(0, [renderedString length]);
+        NSRange f = [renderedString rangeOfString:@"\x00THINK\x00" options:0 range:scan];
+        while (f.location != NSNotFound) {
+            thinkTagCount++;
+            scan = NSMakeRange(f.location + f.length, [renderedString length] - f.location - f.length);
+            f = [renderedString rangeOfString:@"\x00THINK\x00" options:0 range:scan];
+        }
+        scan = NSMakeRange(0, [renderedString length]);
+        NSRange e = [renderedString rangeOfString:@"\x00END\x00" options:0 range:scan];
+        while (e.location != NSNotFound) {
+            endTagCount++;
+            scan = NSMakeRange(e.location + e.length, [renderedString length] - e.location - e.length);
+            e = [renderedString rangeOfString:@"\x00END\x00" options:0 range:scan];
+        }
     }
     BOOL hasClosedThinking = hasInlineThinking && thinkTagCount > 0 &&
         thinkTagCount == endTagCount;
@@ -1864,10 +1887,28 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // v261208-PERF: 仅当这是【另一份】attr 时才真正赋给 UITextView。
     // 身份相同说明文本视图里已经是它了，再赋一次只会让 WebKit 重新装载整篇
     // 文档（主线程 + Web 线程各一次布局）。
-    if (!(_appliedAttrRef != nil && _appliedAttrRef == _renderedAttr)) {
+    // v261213-DIAG: 这里正是头号嫌疑点 —— iOS5/6 的 attributedText= 会让
+    // WebKit 重新装载整篇 HTML 文档。打点测它的耗时；开关 kDiagNoRichText
+    // 打开时改用纯 text=（不走富文本），若卡顿消失即可锁定富文本装载为根因。
+    BOOL diagTiming = DiagOn(kDiagTiming) && _message.isUser;
+    BOOL diagSkipRich = DiagOn(kDiagNoRichText) && _message.isUser;
+    NSTimeInterval diagRichT0 = diagTiming ? [NSDate timeIntervalSinceReferenceDate] : 0;
+    if (diagSkipRich) {
+        if (_renderedAttr) {
+            NSString *plain = [_renderedAttr string];
+            if (![_textView.text isEqualToString:plain]) _textView.text = plain;
+        }
+        [_appliedAttrRef release];
+        _appliedAttrRef = nil;
+    } else if (!(_appliedAttrRef != nil && _appliedAttrRef == _renderedAttr)) {
         [_appliedAttrRef release];
         _appliedAttrRef = [_renderedAttr retain];
         _textView.attributedText = _renderedAttr;
+    }
+    if (diagTiming) {
+        NSTimeInterval cost = ([NSDate timeIntervalSinceReferenceDate] - diagRichT0) * 1000.0;
+        [[Logger sharedLogger] warn:[NSString stringWithFormat:
+            @"[DIAG]   attrLoad %@=%.1fms", diagSkipRich ? @"plain" : @"rich", cost]];
     }
     [self setNeedsLayout];
 }

@@ -11,6 +11,7 @@
 #import "LogViewController.h"
 #import "iOS6Theme.h"
 #import "Logger.h"
+#import "DiagConfig.h"      // v261213-DIAG: 诊断开关（默认全关）
 
 @interface LogViewController ()
 @property (nonatomic, retain) UITextView *logView;
@@ -122,20 +123,26 @@
 
 #pragma mark - Table
 
+// v261213-DIAG: section 1 = 诊断开关（5 项），日志内容移到 section 2。
+#define kDiagSectionCount 3
+#define kDiagToggleCount  5
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
 {
-    return 2;
+    return kDiagSectionCount;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-    if (section == 0) return 3;  // toggle, clear, path
-    return 1;  // log content
+    if (section == 0) return 3;          // toggle, clear, path
+    if (section == 1) return kDiagToggleCount;  // 诊断开关
+    return 1;                            // log content
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
     if (section == 0) return NSLocalizedString(@"控制", nil);
+    if (section == 1) return NSLocalizedString(@"卡顿诊断开关（默认全关）", nil);
     return NSLocalizedString(@"日志内容", nil);
 }
 
@@ -155,11 +162,11 @@
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if (indexPath.section == 1) {
+    if (indexPath.section == 2) {
         // Log view cell — fill the rest of the screen.
         CGFloat totalH = self.view.bounds.size.height;
-        // Subtract approx space taken by section 0 (3 rows × 44 + footer/header).
-        CGFloat used = 3 * 44 + 80;
+        // Subtract approx space: section 0 (3 rows) + section 1 (5 诊断开关) + headers.
+        CGFloat used = (3 + kDiagToggleCount) * 44 + 120;
         CGFloat h = totalH - used;
         return h > 200 ? h : 300;
     }
@@ -220,6 +227,38 @@
             cell.textLabel.textColor = [iOS6Theme secondaryTextColor];
             cell.textLabel.numberOfLines = 2;
         }
+    } else if (indexPath.section == 1) {
+        // v261213-DIAG: 5 个诊断开关，默认全关（正式行为零变化）。
+        NSArray *labels = [NSArray arrayWithObjects:
+            @"① 打点：记录用户气泡各段耗时",
+            @"② 跳过富文本装载(纯文本)",
+            @"③ AI面板只画纯色",
+            @"④ 关闭气泡Redraw",
+            @"⑤ 跳过THINK标记扫描", nil];
+        NSArray *keys = [NSArray arrayWithObjects:
+            kDiagTiming, kDiagNoRichText, kDiagNoPanelGradient,
+            kDiagNoRedraw, kDiagNoThinkScan, nil];
+        NSUInteger r = (NSUInteger)indexPath.row;
+        if (r >= [labels count]) return cell;
+        NSString *label = [labels objectAtIndex:r];
+        NSString *key = [keys objectAtIndex:r];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 235, 44)];
+        l.text = NSLocalizedString(label, nil);
+        l.backgroundColor = [UIColor clearColor];
+        l.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:13]];
+        l.textColor = [iOS6Theme textColor];
+        l.numberOfLines = 2;
+        [cell.contentView addSubview:l];
+        [l release];
+        UISwitch *sw = [[[UISwitch alloc] init] autorelease];
+        [sw setOn:[[NSUserDefaults standardUserDefaults] boolForKey:key] animated:NO];
+        [sw addTarget:self action:@selector(_diagToggle:)
+              forControlEvents:UIControlEventValueChanged];
+        sw.tag = 100 + r;  // 用 tag 反查 key
+        sw.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        CGRect f = cell.contentView.bounds;
+        sw.frame = CGRectMake(f.size.width - 79 - 12, (44 - 27) / 2, 79, 27);
+        [cell.contentView addSubview:sw];
     } else {
         // Log content cell — embed a UITextView for selection + scroll.
         if (!_logView) {
@@ -253,6 +292,21 @@
     [[Logger sharedLogger] setEnabled:sw.on];
     // If just turned ON, log it for visibility.
     if (sw.on) [[Logger sharedLogger] info:@"Logging enabled by user"];
+}
+
+// v261213-DIAG: 诊断开关切换（tag 100..104 对应 5 个 key）。
+- (IBAction)_diagToggle:(UISwitch *)sw
+{
+    NSArray *keys = [NSArray arrayWithObjects:
+        kDiagTiming, kDiagNoRichText, kDiagNoPanelGradient,
+        kDiagNoRedraw, kDiagNoThinkScan, nil];
+    NSUInteger idx = (NSUInteger)(sw.tag - 100);
+    if (idx >= [keys count]) return;
+    NSString *key = [keys objectAtIndex:idx];
+    [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:key];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [[Logger sharedLogger] info:[NSString stringWithFormat:
+        @"[DIAG] switch %@ = %@", key, sw.on ? @"ON" : @"OFF"]];
 }
 
 @end

@@ -5,6 +5,7 @@
 
 #import "ChatBubbleView.h"
 #import "iOS6Theme.h"
+#import "DiagConfig.h"      // v261213-DIAG: 诊断开关（默认全关）
 
 @interface ChatBubbleView () {
     // v261206: 记录上次 _applyRoleColors 时的主题，供 setRole 等值守卫判断
@@ -155,6 +156,14 @@
     // 保证极端长回答不会因绘制复杂度崩在同一处。
     if (CGRectGetHeight(rect) > 8192.0f) {
         [[iOS6Theme chatBackgroundColor] setFill];
+        CGContextFillRect(ctx, rect);
+        return;
+    }
+
+    // v261213-DIAG: 开关 kDiagNoPanelGradient 打开时 AI 面板只画纯色，
+    // 用于验证"划到用户气泡前必经的 AI 长面板 vector 重绘"是否是顿一下的来源。
+    if (DiagOn(kDiagNoPanelGradient)) {
+        [[iOS6Theme assistantPanelColor] setFill];
         CGContextFillRect(ctx, rect);
         return;
     }

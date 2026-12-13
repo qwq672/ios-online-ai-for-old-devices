@@ -69,6 +69,67 @@ static NSCache *gIRStateCache = nil;
     return [self _blockSafePrefixLength:content fromIndex:0];
 }
 
+// v261213: 带扫描上限的块安全前缀 —— 分段渲染用它找"块闭合后的切点"。
+// 与 GPT 补丁的 substringToIndex: 探测等价，但直接在原串上用 NSRange 扫描，
+// 不产生整串拷贝（避免请回 7623291 刚去掉的每 chunk O(n) 复制）。
+// 语义：在 [fromIndex, scanLimit) 内返回最后一个块外换行位置(含换行)；
+// 若整段都在未闭合块内则返回 fromIndex（表示此处不可切）。
++ (NSUInteger)_blockSafePrefixLength:(NSString *)content
+                           fromIndex:(NSUInteger)fromIndex
+                           scanLimit:(NSUInteger)scanLimit
+{
+    NSUInteger len = content.length;
+    if (len == 0) return 0;
+    if (fromIndex > len) fromIndex = len;
+    if (scanLimit > len) scanLimit = len;
+    if (scanLimit <= fromIndex) return fromIndex;
+
+    NSUInteger safeEnd = fromIndex;
+    BOOL inFence = NO, inTool = NO, inTable = NO, inMath = NO;
+    NSUInteger lineStart = fromIndex;
+    if (lineStart > 0) {
+        NSRange prevNl = [content rangeOfString:@"\n"
+                                        options:NSBackwardsSearch
+                                          range:NSMakeRange(0, lineStart)];
+        lineStart = (prevNl.location == NSNotFound) ? 0 : prevNl.location + 1;
+    }
+    while (lineStart < scanLimit) {
+        NSRange scanRange = NSMakeRange(lineStart, scanLimit - lineStart);
+        NSRange nl = [content rangeOfString:@"\n" options:0 range:scanRange];
+        NSUInteger lineEnd = (nl.location == NSNotFound) ? scanLimit : nl.location;
+        BOOL hasNewline = (nl.location != NSNotFound);
+        NSString *line = [content substringWithRange:NSMakeRange(lineStart, lineEnd - lineStart)];
+        NSString *trim = [line stringByTrimmingCharactersInSet:
+                          [NSCharacterSet whitespaceCharacterSet]];
+        BOOL isFence = [trim hasPrefix:@"```"];
+        BOOL isToolOpen = [trim hasPrefix:@":::tool"] || [trim hasPrefix:@":::thinking"];
+        BOOL isToolClose = [trim isEqualToString:@":::"];
+        BOOL isTableLine = [trim hasPrefix:@"|"];
+        BOOL isMathSingle = [trim hasPrefix:@"$$"] && [trim hasSuffix:@"$$"] && trim.length > 4;
+        BOOL isMathToggle = [trim hasPrefix:@"$$"] && !isMathSingle;
+        if (inFence) {
+            if (isFence) inFence = NO;
+        } else if (inTool) {
+            if (isToolClose || isToolOpen) inTool = NO;
+        } else if (inTable) {
+            if (!isTableLine) inTable = NO;
+        } else if (inMath) {
+            if (isMathToggle) inMath = NO;
+        } else {
+            if (isFence) inFence = YES;
+            else if (isToolOpen) inTool = YES;
+            else if (isTableLine) inTable = YES;
+            else if (isMathToggle) inMath = YES;
+        }
+        if (!inFence && !inTool && !inTable && !inMath && hasNewline) {
+            safeEnd = lineEnd + 1;
+        }
+        if (!hasNewline) break;
+        lineStart = lineEnd + 1;
+    }
+    return safeEnd;
+}
+
 // v261210: 游标式前缀扫描 —— 从 fromIndex（上次已稳定位置）继续，而不是每
 // chunk 都从行 0 重扫全文 O(n)。稳定前缀之前的块必然已闭合（否则不会成为
 // 稳定前缀），因此从 fromIndex 起重新判定块状态是安全的。长回复每 chunk
@@ -150,7 +211,9 @@ static NSCache *gIRStateCache = nil;
 // v261210: 分段渲染 —— 把超长文本按行边界切成 <=4000 字的段，每段独立跑
 // MarkdownParser 后拼接。替代旧的"整段 >12000 降级纯文本"兜底：长回复里的
 // 表格/代码块不再丢失，单次解析负载有上界，老设备不至于卡死。
-// 切分优先落在空行（块边界），其次落在换行，保证块结构不被腰斩。
+// v261213: 切点只落在"块结构闭合后的行边界"——不再只找任意换行。GPT 补丁
+// 指出旧逻辑会把跨切点的代码块/表格/数学块腰斩成两段、丢失块状态导致完成态
+// 样式/高度跳变；这里用带上限的块安全扫描实现，且零整串拷贝。
 + (NSAttributedString *)_segmentedRender:(NSString *)content
                                 baseFont:(UIFont *)baseFont
                                    width:(CGFloat)width
@@ -170,12 +233,23 @@ static NSCache *gIRStateCache = nil;
     while (pos < len) {
         NSUInteger end = MIN(pos + kChunk, len);
         if (end < len) {
-            // 在 [pos+kChunk*0.6, end] 内找最后一个换行作为切点。
-            NSUInteger searchFrom = pos + (NSUInteger)(kChunk * 0.6);
-            NSRange window = NSMakeRange(searchFrom, end - searchFrom);
-            NSRange nl = [content rangeOfString:@"\n" options:NSBackwardsSearch range:window];
-            if (nl.location != NSNotFound && nl.location > pos) {
-                end = nl.location + 1;  // 含换行，段边界干净
+            // v261213: 只在块闭合后的行边界切。逐步扩大探测上限，直到找到
+            // 块外安全切点；若剩余内容始终在未闭合块内（超长代码块/表格），
+            // 则整块留到同一段，绝不在语义中间硬切。
+            NSUInteger probeLimit = end;
+            while (YES) {
+                NSUInteger safeEnd = [self _blockSafePrefixLength:content
+                                                        fromIndex:pos
+                                                        scanLimit:probeLimit];
+                if (safeEnd > pos) {
+                    end = safeEnd;
+                    break;
+                }
+                if (probeLimit >= len) {
+                    end = len;  // 未闭合块延伸到文末：整段交给 MarkdownParser
+                    break;
+                }
+                probeLimit = MIN(probeLimit + kChunk, len);
             }
         }
         NSString *seg = [content substringWithRange:NSMakeRange(pos, end - pos)];

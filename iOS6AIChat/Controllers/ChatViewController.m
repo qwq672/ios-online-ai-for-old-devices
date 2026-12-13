@@ -37,6 +37,7 @@
 #import "ModelManagementViewController.h"
 #import "DrawerViewController.h"
 #import "Logger.h"
+#import "DiagConfig.h"      // v261213-DIAG: 诊断开关（默认全关）
 // v261025-8: base64 decode of the image-generation result.
 #import "NSDataBase64.h"
 // v261025-8: ComposerView imageGenEnabled + Message.isImageGenResult are
@@ -2263,7 +2264,16 @@ didFailForConversationID:(NSString *)conversationID
     }
     Message *m = [_conversation.messages objectAtIndex:indexPath.row];
     if (!m) return 80;
+    // v261213-DIAG: 测用户气泡高度计算耗时（另一条主线程热点）。
+    BOOL diagH = DiagOn(kDiagTiming) && m.isUser;
+    NSTimeInterval diagHT0 = diagH ? [NSDate timeIntervalSinceReferenceDate] : 0;
     CGFloat h = [ChatMessageCell heightForMessage:m width:_tableView.bounds.size.width];
+    if (diagH) {
+        NSTimeInterval cost = ([NSDate timeIntervalSinceReferenceDate] - diagHT0) * 1000.0;
+        [[Logger sharedLogger] warn:[NSString stringWithFormat:
+            @"[DIAG] heightForRow user len=%lu =%.1fms h=%.0f",
+            (unsigned long)m.content.length, cost, h]];
+    }
     // v261025-33: guard against negative/zero/NaN — iOS 6 crashes with
     // 'row height must not be negative' if boundingRectWithSize returns
     // -0.0 or NaN for edge-case strings.
