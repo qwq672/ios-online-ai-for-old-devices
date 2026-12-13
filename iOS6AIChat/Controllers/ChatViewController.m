@@ -2201,6 +2201,12 @@ didFailForConversationID:(NSString *)conversationID
     NSTimeInterval cost = [NSDate timeIntervalSinceReferenceDate] - refreshStart;
     self.lastRefreshCost = (self.lastRefreshCost > 0)
         ? (self.lastRefreshCost * 0.6 + cost * 0.4) : cost;
+    if (cost > 0.2) {
+        Message *last = [_conversation lastMessage];
+        [[Logger sharedLogger] warn:[NSString stringWithFormat:
+            @"PERF slow stream refresh %.0fms chars=%lu",
+            cost * 1000.0, (unsigned long)last.content.length]];
+    }
     self.lastRowReloadTime = [NSDate timeIntervalSinceReferenceDate];
 }
 

@@ -55,6 +55,7 @@ static NSString *gLastHeightThinking = nil;
 static CGFloat gLastHeightWidth = 0;
 static CGFloat gLastHeightValue = 0;
 static CGFloat gLastHeightTextHeight = -1;
+static BOOL gLastHeightTextReusable = NO;
 static NSUInteger gLastHeightImages = 0;
 static NSInteger gLastHeightVariant = 0;
 static NSUInteger gLastHeightGenPathLen = 0;
@@ -238,6 +239,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         [gLastHeightContent release]; gLastHeightContent = nil;
         [gLastHeightThinking release]; gLastHeightThinking = nil;
         gLastHeightTextHeight = -1;
+        gLastHeightTextReusable = NO;
     }
     // v261205: 增量渲染缓存里的 attr 也烘焙了主题色，主题/字号切换必须清。
     [IncrementalRenderer flushAllCaches];
@@ -2433,7 +2435,8 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         if (gLastHeightMessage == message && width == gLastHeightWidth &&
             message.content == gLastHeightContent &&
             message.thinking == gLastHeightThinking &&
-            [ChatMessageCell isMessageStreaming:message.messageID]) {
+            [ChatMessageCell isMessageStreaming:message.messageID] &&
+            gLastHeightTextReusable) {
             return gLastHeightTextHeight;
         }
     }
@@ -2791,6 +2794,9 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     (void)hasInlineThinkMarker;
     (void)renderedStrForCheck;
     gLastHeightTextHeight = textRect.size.height;
+    // Inline thinking can replace control markers with visible text in
+    // the cell, so its displayed string differs from the measured one.
+    gLastHeightTextReusable = !hasInlineThinkMarker;
 
     CGFloat thinkingH = 0;
     if (dispThinkingForCalc.length > 0 && !message.isUser && !hasInlineThinkingForCalc) {
