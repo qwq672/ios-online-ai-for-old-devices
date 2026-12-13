@@ -1993,19 +1993,21 @@ didFinishForConversationID:(NSString *)conversationID
 didFailForConversationID:(NSString *)conversationID
                 error:(NSError *)error
 {
-    // v261201-2: 无条件、主线程兜底复位 streaming 状态。
-    // 用户日志：mbedTLS 握手失败后 20s 内「重新生成 / 编辑」全被
-    // "still streaming" 拦截。根因是下面的 conversationID guard 提前 return
-    // （或 mbedTLS 失败回调落在后台线程），导致方法末尾的 isStreaming=NO 从未执行。
-    // 任何 didFail 都意味着一个流已经终结，composer 必须立即恢复可交互：
-    // 即使之后真有新流在跑，它自己会重新置 YES 并在自己的 didFail/didFinish 复位。
-    if (![NSThread isMainThread]) {
-        [self performSelectorOnMainThread:@selector(_forceUnlockComposer)
-                               withObject:nil waitUntilDone:NO];
-    } else {
-        [self _forceUnlockComposer];
-    }
+    // Only the stream belonging to the visible conversation may change
+    // the composer. A late failure from an abandoned conversation must
+    // not unlock a newer stream that happens to be running now.
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
+    NSUInteger failedGeneration = svc.streamGeneration;
+    void (^unlockIfCurrent)(void) = ^{
+        if (svc.streamGeneration != failedGeneration ||
+            ![conversationID isEqualToString:self.conversation.conversationID]) return;
+        [self _forceUnlockComposer];
+    };
+    if ([NSThread isMainThread]) {
+        unlockIfCurrent();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), unlockIfCurrent);
+    }
     NSString *errText = [NSString stringWithFormat:@"⚠️ %@",
                          error.localizedDescription ?: @"网络错误"];
     [[Logger sharedLogger] error:[NSString stringWithFormat:
@@ -2125,9 +2127,11 @@ didFailForConversationID:(NSString *)conversationID
     }
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (!force && now - self.lastRowReloadTime < throttleInterval) return;
-    self.lastRowReloadTime = now;
 
-    // 实测本次刷新耗时，供下一次动态调度使用（含 applyMessage + 高度计算 + 布局）。
+    // Measure from the start, but publish the timestamp only after the
+    // refresh completes. Publishing it before the work let a slow refresh
+    // (e.g. 500ms on an iPod touch 4) immediately admit the next queued
+    // chunk, creating an unbounded main-thread backlog.
     NSTimeInterval refreshStart = [NSDate timeIntervalSinceReferenceDate];
 
     // v261122-2 + v261208-b85: 记录刷新前用户是否停在底部附近 —— 只有
@@ -2197,6 +2201,7 @@ didFailForConversationID:(NSString *)conversationID
     NSTimeInterval cost = [NSDate timeIntervalSinceReferenceDate] - refreshStart;
     self.lastRefreshCost = (self.lastRefreshCost > 0)
         ? (self.lastRefreshCost * 0.6 + cost * 0.4) : cost;
+    self.lastRowReloadTime = [NSDate timeIntervalSinceReferenceDate];
 }
 
 #pragma mark - Scroll gesture tracking (v261208-b85)

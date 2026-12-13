@@ -40,6 +40,9 @@
 
 @property (nonatomic, assign) id<NetworkServiceDelegate> delegate;
 @property (nonatomic, assign) BOOL thinkingEnabled;
+// Generation of the active stream. UI callbacks can capture this to reject
+// a late completion after a newer stream has started.
+@property (nonatomic, readonly) NSUInteger streamGeneration;
 
 // v261102-1: per-provider autonomous capability switches + URL/key overrides.
 // When autonomousWebSearch=YES, the request declares a `web_search` tool

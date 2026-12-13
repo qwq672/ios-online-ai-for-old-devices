@@ -45,8 +45,10 @@ static NSCache *gIRStateCache = nil;
         if (!gIRStateCache) {
             gIRStateCache = [[NSCache alloc] init];
             [gIRStateCache setCountLimit:64];
-            // 32MB 上限：长对话多消息并行流式时不至于撑爆老设备内存。
-            [gIRStateCache setTotalCostLimit:32 * 1024 * 1024];
+            // 16MB cap for 256MB devices. Attribute strings carry font,
+            // color and layout objects, so costing only 2 bytes per UTF-16
+            // unit severely understated the real footprint.
+            [gIRStateCache setTotalCostLimit:16 * 1024 * 1024];
         }
     }
 }
@@ -249,7 +251,7 @@ static NSCache *gIRStateCache = nil;
                 st->_content = [content copy];
                 st->_attr = [full retain];
                 st->_width = width;
-                [gIRStateCache setObject:st forKey:mid cost:content.length * 2];
+                [gIRStateCache setObject:st forKey:mid cost:content.length * 96];
                 [st release];
             }
         }
@@ -271,19 +273,12 @@ static NSCache *gIRStateCache = nil;
         st = [[gIRStateCache objectForKey:mid] retain];  // 锁内 retain，防驱逐
         if (st && st->_stableAttr && st->_width == width) {
             NSUInteger stable = st->_stableCharCount;
-            // v261210: 逐字符比对前缀，避免 substringToIndex 复制 O(n) 子串。
-            // 流式内容是纯追加，通常只有尾部不同，逐字符比较命中即早退。
+            // v261210: native prefix comparison avoids a per-character
+            // Objective-C message loop over the whole stable prefix.
             BOOL prefixOK = (stable > 0 && stable <= content.length &&
                              stable <= st->_content.length);
-            if (prefixOK) {
-                for (NSUInteger k = 0; k < stable; k++) {
-                    if ([content characterAtIndex:k] != [st->_content characterAtIndex:k]) {
-                        prefixOK = NO;
-                        break;
-                    }
-                }
-            }
-            if (prefixOK && content.length > stable) canIncremental = YES;
+            if (prefixOK && content.length > stable &&
+                [content hasPrefix:st->_content]) canIncremental = YES;
         }
     }
 
@@ -314,7 +309,7 @@ static NSCache *gIRStateCache = nil;
         newState->_stableCharCount = stableLen;
         newState->_stableAttr = [stableAttr retain];
         @synchronized(self) {
-            [gIRStateCache setObject:newState forKey:mid cost:content.length * 2];
+            [gIRStateCache setObject:newState forKey:mid cost:content.length * 96];
         }
         [newState release];
         [st release];  // v261205: 释放锁内 retain
@@ -334,32 +329,48 @@ static NSCache *gIRStateCache = nil;
     // 扫全文。oldStableCount 之前的部分已确认稳定且块闭合，安全复用。
     NSUInteger newStableLen = [self _blockSafePrefixLength:content fromIndex:oldStableCount];
     if (newStableLen < oldStableCount) newStableLen = oldStableCount;  // 单调不回退
-    NSMutableAttributedString *result = nil;
-
+    // Parse only newly stable text and the unclosed tail. The stable
+    // attributed string is mutated in place at commit time, then copied
+    // once for display. The previous implementation copied the entire
+    // stable prefix twice on every chunk.
+    NSAttributedString *incAttr = nil;
     if (newStableLen > oldStableCount) {
-        // 有新的完整行稳定下来了：只解析这段增量，追加到 stableSnapshot。
         NSString *incrementalText = [content substringWithRange:
                                      NSMakeRange(oldStableCount, newStableLen - oldStableCount)];
-        NSAttributedString *incAttr = [MarkdownParser attributedStringFromMarkdown:incrementalText
-                                                                           baseFont:baseFont
-                                                                              width:width
-                                                                               fast:YES];
+        incAttr = [MarkdownParser attributedStringFromMarkdown:incrementalText
+                                                      baseFont:baseFont
+                                                         width:width
+                                                          fast:YES];
         if (!incAttr) incAttr = [[[NSAttributedString alloc] initWithString:incrementalText] autorelease];
+    }
 
-        result = [[[NSMutableAttributedString alloc] initWithAttributedString:stableSnapshot] autorelease];
-        [result appendAttributedString:incAttr];
-    } else {
-        result = [[[NSMutableAttributedString alloc] initWithAttributedString:stableSnapshot] autorelease];
+    NSMutableAttributedString *result = nil;
+    @synchronized(self) {
+        if (st->_stableAttr && st->_stableCharCount == oldStableCount &&
+            st->_width == width) {
+            NSMutableAttributedString *mutableStable = (id)st->_stableAttr;
+            if (![mutableStable isKindOfClass:[NSMutableAttributedString class]]) {
+                mutableStable = [[st->_stableAttr mutableCopy] autorelease];
+                [st->_stableAttr release];
+                st->_stableAttr = [mutableStable retain];
+            }
+            if (incAttr) [mutableStable appendAttributedString:incAttr];
+            result = [mutableStable mutableCopy];
+            NSString *newStableText = [content substringToIndex:newStableLen];
+            NSString *oldContent = st->_content;
+            st->_content = [newStableText copy];
+            [oldContent release];
+            st->_stableCharCount = newStableLen;
+        }
+    }
+    if (!result) {
+        result = [stableSnapshot mutableCopy];
+        if (incAttr) [result appendAttributedString:incAttr];
     }
     [stableSnapshot release];
 
-    // v261205 FIX（文字重复）：result 现在只含稳定前缀（到 newStableLen）。
-    // 先把这份"纯前缀"快照存为新的 _stableAttr —— 绝不能含尾部未闭合行，
-    // 否则下一 chunk 的 stableSnapshot 带着旧尾部，incAttr 又从 oldStableCount
-    // 重解析同一段 → 尾部文字重复（如 "partialpartial"）高频出现。
-    NSAttributedString *stableOnlySnapshot = [result copy];
-
-    // 追加尾部未闭合行到"返回值"（不入缓存），每次重解析，通常只有一行 O(单行)。
+    // Append the unclosed tail only to the displayed result, never to the
+    // stable cache, so the next chunk cannot duplicate old tail text.
     if (newStableLen < content.length) {
         NSString *tailText = [content substringFromIndex:newStableLen];
         NSAttributedString *tailAttr = [MarkdownParser attributedStringFromMarkdown:tailText
@@ -370,30 +381,8 @@ static NSCache *gIRStateCache = nil;
         [result appendAttributedString:tailAttr];
     }
 
-    // 更新 state（锁内，st 仍被 retain 住）。重新校验前缀仍匹配 —— 期间若完成
-    // 回调改过 st，则放弃本次增量写回，仅返回结果，避免覆盖完成态。
-    @synchronized(self) {
-        if (st->_stableAttr && st->_stableCharCount == oldStableCount &&
-            st->_width == width) {
-            NSString *newStableText = [content substringToIndex:newStableLen];
-            NSString *oldContent = st->_content;
-            st->_content = [newStableText copy];
-            [oldContent release];
-            NSAttributedString *oldStable = st->_stableAttr;
-            st->_stableAttr = [stableOnlySnapshot retain];  // 只存前缀，不含尾部（st +1）
-            [oldStable release];
-            st->_stableCharCount = newStableLen;
-            // v261211（反馈 2026.12.10 22:55「稍长回复卡死」）：删掉
-            //   st->_attr = [result copy];
-            // _attr 在增量路径里只写不读，却是「每 chunk 整串深拷贝」——
-            // 长回复 O(n²) 的拷贝量（n 到几十 KB 时每 chunk 几毫秒 × 数百
-            // chunk），是老设备主线程卡死的直接来源。首帧/完成态建立的
-            // _attr 也无任何读取方，不再维护。
-        }
-    }
-    [stableOnlySnapshot release];  // 平衡 line 263 的 copy（st 接收时已额外 retain）
-    [st release];  // v261205: 释放锁内 retain
-    return result;
+    [st release];
+    return [result autorelease];
 }
 
 + (void)markStreamingDoneForMessageID:(NSString *)messageID

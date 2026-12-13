@@ -52,7 +52,7 @@ static void MDImageCacheInit(void) {
     if (gMarkdownImageCache) return;
     gMarkdownImageCache = [[NSCache alloc] init];
     [gMarkdownImageCache setCountLimit:32];
-    [gMarkdownImageCache setTotalCostLimit:8 * 1024 * 1024];  // 8MB cap
+    [gMarkdownImageCache setTotalCostLimit:4 * 1024 * 1024];  // 4MB cap for old devices
 }
 
 // Helper macro: append a string with given attributes.

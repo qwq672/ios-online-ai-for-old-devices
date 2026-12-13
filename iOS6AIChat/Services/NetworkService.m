@@ -220,6 +220,8 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
 // provider / 中转无视请求里的 thinking 参数仍回吐 reasoning_content，
 // 关闭开关后也不会再显示"深度思考中"。工具多轮复用同一 service 时保持不变。
 
+- (NSUInteger)streamGeneration { return _streamGeneration; }
+
 - (id)init
 {
     if (self = [super init]) {
@@ -2365,6 +2367,22 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         }
         if (leftover.length > 0) {
             NSData *leftoverData = [leftover dataUsingEncoding:NSUTF8StringEncoding];
+            // Bound malformed/non-SSE responses. Without this, a missing
+            // event separator made every network chunk re-decode the whole
+            // response and grew memory until the old device was killed.
+            const NSUInteger kMaxPendingSSEBytes = 4 * 1024 * 1024;
+            if ([leftoverData length] > kMaxPendingSSEBytes) {
+                NSError *parseError = [NSError errorWithDomain:@"iOS6AIChat"
+                    code:-1 userInfo:@{NSLocalizedDescriptionKey:
+                        @"响应格式异常或单个 SSE 事件过大，已停止解析"}];
+                if ([_delegate respondsToSelector:@selector(networkService:didFailForConversationID:error:)]) {
+                    [_delegate networkService:self didFailForConversationID:_conversationID
+                                        error:parseError];
+                }
+                [_rawBuffer setData:nil];
+                self.conversationID = nil;
+                return;
+            }
             [_rawBuffer setData:leftoverData];
         } else {
             [_rawBuffer setData:nil];

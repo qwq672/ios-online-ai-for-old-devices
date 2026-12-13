@@ -41,6 +41,23 @@ static NSMutableDictionary *gExpandedThinking = nil;  // messageID -> @"1"
 // streaming messages to keep streaming smooth on long content; the FULL
 // path runs once on completion.
 static NSMutableSet *gStreamingMessageIDs = nil;
+// One-pass memo: a streaming refresh asks for the same render/height more
+// than once (applyMessage → delegate height → table update). Reuse that
+// result instead of rebuilding the whole attributed string each time.
+static NSAttributedString *gLastRenderAttr = nil;
+static NSString *gLastRenderMessageID = nil;
+static NSString *gLastRenderContent = nil;
+static CGFloat gLastRenderWidth = 0;
+static BOOL gLastRenderStreaming = NO;
+static Message *gLastHeightMessage = nil;
+static NSString *gLastHeightContent = nil;
+static NSString *gLastHeightThinking = nil;
+static CGFloat gLastHeightWidth = 0;
+static CGFloat gLastHeightValue = 0;
+static CGFloat gLastHeightTextHeight = -1;
+static NSUInteger gLastHeightImages = 0;
+static NSInteger gLastHeightVariant = 0;
+static NSUInteger gLastHeightGenPathLen = 0;
 
 // v261204/261205: AI 面板顶部铭牌头像 header 高度（用户气泡/错误气泡为 0）。
 // 必须在文件顶部定义 —— measurement(_heightForMessageInternal) 与
@@ -133,11 +150,11 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     dispatch_once(&onceToken, ^{
         gImageCache = [[NSCache alloc] init];
         [gImageCache setCountLimit:64];           // up to 64 decoded images
-        [gImageCache setTotalCostLimit:32 * 1024 * 1024];  // 32 MB cap
+        [gImageCache setTotalCostLimit:16 * 1024 * 1024];  // 16 MB cap for 256MB devices
         // v261208-b85: 烘焙后缩略图 90x90 RGBA≈32KB，128 张≈4MB，上限 8MB 足够。
         gThumbCache = [[NSCache alloc] init];
         [gThumbCache setCountLimit:128];
-        [gThumbCache setTotalCostLimit:8 * 1024 * 1024];
+        [gThumbCache setTotalCostLimit:4 * 1024 * 1024];   // 4 MB cap
         gHeightCache = [[NSCache alloc] init];
         // v261208-PERF: 512 → 2048。高度缓存每条只有一个 float（key 字符串
         // 约 60 字节），2048 条也就几百 KB，对 4s 的 256MB 内存无压力。
@@ -154,7 +171,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         // 条目线性膨胀。countLimit=256 只限条数不限字节；一条 8000 字的
         // attr 可能几百 KB，256 条就是几十 MB，在 256MB 的 iPhone4s 上
         // 足以触发 jetsam（卡死/闪退）。设 6MB 硬上限，超出 NSCache 自动淘汰。
-        [gRenderedAttrCache setTotalCostLimit:6 * 1024 * 1024];
+        [gRenderedAttrCache setTotalCostLimit:4 * 1024 * 1024];
         gExpandedThinking = [[NSMutableDictionary alloc] init];
         gStreamingMessageIDs = [[NSMutableSet alloc] init];
     });
@@ -213,6 +230,15 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     [self _initializeCaches];
     [gRenderedAttrCache removeAllObjects];
     [gHeightCache removeAllObjects];
+    @synchronized(self) {
+        [gLastRenderAttr release]; gLastRenderAttr = nil;
+        [gLastRenderMessageID release]; gLastRenderMessageID = nil;
+        [gLastRenderContent release]; gLastRenderContent = nil;
+        [gLastHeightMessage release]; gLastHeightMessage = nil;
+        [gLastHeightContent release]; gLastHeightContent = nil;
+        [gLastHeightThinking release]; gLastHeightThinking = nil;
+        gLastHeightTextHeight = -1;
+    }
     // v261205: 增量渲染缓存里的 attr 也烘焙了主题色，主题/字号切换必须清。
     [IncrementalRenderer flushAllCaches];
     // Don't flush image cache — decoded images are theme-independent.
@@ -315,6 +341,38 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     [self _initializeCaches];
     if (!message) return nil;
     NSString *content = message.content ?: @"";
+    if (!message.isUser && [content isEqualToString:@"…"]) content = @"正在思考…";
+    BOOL streaming = [ChatMessageCell isMessageStreaming:message.messageID];
+    @synchronized(self) {
+        if (gLastRenderAttr && streaming == gLastRenderStreaming &&
+            width == gLastRenderWidth && content == gLastRenderContent &&
+            ((message.messageID && [message.messageID isEqualToString:gLastRenderMessageID]) ||
+             (!message.messageID && !gLastRenderMessageID))) {
+            return gLastRenderAttr;
+        }
+    }
+    NSAttributedString *attr = [self _renderedAttrUncachedForMessage:message width:width];
+    if (attr) {
+        @synchronized(self) {
+            [gLastRenderAttr release];
+            [gLastRenderMessageID release];
+            [gLastRenderContent release];
+            gLastRenderAttr = [attr retain];
+            gLastRenderMessageID = [message.messageID copy];
+            gLastRenderContent = [content retain];
+            gLastRenderWidth = width;
+            gLastRenderStreaming = streaming;
+        }
+    }
+    return attr;
+}
+
++ (NSAttributedString *)_renderedAttrUncachedForMessage:(Message *)message
+                                                 width:(CGFloat)width
+{
+    [self _initializeCaches];
+    if (!message) return nil;
+    NSString *content = message.content ?: @"";
     // v261204-2-FIX3: 流式占位消息内容是「…」，渲染成近乎不可见的字形 →
     // 屏幕上只剩一个空灰大面板（用户截图 IMG_0846 实锤）。在唯一的渲染 choke
     // point 把它换成可见的「正在思考…」提示；cell 与 height 都走这里，天然同源。
@@ -365,7 +423,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     }
     if (attr) {
         [gRenderedAttrCache setObject:attr forKey:cacheKey
-                              cost:(NSInteger)content.length];
+                              cost:(NSInteger)content.length * 96];
         // 流式增量状态作废，交还全文缓存。
         [IncrementalRenderer markStreamingDoneForMessageID:message.messageID];
     }
@@ -1919,10 +1977,16 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     CGRect textRect = CGRectZero;
     BOOL hasVisibleText = (_renderedAttr && !_textView.hidden && _renderedAttr.length > 0);
     if (hasVisibleText) {
-        textRect = [_renderedAttr boundingRectWithSize:CGSizeMake(availTextWidth, CGFLOAT_MAX)
-                                                options:(NSStringDrawingUsesLineFragmentOrigin |
-                                                         NSStringDrawingUsesFontLeading)
-                                                context:nil];
+        CGFloat measuredH = (!useBubble)
+            ? [ChatMessageCell measuredTextHeightForMessage:_message width:availTextWidth] : -1;
+        if (measuredH >= 0) {
+            textRect.size.height = measuredH;
+        } else {
+            textRect = [_renderedAttr boundingRectWithSize:CGSizeMake(availTextWidth, CGFLOAT_MAX)
+                                                    options:(NSStringDrawingUsesLineFragmentOrigin |
+                                                             NSStringDrawingUsesFontLeading)
+                                                    context:nil];
+        }
     }
     // v261202: 只有真正有文字时才兜底最小行高；纯图片消息不兜底。
     if (hasVisibleText && textRect.size.height < 20) textRect.size.height = 20;
@@ -2327,7 +2391,53 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
 {
     // v261024-19: NO @try — internal func does its own checks.
     if (!message) return 60;
-    return [self _heightForMessageInternal:message width:width];
+    BOOL streaming = [ChatMessageCell isMessageStreaming:message.messageID];
+    NSUInteger imagesCount = message.images ? [message.images count] : 0;
+    if (streaming) {
+        @synchronized(self) {
+            if (gLastHeightMessage == message && width == gLastHeightWidth &&
+                message.content == gLastHeightContent &&
+                message.thinking == gLastHeightThinking &&
+                imagesCount == gLastHeightImages &&
+                message.currentVariantIndex == gLastHeightVariant &&
+                message.generatedImagePath.length == gLastHeightGenPathLen) {
+                return gLastHeightValue;
+            }
+        }
+    }
+    CGFloat height = [self _heightForMessageInternal:message width:width];
+    if (streaming) {
+        @synchronized(self) {
+            [gLastHeightMessage release];
+            [gLastHeightContent release];
+            [gLastHeightThinking release];
+            gLastHeightMessage = [message retain];
+            gLastHeightContent = [message.content retain];
+            gLastHeightThinking = [message.thinking retain];
+            gLastHeightWidth = width;
+            gLastHeightValue = height;
+            gLastHeightImages = imagesCount;
+            gLastHeightVariant = message.currentVariantIndex;
+            gLastHeightGenPathLen = message.generatedImagePath.length;
+        }
+    }
+    return height;
+}
+
+// Reuse the text measurement from the row-height pass during layout.
+// Returns -1 when no matching streaming measurement is available.
++ (CGFloat)measuredTextHeightForMessage:(Message *)message width:(CGFloat)width
+{
+    if (!message) return -1;
+    @synchronized(self) {
+        if (gLastHeightMessage == message && width == gLastHeightWidth &&
+            message.content == gLastHeightContent &&
+            message.thinking == gLastHeightThinking &&
+            [ChatMessageCell isMessageStreaming:message.messageID]) {
+            return gLastHeightTextHeight;
+        }
+    }
+    return -1;
 }
 
 /**
@@ -2680,6 +2790,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     (void)hasScrollLayout;
     (void)hasInlineThinkMarker;
     (void)renderedStrForCheck;
+    gLastHeightTextHeight = textRect.size.height;
 
     CGFloat thinkingH = 0;
     if (dispThinkingForCalc.length > 0 && !message.isUser && !hasInlineThinkingForCalc) {
