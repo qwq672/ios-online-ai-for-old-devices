@@ -1006,8 +1006,21 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                                      size:[iOS6Theme fontPointSizeForBase:12]];
     if (!mono) mono = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
 
+    // 先生成实际渲染用的 attributed string —— 宽度必须从它量，才能与渲染同源。
+    NSAttributedString *cardAttr = [MarkdownParser scrollCardAttributedStringForType:type
+                                                                               rows:safeLines
+                                                                           baseFont:mono
+                                                                          rowHeight:kScrollCardRowH];
+
+    // v261214: 宽度与渲染同源。此前用 displayLines（代码块是纯代码行、无行号
+    // gutter）量宽，但 cardAttr 代码块每行带"行号+2空格"前缀，实际比 displayLines
+    // 宽约 4 字符；content.frame 偏窄 + numberOfLines=0/Clipping → 右侧代码被裁掉，
+    // 用户看到的就是"代码块还是不渲染 / 表格显示不全"。改为从最终渲染串逐行量宽，
+    // 代码块/表格都按真正画出来的内容定宽，横滑即可看全，且不影响高度（行数同源）。
+    NSString *renderedText = cardAttr ? [cardAttr string]
+                                      : [displayLines componentsJoinedByString:@"\n"];
     CGFloat maxW = 0;
-    for (NSString *ln in displayLines) {
+    for (NSString *ln in [renderedText componentsSeparatedByString:@"\n"]) {
         CGFloat w = [ln sizeWithFont:mono].width;
         if (w > maxW) maxW = w;
     }
@@ -1015,11 +1028,6 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     CGFloat textH = rowCount * kScrollCardRowH;
     CGFloat cardH = textH + kScrollCardPad * 2;
     CGFloat contentW = maxW + 2.0f;   // 右侧留 2pt，避免最后一个字贴边
-
-    NSAttributedString *cardAttr = [MarkdownParser scrollCardAttributedStringForType:type
-                                                                               rows:safeLines
-                                                                           baseFont:mono
-                                                                          rowHeight:kScrollCardRowH];
 
     UIScrollView *scroll = [[[UIScrollView alloc] initWithFrame:CGRectZero] autorelease];
     scroll.showsHorizontalScrollIndicator = NO;
