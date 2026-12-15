@@ -2127,16 +2127,21 @@ didFailForConversationID:(NSString *)conversationID
         if (ms > 1000) ms = 1000;
         throttleInterval = (NSTimeInterval)ms / 1000.0;
     }
-    // v261209-FIX（"流式输出越来越慢"根治）：旧 b82 动态节流会把间隔按
-    // lastRefreshCost*1.4 撑大 —— 内容越长 lastRefreshCost 越大 → 间隔越大 →
-    // 越输出越慢，且会悄悄覆盖用户在设置页选定的值。改为：
-    //   · 用户显式设置过刷新频率（含 <160ms 的高频）→ 完全尊重设定，不再动态撑大；
-    //   · 从未设置、走默认 300ms 的用户 → 保留原动态退让，保护慢设备不被刷爆。
+    // v261215-b93: 用户设定freq的成本兜底。
+    // b87 为了让用户能设 10ms，在 userSetInterval 时【完全关闭】了动态退让 ——
+    // 但 12.14 的 DIAG 日志证明这是漏洞：10ms 档单次刷新均 398ms / 峰值 1014ms，
+    // 设定值形同虚设，主线程被连续刷新占满（用户所见"一段一段 + 卡"）。
+    // 恢复成本兜底，但加两道保护，避免退回 b82"越出越慢"老病：
+    //   · 只在实测成本显著超过设定间隔（>1.5x）时才退让 —— 快设备上成本远低于
+    //     设定值，行为与 b87 完全一致（设 10ms 就真跑 10ms）；
+    //   · 硬顶 400ms —— 慢设备最多退到 400ms，不随内容变长无限撑大。
+    // 这样既不堆积，也不会"越输出越慢"，且用户的中等档位（≥400ms）不受影响。
     // force（完成/失败）仍跳过节流。
-    if (!force && !userSetInterval && self.lastRefreshCost > 0 && throttleInterval < 0.45) {
-        NSTimeInterval need = self.lastRefreshCost * 1.4;
-        if (need > throttleInterval && need <= 0.9) {
-            throttleInterval = need;
+    const NSTimeInterval kStreamCostCap = 0.4;
+    if (!force && self.lastRefreshCost > 0 && throttleInterval < kStreamCostCap) {
+        NSTimeInterval need = self.lastRefreshCost * 1.2;
+        if (need > throttleInterval * 1.5) {
+            throttleInterval = MIN(need, kStreamCostCap);
         }
     }
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];

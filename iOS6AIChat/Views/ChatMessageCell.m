@@ -1602,6 +1602,14 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         [self _parseScrollCardSections:_renderedAttr message:message availWidth:textWidth];
         _thinkingBlock.hidden = YES;
         _sectionsContainer.hidden = NO;
+        // v261215-b93（空卡片根治，反馈 #[AICHAT] 2026.12.14 23:29）：
+        // 本分支提前 return，跳过了函数尾部 :1921 的 setNeedsLayout。而
+        // _parseScrollCardSections 建出的 scroll 子视图 frame 是 CGRectZero，
+        // 要等 layoutSubviews(:2277) 才撑开。完成态从流式态切换时若调用方
+        // 恰因行高未变而没触发 beginUpdates，子视图就停在零尺寸 → 屏幕显示
+        // 空面板，直到用户滑动触发布局才出现 —— 与"回复完卡片变空、滑一下
+        // 才恢复"逐字对应。return 前显式请求布局即可根治，与其他路径同源。
+        [self setNeedsLayout];
         return;
     }
     // v261129-2: 卡片门控不再依赖 isStreaming。
