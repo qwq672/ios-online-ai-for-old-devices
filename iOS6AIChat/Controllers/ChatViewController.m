@@ -1986,6 +1986,23 @@ didFinishForConversationID:(NSString *)conversationID
     }
     [self _disarmStreamWatchdog];
     [self _refreshLastRowForce:YES];
+    // v261215-b94（反馈"回复完到了用户气泡顶就划不动"）：这类滚动死锁无法
+    // 静态确定是 contentSize 不足、autoFollow 卡 NO、还是 dragging 标志未复位；
+    // 贸然强制回底会打断用户看历史（违反本项目"尊重用户滚动位置"的一贯设计）。
+    // 改为完成时记一条诊断日志，记录真实状态，下一轮据真机日志定点修，不猜。
+    if (DiagOn(kDiagTiming)) {
+        CGFloat cH = _tableView.contentSize.height;
+        CGFloat vH = _tableView.bounds.size.height;
+        CGFloat offY = _tableView.contentOffset.y;
+        NSUInteger rows = [_conversation.messages count];
+        CGFloat lastH = rows > 0
+            ? [self tableView:_tableView heightForRowAtIndexPath:[NSIndexPath indexPathForRow:rows-1 inSection:0]]
+            : -1;
+        [[Logger sharedLogger] warn:[NSString stringWithFormat:
+            @"[DIAG] finishScroll cH=%.0f vH=%.0f off=%.0f distBottom=%.0f rows=%lu lastH=%.0f follow=%d drag=%d",
+            cH, vH, offY, (cH - vH - offY), (unsigned long)rows, lastH,
+            self.autoFollowStream ? 1 : 0, self.tableViewUserDragging ? 1 : 0]];
+    }
     _composer.isStreaming = NO;
     [self _hideSearchStatus];
 }

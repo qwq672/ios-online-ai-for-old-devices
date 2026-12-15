@@ -1345,6 +1345,15 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         searchStart = endRange.location + endRange.length;
     }
 
+    // v261215-b94（反馈 #[AICHAT] 2026.12.14 23:34 图 IMG_1116）：
+    // 本函数重建了 _inlineSections（含 addTextSection 里建的 ScrollCard 横滑
+    // 卡片），但建出的 scroll 子视图 frame 仍是 CGRectZero，要靠 layoutSubviews
+    // 撑开。b93 只在【纯 ScrollCard 快路径 :1602】补了 setNeedsLayout，漏了这条
+    // "思考块 + 代码块/表格"共存路径 —— 完成态从流式切换时若行高未变、调用方
+    // 不触发 table 布局，卡片就停在零尺寸 = 用户截图里"代码示例下面一个空灰块"。
+    // 与 b93 同源修复：函数末尾显式请求布局，确保所有 section 子视图被撑开。
+    [self setNeedsLayout];
+
     // v261103-40: 穿插布局 — 不再用 cleanText + _textView
     // 文字段已作为 UILabel 加入 _inlineSections，_textView 隐藏
     self.renderedAttr = nil;

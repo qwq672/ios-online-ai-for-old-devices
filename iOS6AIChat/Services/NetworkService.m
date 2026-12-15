@@ -1687,7 +1687,13 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             } else {
                 marker = [NSString stringWithFormat:@"\n\n:::tool\n正在调用工具 %@…\n:::\n\n", fnName];
             }
-            if (marker) [_accumulated appendString:marker];
+            // v261215-b94（反馈 #[AICHAT] 2026.12.14 23:34 图 IMG_1121）：
+            // agent 多轮里模型可能对同一 query 发起多次相同 tool call，跨轮
+            // _accumulated 不清空 → 同一条"正在搜索…"灰框重复出现（截图里
+            // 2×正在 + 2×已完成）。追加前查重，完全相同的 marker 只留一条。
+            if (marker && [_accumulated rangeOfString:marker].location == NSNotFound) {
+                [_accumulated appendString:marker];
+            }
         }
         if ([_delegate respondsToSelector:@selector(networkService:didReceiveChunkForConversationID:fullText:)]) {
             [_delegate networkService:self
@@ -2273,7 +2279,11 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             // messages array but NEVER shown in the chat bubble.
             if ([doneMarkers count] > 0) {
                 for (NSString *m in doneMarkers) {
-                    [self->_accumulated appendString:m];
+                    // v261215-b94 去重：与 calling marker 同源，避免跨轮重复
+                    // 的"已搜索…"灰框堆叠（图 IMG_1121）。
+                    if ([self->_accumulated rangeOfString:m].location == NSNotFound) {
+                        [self->_accumulated appendString:m];
+                    }
                 }
                 if ([self->_delegate respondsToSelector:@selector(networkService:didReceiveChunkForConversationID:fullText:)]) {
                     [self->_delegate networkService:self
