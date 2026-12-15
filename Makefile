@@ -55,6 +55,7 @@ iOS6AIChat_FILES = \
     iOS6AIChat/Services/NetworkService.m \
     iOS6AIChat/Services/MarkdownParser.m \
     iOS6AIChat/Services/IncrementalRenderer.m \
+    iOS6AIChat/Services/ChatRenderPipeline.m \
     iOS6AIChat/Services/NSDataBase64.m \
     iOS6AIChat/Services/Logger.m \
     iOS6AIChat/Views/ChatBubbleView.m \
@@ -108,6 +109,15 @@ iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fno-objc-exceptions \
         -Ishared \
         -Imbedtls/include -Imbedtls/include/mbedtls -Imbedtls/src
 iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CFNetwork -framework Security
+
+# === 扁平重构测试变体 (v261216) ==========================================
+# 默认（不传参）构建 = 正式版，行为与历史版本完全一致（isFlatUI 跟随系统）。
+# 传 FLAT_REFACTOR=1 才启用：强制聊天系统扁平 UI + 渲染/测高/缓存同源管线 +
+# 独立 bundle id（见 iOS6AIChat-Info-flatrefactor.plist），可与正式版并存安装。
+ifdef FLAT_REFACTOR
+iOS6AIChat_CFLAGS += -DAICHAT_FLAT_REFACTOR
+iOS6AIChat_INFOPLIST_FILE = iOS6AIChat/Resources/iOS6AIChat-Info-flatrefactor.plist
+endif
 
 # === Packaging ===========================================================
 # Theos package scheme — modern Theos master supports 'rootless' for

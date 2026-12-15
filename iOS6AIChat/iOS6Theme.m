@@ -248,7 +248,16 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 
 + (BOOL)isFlatUI
 {
+#ifdef AICHAT_FLAT_REFACTOR
+    // 扁平重构测试版：聊天系统统一强制走扁平 UI「试水」（气泡/面板/头像铭牌）。
+    // 注意这只是聊天系统的样式开关（isFlatUI 仅 3 处调用，全在聊天渲染），
+    // 不改变 IsIOS7OrLater() 的 API 可用性判定 —— 不是整个 App 都切扁平，
+    // 也不会在 iOS5/6 上误调 iOS7-only API。扁平分支本身是 iOS5 安全的
+    // UIBezierPath / CGContextFillRect，真机 5.0 起可用。
+    return YES;
+#else
     return IsIOS7OrLater();
+#endif
 }
 
 + (UIStatusBarStyle)statusBarStyleForTheme

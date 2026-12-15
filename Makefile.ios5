@@ -63,6 +63,7 @@ iOS6AIChat_FILES = \
     iOS6AIChat/Services/NetworkService.m \
     iOS6AIChat/Services/MarkdownParser.m \
     iOS6AIChat/Services/IncrementalRenderer.m \
+    iOS6AIChat/Services/ChatRenderPipeline.m \
     iOS6AIChat/Services/NSDataBase64.m \
     iOS6AIChat/Services/Logger.m \
     iOS6AIChat/Views/ChatBubbleView.m \
@@ -120,6 +121,14 @@ iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fno-objc-exceptions \
 # directly. No LDFLAGS minos override: an override that disagrees with -target
 # makes clang link without crt -> "Undefined symbols: start".
 iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CFNetwork -framework Security
+
+# === 扁平重构测试变体 (v261216) ==========================================
+# 与 Makefile 一致：默认正式版；FLAT_REFACTOR=1 才启用扁平 UI + 同源渲染管线 +
+# 独立 bundle id（iOS6AIChat-Info-ios5-flatrefactor.plist, minOS 5.0）。
+ifdef FLAT_REFACTOR
+iOS6AIChat_CFLAGS += -DAICHAT_FLAT_REFACTOR
+iOS6AIChat_INFOPLIST_FILE = iOS6AIChat/Resources/iOS6AIChat-Info-ios5-flatrefactor.plist
+endif
 
 # === Packaging ===========================================================
 # Theos package scheme — modern Theos master supports 'rootless' for

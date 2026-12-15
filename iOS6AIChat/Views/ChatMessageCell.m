@@ -24,6 +24,9 @@
 #import "IncrementalRenderer.h"
 #import "Logger.h"          // v261213-DIAG: 分层耗时打点写入 App 内日志
 #import "DiagConfig.h"      // v261213-DIAG: 诊断开关（默认全关）
+#ifdef AICHAT_FLAT_REFACTOR
+#import "ChatRenderPipeline.h"  // 扁平重构测试版：渲染/测高/缓存单一产物入口
+#endif
 
 // ---- Global image cache (one per app, shared across cells) --------------
 // NSCache auto-evicts under memory pressure so we don't blow up.
@@ -245,6 +248,11 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     }
     // v261205: 增量渲染缓存里的 attr 也烘焙了主题色，主题/字号切换必须清。
     [IncrementalRenderer flushAllCaches];
+#ifdef AICHAT_FLAT_REFACTOR
+    // 扁平重构测试版：管线缓存同样烘焙了主题色，必须一并清空，
+    // 否则切换深/浅色后仍显示旧颜色。
+    [ChatRenderPipeline flushCaches];
+#endif
     // Don't flush image cache — decoded images are theme-independent.
     @synchronized(gExpandedThinking) {
         // Keep expanded-state (user intent), it's theme-independent too.
@@ -344,6 +352,15 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
 {
     [self _initializeCaches];
     if (!message) return nil;
+#ifdef AICHAT_FLAT_REFACTOR
+    // 扁平重构测试版：渲染唯一入口。渲染、测高、缓存全部走 ChatRenderPipeline
+    // 的同一份 ChatRenderedContent（attr + 同宽度实测 textHeight），
+    // 消除历史上 gRenderedAttrCache / gHeightCache / gLastRender* 三处状态漂移。
+    BOOL crpStreaming = [ChatMessageCell isMessageStreaming:message.messageID];
+    return [ChatRenderPipeline attributedStringForMessage:message
+                                                    width:width
+                                                streaming:crpStreaming];
+#else
     NSString *content = message.content ?: @"";
     if (!message.isUser && [content isEqualToString:@"…"]) content = @"正在思考…";
     BOOL streaming = [ChatMessageCell isMessageStreaming:message.messageID];
@@ -369,6 +386,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         }
     }
     return attr;
+#endif
 }
 
 + (NSAttributedString *)_renderedAttrUncachedForMessage:(Message *)message
@@ -2792,6 +2810,18 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // Use the SHARED rendered-attr cache — saves a MarkdownParser run
     // per streaming chunk (which was the perf killer for long AI replies).
     // The cache invalidates automatically when content.length changes.
+#ifdef AICHAT_FLAT_REFACTOR
+    // 扁平重构测试版：测高与渲染消费同一份 ChatRenderedContent.textHeight ——
+    // 该高度与 cell 渲染用的是同一个 attr、同一个宽度、同一次 boundingRect 的产物，
+    // 彻底消除"流式→完成跳变"与历史高度漂移。缓存也集中在 pipeline 内，不再读写
+    // 这里的 gHeightCache（下方 genImage/末尾两处写入在测试版下为无害冗余）。
+    ChatRenderedContent *crp = [ChatRenderPipeline contentForMessage:msgForRender
+                                                              width:availTextWidth
+                                                          streaming:fast];
+    NSAttributedString *attr = crp.attr;
+    [tempMsg release];   // matched by the retain above (only in variant case)
+    CGRect textRect = CGRectMake(0, 0, availTextWidth, crp.textHeight);
+#else
     NSAttributedString *attr = [ChatMessageCell _renderedAttrForMessage:msgForRender
                                                                   width:availTextWidth];
     [tempMsg release];   // matched by the retain above (only in variant case)
@@ -2799,6 +2829,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                                          options:(NSStringDrawingUsesLineFragmentOrigin |
                                                   NSStringDrawingUsesFontLeading)
                                          context:nil];
+#endif
 
     // Thinking block height. Default: collapsed (just the toggle header).
     // If the user has expanded this message, OR the AI is still actively
