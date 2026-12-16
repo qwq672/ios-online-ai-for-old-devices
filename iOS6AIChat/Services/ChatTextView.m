@@ -245,12 +245,70 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
         CFIndex lineEnd = lineRange.location + lineRange.length;
         if (lineEnd > attrLen) lineEnd = attrLen;
         if (lineStart < 0) lineStart = 0;
+        if (lineEnd <= lineStart) continue;
 
         CGFloat ascent = 0, descent = 0, leading = 0;
         CGFloat lineW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
         (void)leading;
 
+        // v261216-B99: 先判断整行是否全部带底色（代码块/表格行/引用块）。
+        // 是则先用首个 run 的颜色铺满整行宽度，再叠加颜色不同的 run（例如
+        // 工具卡的强调色刻度块）；这样不会再在最后一个字形后留白。
         CFIndex p = lineStart;
+        BOOL allHaveBg = YES;
+        CGColorRef firstBg = NULL;
+        while (p < lineEnd) {
+            CFRange eff;
+            CGColorRef color = (CGColorRef)CFAttributedStringGetAttributeAndLongestEffectiveRange(
+                attr, p, (CFStringRef)kChatBackgroundAttrName,
+                CFRangeMake(0, attrLen), &eff);
+            CFIndex runEnd = eff.location + eff.length;
+            if (runEnd > lineEnd) runEnd = lineEnd;
+            if (runEnd <= p) { allHaveBg = NO; break; }
+            if (!color) { allHaveBg = NO; break; }
+            if (p == lineStart) firstBg = color;
+            p = runEnd;
+        }
+
+        if (allHaveBg && firstBg) {
+            CGRect full = CGRectMake(0, origins[i].y - descent,
+                                     bounds.size.width, ascent + descent);
+            CGContextSetFillColorWithColor(ctx, firstBg);
+            CGContextFillRect(ctx, full);
+
+            // 叠加与整行底色不同的局部色块（保持原有位置）。
+            p = lineStart;
+            while (p < lineEnd) {
+                CFRange eff;
+                CGColorRef color = (CGColorRef)CFAttributedStringGetAttributeAndLongestEffectiveRange(
+                    attr, p, (CFStringRef)kChatBackgroundAttrName,
+                    CFRangeMake(0, attrLen), &eff);
+                CFIndex runStart = eff.location;
+                CFIndex runEnd = eff.location + eff.length;
+                if (runStart < p) runStart = p;
+                if (runEnd > lineEnd) runEnd = lineEnd;
+                if (runEnd <= p) break;
+                if (color && !CGColorEqualToColor(color, firstBg)) {
+                    CGFloat x0 = CTLineGetOffsetForStringIndex(line, runStart, NULL);
+                    CGFloat x1 = (runEnd >= lineEnd)
+                        ? lineW
+                        : CTLineGetOffsetForStringIndex(line, runEnd, NULL);
+                    if (x1 < x0) x1 = x0;
+                    if (x1 - x0 > 0.5f) {
+                        CGRect hr = CGRectMake(origins[i].x + x0,
+                                               origins[i].y - descent,
+                                               x1 - x0, ascent + descent);
+                        CGContextSetFillColorWithColor(ctx, color);
+                        CGContextFillRect(ctx, hr);
+                    }
+                }
+                p = runEnd;
+            }
+            continue;
+        }
+
+        // 非整行底色（行内代码 chip 等）：按 run 精确绘制。
+        p = lineStart;
         while (p < lineEnd) {
             CFRange eff;
             CGColorRef color = (CGColorRef)CFAttributedStringGetAttributeAndLongestEffectiveRange(
@@ -264,23 +322,15 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
             if (color) {
                 CGFloat x0 = CTLineGetOffsetForStringIndex(line, runStart, NULL);
-                CGFloat x1 = 0;
-                if (runEnd >= lineEnd) {
-                    x1 = lineW;
-                } else {
-                    x1 = CTLineGetOffsetForStringIndex(line, runEnd, NULL);
-                }
+                CGFloat x1 = (runEnd >= lineEnd)
+                    ? lineW
+                    : CTLineGetOffsetForStringIndex(line, runEnd, NULL);
                 if (x1 < x0) x1 = x0;
-                // 整行带底色（代码块/表格行）：延伸铺满到行尾，避免右侧留白。
-                if (x0 <= 1.0f && runEnd >= lineEnd && bounds.size.width > x1) {
-                    x1 = bounds.size.width;
-                }
                 CGFloat w = x1 - x0;
                 if (w > 0.5f) {
                     CGRect hr = CGRectMake(origins[i].x + x0,
                                            origins[i].y - descent,
-                                           w,
-                                           ascent + descent);
+                                           w, ascent + descent);
                     CGContextSetFillColorWithColor(ctx, color);
                     CGContextFillRect(ctx, hr);
                 }

@@ -157,8 +157,10 @@ static ChatBlock *ChatScrollCardBlock(NSDictionary *card)
 
     CGFloat maxW = [b.ctText maxLineWidth];
     CGSize natural = [b.ctText measureSizeForWidth:100000.0f];
-    b.cardContentWidth = MAX(ceilf(maxW) + 2.0f, 20.0f);
-    CGFloat h = ceilf(natural.height);
+    // +4pt 右侧安全边距（避免最后字形贴边/被裁）；高度 +1pt 防止末行
+    // 因字体 descent 取整被卡片视口裁掉一部分（"代码块/表格显示不全"）。
+    b.cardContentWidth = MAX(ceilf(maxW) + 4.0f, 20.0f);
+    CGFloat h = ceilf(natural.height) + 1.0f;
     if (h < 1.0f) h = (CGFloat)[displayLines count] * kChatScrollCardRowHeight;
     b.cardTextHeight = h;
     return b;

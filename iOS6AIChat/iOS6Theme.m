@@ -69,8 +69,8 @@ static NSString * const kHexLightBubbleAI       = @"#FFFFFF";  // white
 static NSString * const kHexLightBubbleAIB      = @"#D0D0D0";  // grey border
 static NSString * const kHexLightText           = @"#000000";  // black  // darker for contrast   // deep navy-charcoal
 static NSString * const kHexLightTextSecondary  = @"#666666";  // grey  // darker secondary   // cool grey
-static NSString * const kHexLightCodeBG         = @"#E7EEF0";  // v261130: 冷青灰凹槽（inset，比气泡底深，像内嵌屏幕）
-static NSString * const kHexLightInlineCodeBG   = @"#DCE9E3";  // v261130: 行内代码淡青玻璃 chip
+static NSString * const kHexLightCodeBG         = @"#ECECEE";  // v261216-B99: 中性灰（去青绿底色）
+static NSString * const kHexLightInlineCodeBG   = @"#E4E4E7";  // v261216-B99: 中性灰行内代码 chip
 static NSString * const kHexLightCodeBorder     = @"#D0D0D0";
 
 // Dark palette — v261103-39: 大修
@@ -92,9 +92,9 @@ static NSString * const kHexDarkBubbleAI        = @"#2C2C2E";  // v261103-39: �
 static NSString * const kHexDarkBubbleAIB       = @"#3A3A3C";  // v261103-39（was #2A2A2E）
 static NSString * const kHexDarkText            = @"#ECECF0";  // v261103-39: 提亮
 static NSString * const kHexDarkTextSecondary   = @"#B0B0BC";  // v261113: 再提亮（was #9A9AA8）DS 批评灰字对比度不足
-static NSString * const kHexDarkCodeBG          = @"#1F2E2A";  // v261130: 冷青灰凹槽（暗色，微青）
-static NSString * const kHexDarkInlineCodeBG    = @"#2C463E";  // v261130: 行内代码深色玻璃 chip
-static NSString * const kHexDarkCodeBorder      = @"#3A4A45";  // v261103-39（was #252525）
+static NSString * const kHexDarkCodeBG          = @"#24262B";  // v261216-B99: 中性深灰（去青绿底色）
+static NSString * const kHexDarkInlineCodeBG    = @"#33353B";  // v261216-B99: 中性深灰行内代码 chip
+static NSString * const kHexDarkCodeBorder      = @"#3C3D43";  // v261216-B99: 中性边框
 
 // Additional dark/light form-control colors for dark mode UI fix.
 // Light: standard iOS form controls (white bg / light grey)
@@ -168,8 +168,8 @@ static NSString * const kTokWinYellow = @"#FEBC2E";
 static NSString * const kTokWinGreen  = @"#28C840";
 
 // 引用 / 金属 / 工具卡
-static NSString * const kTokQuoteBGLight   = @"#EDF4F0";
-static NSString * const kTokQuoteBGDark    = @"#24322E";
+static NSString * const kTokQuoteBGLight   = @"#F0F0F2";  // v261216-B99: 中性灰引用底
+static NSString * const kTokQuoteBGDark    = @"#2A2C31";  // v261216-B99: 中性深灰引用底
 static NSString * const kTokMetalTopLight  = @"#FBFCFD";
 static NSString * const kTokMetalBotLight  = @"#C8CED5";
 static NSString * const kTokMetalBorderL   = @"#9AA2AB";
@@ -178,10 +178,10 @@ static NSString * const kTokMetalBotDark   = @"#22272E";
 static NSString * const kTokMetalBorderD   = @"#12161B";
 // v261205-READOUT（笔记13.8）：工具调用 = 仪器读数窗，不是纸卡/回执。
 // 深凹槽底 + 发光状态：调用中=主题色光带，完成=青瓷定格绿（非反色、色相保持）。
-static NSString * const kTokToolBGLight    = @"#E3E0D6";  // 浅色凹槽（比纸卡深，嵌入台面）
-static NSString * const kTokToolBGDark     = @"#161E1C";  // 深色凹槽（微青，像仪表窗）
-static NSString * const kTokToolBorderL    = @"#B7BAAC";
-static NSString * const kTokToolBorderD    = @"#2E3B37";
+static NSString * const kTokToolBGLight    = @"#E5E3DC";  // 浅色凹槽（比纸卡深，嵌入台面）
+static NSString * const kTokToolBGDark     = @"#1C1D21";  // v261216-B99: 中性深灰凹槽（去绿）
+static NSString * const kTokToolBorderL    = @"#C0BEB6";
+static NSString * const kTokToolBorderD    = @"#383A40";
 static NSString * const kTokReadoutLiveL   = @"#3A6FA5";  // 调用中光带（浅）
 static NSString * const kTokReadoutLiveD   = @"#7FB8E8";  // 调用中光带（深）
 static NSString * const kTokReadoutDoneL   = @"#2E7D5B";  // 完成定格（浅）

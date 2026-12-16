@@ -151,6 +151,31 @@ static NSString *_MDSanitizeInvisibles(NSString *s)
     return r;
 }
 
+// v261216-B99: iOS5/6 老字体缺少 ☐/☑/☒ 字形，直接渲染成豆腐块（任务列表
+// 截图里的方框问题）。统一映射为安全的 ASCII "[ ]" / "[x]"。
+static NSString *_MDSanitizeCheckboxes(NSString *s)
+{
+    if (!s || s.length == 0) return s;
+    if ([s rangeOfString:@"\u2610"].location == NSNotFound &&
+        [s rangeOfString:@"\u2611"].location == NSNotFound &&
+        [s rangeOfString:@"\u2612"].location == NSNotFound) {
+        return s;
+    }
+    NSUInteger len = s.length;
+    NSMutableString *r = [NSMutableString stringWithCapacity:len + 8];
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c == 0x2610) {
+            [r appendString:@"[ ]"];
+        } else if (c == 0x2611 || c == 0x2612) {
+            [r appendString:@"[x]"];
+        } else {
+            [r appendString:[s substringWithRange:NSMakeRange(i, 1)]];
+        }
+    }
+    return r;
+}
+
 #pragma mark - LaTeX → Unicode（v261207 反馈 #[AICHAT] 2026.12.07 22:59）
 
 // 命令按「完整名字精确匹配」，不做前缀匹配 —— \left 绝不会被 \le 吃掉变成
@@ -719,6 +744,7 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     // 剥离所有零宽/格式字符（原 NSCharacterSet 方案在 iOS 6 上剥离不彻底，
     // emoji 后残留变体选择符 → 渲染成 □ 并压住后一个字符）。
     markdown = _MDSanitizeInvisibles(markdown);
+    markdown = _MDSanitizeCheckboxes(markdown);
     // v261025-30: surrogate pair handling in the default case (below)
     // prevents the main crash cause. Defensive coding: nil-guards, range
     // bounds checks, and surrogate pair detection.
@@ -1351,9 +1377,10 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
                 // v261207-B82：行内公式衬线体 + LaTeX 子集转换，与块级同源。
                 UIFont *mathFont = _MDMathFont(baseFont);
                 NSString *display = _MDMathDisplay(content);
+                // v261216-B99: 数学符号不再带任何绿色/彩色底色。
                 AppendAttrString(out, display, mathFont,
                                  [iOS6Theme secondaryTextColor],
-                                 [iOS6Theme inlineCodeBackgroundColor], 0, 0);
+                                 nil, 0, 0);
                 i = close.location + 1;
                 continue;
             }
@@ -1718,8 +1745,9 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         // 刻度指示。用背景色空格而非几何字符（▰ 在 iOS5 是豆腐块）；等长替换、
         // 行数不变 → 高度同源，零结构风险。
         if (statusLoc > 0) {
+            // v261216-B99: 状态刻度块统一用主题强调色，不再用绿色做背景块。
             [cardLine addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
-                statusColor, NSBackgroundColorAttributeName, nil]
+                accent, NSBackgroundColorAttributeName, nil]
                               range:NSMakeRange(statusLoc - 1, 1)];
         }
 
@@ -1854,14 +1882,12 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     // v261207-B82：数学块改用衬线体 + LaTeX 子集转换（笔记：衬线体渲染）。
     UIFont *mathFont = _MDMathFont(baseFont);
     UIColor *fg = [iOS6Theme secondaryTextColor];
-    UIColor *bg = [iOS6Theme codeBackgroundColor];
-
-    // v261025-13: same clean style as code blocks — no │ prefix, no borders.
+    // v261216-B99: 数学块不再铺绿色底色（也不铺色块），纯衬线文本。
     AppendAttrString(out, @"\n", mathFont, fg, nil, 0, 0);
     for (NSString *line in lines) {
         NSString *display = _MDMathDisplay(line);
-        AppendAttrString(out, display.length > 0 ? display : @" ", mathFont, fg, bg, 0, 0);
-        AppendAttrString(out, @"\n", mathFont, fg, bg, 0, 0);
+        AppendAttrString(out, display.length > 0 ? display : @" ", mathFont, fg, nil, 0, 0);
+        AppendAttrString(out, @"\n", mathFont, fg, nil, 0, 0);
     }
     AppendAttrString(out, @"\n", mathFont, fg, nil, 0, 0);
 }
@@ -2174,67 +2200,106 @@ static UIColor *_MDTableHeaderColor(void)
     }
 }
 
+// v261216-B99: 横滑表格的行级模型 + 温和列宽上限。
+// 旧完成态表格不折行 → 单个长单元格把整张卡撑到极宽，手机上要横滑很久；
+// 旧流式表格按预算硬压列宽 → 文字被切得很碎（历史"过度换行"观感）。
+// 这里取中间值：每列上限 kMDScrollTableColumnCap 个显示列（中文算 2 列），
+// 超出才折行；多列表格仍可横向滑动，字不丢、列对齐。
+// 返回：每行一个 NSArray<NSString*>（逻辑行展开后的若干视觉行）。
+static const NSUInteger kMDScrollTableColumnCap = 44;
+
+static NSArray *MDBuildScrollTableRows(NSArray *rows)
+{
+    if (![rows isKindOfClass:[NSArray class]] || [rows count] == 0) return [NSArray array];
+
+    NSMutableArray *table = [NSMutableArray arrayWithCapacity:[rows count]];
+    NSUInteger maxCols = 0;
+    for (NSString *row in rows) {
+        if (![row isKindOfClass:[NSString class]]) continue;
+        NSString *body = row;
+        if ([body hasPrefix:@"|"]) body = [body substringFromIndex:1];
+        if ([body hasSuffix:@"|"] && body.length > 0) body = [body substringToIndex:body.length - 1];
+        NSArray *cells = [body componentsSeparatedByString:@"|"];
+        NSMutableArray *trimmed = [NSMutableArray arrayWithCapacity:[cells count]];
+        for (NSString *c in cells) {
+            NSString *clean = _MDCleanCellMarkup(c);
+            [trimmed addObject:[clean stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceCharacterSet]]];
+        }
+        BOOL isSeparator = YES;
+        for (NSString *c in trimmed) {
+            if (![c hasPrefix:@"-"] && c.length > 0) { isSeparator = NO; break; }
+        }
+        if (isSeparator) continue;
+        [table addObject:trimmed];
+        if ([trimmed count] > maxCols) maxCols = [trimmed count];
+    }
+    if (maxCols == 0 || [table count] == 0) return [NSArray array];
+
+    NSMutableArray *widths = [NSMutableArray arrayWithCapacity:maxCols];
+    for (NSUInteger c = 0; c < maxCols; c++) [widths addObject:@(2)];
+    for (NSArray *row in table) {
+        for (NSUInteger c = 0; c < [row count] && c < maxCols; c++) {
+            NSUInteger w = _MDTableColumns([row objectAtIndex:c]);
+            if (w > [[widths objectAtIndex:c] unsignedIntegerValue]) {
+                [widths replaceObjectAtIndex:c withObject:@(w)];
+            }
+        }
+    }
+    for (NSUInteger c = 0; c < maxCols; c++) {
+        NSUInteger w = [[widths objectAtIndex:c] unsignedIntegerValue];
+        if (w > kMDScrollTableColumnCap) w = kMDScrollTableColumnCap;
+        if (w < 2) w = 2;
+        [widths replaceObjectAtIndex:c withObject:@(w)];
+    }
+
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:[table count]];
+    for (NSArray *row in table) {
+        NSMutableArray *wrapped = [NSMutableArray arrayWithCapacity:maxCols];
+        NSUInteger maxLines = 1;
+        for (NSUInteger c = 0; c < maxCols; c++) {
+            NSString *cell = c < [row count] ? [row objectAtIndex:c] : @"";
+            NSUInteger w = [[widths objectAtIndex:c] unsignedIntegerValue];
+            NSArray *cellLines = _MDTableWrapCell(cell, w);
+            if (!cellLines || [cellLines count] == 0) cellLines = [NSArray arrayWithObject:@""];
+            [wrapped addObject:cellLines];
+            if ([cellLines count] > maxLines) maxLines = [cellLines count];
+        }
+        NSMutableArray *rowLines = [NSMutableArray arrayWithCapacity:maxLines];
+        for (NSUInteger ln = 0; ln < maxLines; ln++) {
+            NSMutableString *lnStr = [NSMutableString string];
+            for (NSUInteger c = 0; c < maxCols; c++) {
+                if (c > 0) [lnStr appendString:@"  "];
+                NSArray *cellLines = [wrapped objectAtIndex:c];
+                if (ln < [cellLines count]) {
+                    [lnStr appendString:[cellLines objectAtIndex:ln]];
+                } else {
+                    NSUInteger w = [[widths objectAtIndex:c] unsignedIntegerValue];
+                    for (NSUInteger k = 0; k < w; k++) [lnStr appendString:@" "];
+                }
+            }
+            [rowLines addObject:[NSString stringWithString:lnStr]];
+        }
+        [result addObject:rowLines];
+    }
+    return result;
+}
+
 + (NSArray *)scrollCardDisplayLinesForType:(NSString *)type rows:(NSArray *)rows
 {
     if (![rows isKindOfClass:[NSArray class]] || [rows count] == 0) return [NSArray array];
 
     if ([type isEqualToString:@"T"]) {
-        // 表格：每行格式化成定宽列（列间 2 空格、无 "|"、不折行）。
-        // 横滑卡片本来就允许横向滚动，所以列宽取「该列最宽内容」，不再压缩
-        // 折行 —— 字一个不丢，列也对齐。
-        NSMutableArray *table = [NSMutableArray arrayWithCapacity:[rows count]];
-        NSUInteger maxCols = 0;
-        for (NSString *row in rows) {
-            if (![row isKindOfClass:[NSString class]]) continue;
-            NSString *body = row;
-            if ([body hasPrefix:@"|"]) body = [body substringFromIndex:1];
-            if ([body hasSuffix:@"|"] && body.length > 0) body = [body substringToIndex:body.length - 1];
-            NSArray *cells = [body componentsSeparatedByString:@"|"];
-            NSMutableArray *trimmed = [NSMutableArray arrayWithCapacity:[cells count]];
-            for (NSString *c in cells) {
-                NSString *clean = _MDCleanCellMarkup(c);
-                [trimmed addObject:[clean stringByTrimmingCharactersInSet:
-                                    [NSCharacterSet whitespaceCharacterSet]]];
-            }
-            BOOL isSeparator = YES;
-            for (NSString *c in trimmed) {
-                if (![c hasPrefix:@"-"] && c.length > 0) { isSeparator = NO; break; }
-            }
-            if (isSeparator) continue;   // 与文档内表格一致：分隔行不显示
-            [table addObject:trimmed];
-            if ([trimmed count] > maxCols) maxCols = [trimmed count];
-        }
-        if (maxCols == 0 || [table count] == 0) return [NSArray array];
-
-        NSMutableArray *widths = [NSMutableArray arrayWithCapacity:maxCols];
-        for (NSUInteger c = 0; c < maxCols; c++) [widths addObject:@(2)];
-        for (NSArray *row in table) {
-            for (NSUInteger c = 0; c < [row count] && c < maxCols; c++) {
-                NSUInteger w = _MDTableColumns([row objectAtIndex:c]);
-                if (w > [[widths objectAtIndex:c] unsignedIntegerValue]) {
-                    [widths replaceObjectAtIndex:c withObject:@(w)];
-                }
-            }
-        }
-
-        NSMutableArray *lines = [NSMutableArray arrayWithCapacity:[table count]];
-        for (NSArray *row in table) {
-            NSMutableString *ln = [NSMutableString string];
-            for (NSUInteger c = 0; c < maxCols; c++) {
-                if (c > 0) [ln appendString:@"  "];
-                NSString *cell = c < [row count] ? [row objectAtIndex:c] : @"";
-                [ln appendString:cell];
-                NSUInteger w = _MDTableColumns(cell);
-                NSUInteger target = [[widths objectAtIndex:c] unsignedIntegerValue];
-                while (w < target) { [ln appendString:@" "]; w++; }
-            }
-            [lines addObject:ln];
+        NSArray *rowObjs = MDBuildScrollTableRows(rows);
+        if ([rowObjs count] == 0) return [NSArray array];
+        NSMutableArray *lines = [NSMutableArray array];
+        for (NSArray *oneRow in rowObjs) {
+            [lines addObjectsFromArray:oneRow];
         }
         return lines;
     }
 
-    // 代码块：保留原始行；tab 展开成 4 空格（UILabel 不做 tab stop，展开后
-    // 列对齐才正确），空行用 1 个空格占位以保证行数不变。
+    // 代码块：保留原始行；tab 展开成 4 空格（不折行，横滑看全）。
     NSMutableArray *lines = [NSMutableArray arrayWithCapacity:[rows count]];
     for (NSString *ln in rows) {
         if (![ln isKindOfClass:[NSString class]]) continue;
@@ -2249,8 +2314,9 @@ static UIColor *_MDTableHeaderColor(void)
                                                 baseFont:(UIFont *)baseFont
                                                rowHeight:(CGFloat)rowHeight
 {
-    NSArray *lines = [self scrollCardDisplayLinesForType:type rows:rows];
-    if ([lines count] == 0) return nil;
+    if (![rows isKindOfClass:[NSArray class]] || [rows count] == 0) return nil;
+    if (![type isKindOfClass:[NSString class]] || type.length == 0) type = @"T";
+    if (!baseFont) baseFont = [UIFont systemFontOfSize:12.0f];
 
     CGFloat rh = (rowHeight > 0.0f) ? rowHeight : 18.0f;
     UIFont *mono = [UIFont fontWithName:@"Courier" size:baseFont.pointSize] ?: baseFont;
@@ -2258,6 +2324,8 @@ static UIColor *_MDTableHeaderColor(void)
         initWithString:@""] autorelease];
 
     if ([type isEqualToString:@"T"]) {
+        NSArray *rowObjs = MDBuildScrollTableRows(rows);
+        if ([rowObjs count] == 0) return nil;
         UIFont *monoBold = [UIFont fontWithName:@"Courier-Bold" size:baseFont.pointSize] ?: mono;
         UIColor *headerBg = _MDTableHeaderBg();
         UIColor *bodyBg1 = _MDTableBodyBg1();
@@ -2265,17 +2333,20 @@ static UIColor *_MDTableHeaderColor(void)
         UIColor *textColor = [iOS6Theme textColor];
         UIColor *headerColor = _MDTableHeaderColor();
         NSUInteger r = 0;
-        for (NSString *line in lines) {
+        for (NSArray *rowLines in rowObjs) {
             BOOL isHeader = (r == 0);
             UIColor *bg = isHeader ? headerBg : ((r % 2 == 1) ? bodyBg1 : bodyBg2);
-            AppendAttrString(out, line,
-                             isHeader ? monoBold : mono,
-                             isHeader ? headerColor : textColor,
-                             bg, 0, 0);
-            AppendAttrString(out, @"\n", mono, textColor, bg, 0, 0);
+            UIFont *rowFont = isHeader ? monoBold : mono;
+            UIColor *rowColor = isHeader ? headerColor : textColor;
+            for (NSString *line in rowLines) {
+                AppendAttrString(out, line, rowFont, rowColor, bg, 0, 0);
+                AppendAttrString(out, @"\n", rowFont, rowColor, bg, 0, 0);
+            }
             r++;
         }
     } else {
+        NSArray *lines = [self scrollCardDisplayLinesForType:type rows:rows];
+        if ([lines count] == 0) return nil;
         // 代码块：行号 gutter + 语法高亮，与文档内 _appendFencedCode 同一套
         // 函数与配色；不折行（横滑看全）。
         UIColor *codeBG = [iOS6Theme codeTerminalBgColor];
@@ -2300,16 +2371,28 @@ static UIColor *_MDTableHeaderColor(void)
 
     if (out.length == 0) return nil;
 
-    // 行高锁死 rowHeight：与 ChatMessageCell 的 kScrollCardRowH 完全一致，
-    // 渲染出的每行高度 = 高度测量用的每行高度（三处同源，不会跳变）。
-    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-    ps.minimumLineHeight = rh;
-    ps.maximumLineHeight = rh;
-    ps.lineBreakMode = NSLineBreakByClipping;
-    [out addAttribute:NSParagraphStyleAttributeName value:ps range:NSMakeRange(0, out.length)];
-    [ps release];
+    // 行高锁死 rowHeight（iOS5 上没有 NSMutableParagraphStyle：直接跳过，
+    // 由 CoreText 自然行高 + 同一测量/绘制结果兜底，不能对 nil 类/常量调用）。
+    Class psClass = NSClassFromString(@"NSMutableParagraphStyle");
+    if (psClass) {
+        NSMutableParagraphStyle *ps = (NSMutableParagraphStyle *)[[psClass alloc] init];
+        if (ps) {
+            if ([ps respondsToSelector:@selector(setMinimumLineHeight:)]) {
+                [ps setMinimumLineHeight:rh];
+            }
+            if ([ps respondsToSelector:@selector(setMaximumLineHeight:)]) {
+                [ps setMaximumLineHeight:rh];
+            }
+            if ([ps respondsToSelector:@selector(setLineBreakMode:)]) {
+                [ps setLineBreakMode:NSLineBreakByClipping];
+            }
+            [out addAttribute:@"NSParagraphStyle" value:ps
+                        range:NSMakeRange(0, out.length)];
+            [ps release];
+        }
+    }
 
-    // 去掉末尾换行，否则 UILabel 会多算出一行空行。
+    // 去掉末尾换行，否则会多算出一行空行。
     if ([[out string] hasSuffix:@"\n"]) {
         [out deleteCharactersInRange:NSMakeRange(out.length - 1, 1)];
     }
