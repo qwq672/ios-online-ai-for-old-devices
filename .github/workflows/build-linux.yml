@@ -181,3 +181,10 @@ jobs:
             True iOS 6+ compatibility.
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: false
+      # v261216-CHATV2: 编译验证新聊天展示栈（FLAT_REFACTOR=1 独立变体），
+      # 仅验证编译，不发布产物；默认正式版仍走旧实现。
+      - name: Build chat v2 variant (compile validation)
+        run: |
+          make clean || true
+          make package FLAT_REFACTOR=1 TARGET="iphone:clang:7.1:6.0" 2>&1 | tail -80 || true
+          make package FLAT_REFACTOR=1 TARGET="iphone:clang:7.1:6.0"

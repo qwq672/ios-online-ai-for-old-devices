@@ -84,7 +84,7 @@ iOS6AIChat_INFOPLIST_FILE = iOS6AIChat/Resources/iOS6AIChat-Info.plist
 iOS6AIChat_PREFIX_HEADER = iOS6AIChat/iOS6AIChat-Prefix.pch
 
 # === Frameworks ==========================================================
-iOS6AIChat_FRAMEWORKS = UIKit Foundation CoreGraphics CFNetwork
+iOS6AIChat_FRAMEWORKS = UIKit Foundation CoreGraphics CoreText CFNetwork
 # v261103-25: mbedTLS 源文件直接编译（不用静态库）
 # v261113: 共享 C 层（SSE 解析器等）
 iOS6AIChat_C_FILES = $(shell ls mbedtls/src/*.c 2>/dev/null) shared/sse.c shared/openai_api.c shared/tool_call.c shared/markdown_ast.c
@@ -108,14 +108,19 @@ iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fno-objc-exceptions \
         -IiOS6AIChat/Views -IiOS6AIChat/Controllers -IiOS6AIChat/Resources \
         -Ishared \
         -Imbedtls/include -Imbedtls/include/mbedtls -Imbedtls/src
-iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CFNetwork -framework Security
+iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText -framework CFNetwork -framework Security
 
 # === 扁平重构测试变体 (v261216) ==========================================
 # 默认（不传参）构建 = 正式版，行为与历史版本完全一致（isFlatUI 跟随系统）。
 # 传 FLAT_REFACTOR=1 才启用：强制聊天系统扁平 UI + 渲染/测高/缓存同源管线 +
 # 独立 bundle id（见 iOS6AIChat-Info-flatrefactor.plist），可与正式版并存安装。
 ifdef FLAT_REFACTOR
-iOS6AIChat_CFLAGS += -DAICHAT_FLAT_REFACTOR
+iOS6AIChat_CFLAGS += -DAICHAT_FLAT_REFACTOR -DAICHAT_CHAT_V2
+iOS6AIChat_OBJC_FILES += \
+    iOS6AIChat/Services/ChatTextView.m \
+    iOS6AIChat/Services/ChatDocument.m \
+    iOS6AIChat/Services/ChatLayoutEngine.m \
+    iOS6AIChat/Views/ChatMessageCellV2.m
 iOS6AIChat_INFOPLIST_FILE = iOS6AIChat/Resources/iOS6AIChat-Info-flatrefactor.plist
 endif
 

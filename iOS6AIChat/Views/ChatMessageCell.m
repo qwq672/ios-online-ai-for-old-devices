@@ -2,6 +2,10 @@
 //  ChatMessageCell.m
 //  iOS6AIChat
 //
+//  旧版 cell 实现：默认构建继续使用；定义 AICHAT_CHAT_V2 时由
+//  ChatMessageCellV2.m 提供同名实现（本文件整体跳过）。
+#ifndef AICHAT_CHAT_V2
+//
 //  Major rewrite for v261018:
 //    1. Cached message heights (NSMutableDictionary keyed by messageID +
 //       width) so we don't recompute Markdown on every height query —
@@ -3104,3 +3108,5 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
 }
 
 @end
+
+#endif // !AICHAT_CHAT_V2

@@ -1,0 +1,616 @@
+//
+//  ChatTextView.m
+//  iOS6AIChat
+//
+//  见 .h 顶部说明。MRC，iOS 5 安全（仅使用 CoreText 3.2+ / UIKit 4+ API）。
+//
+
+#import "ChatTextView.h"
+#import "iOS6Theme.h"
+#import <CoreText/CoreText.h>
+
+static NSString * const kChatBackgroundAttrName = @"ChatBackgroundColor";
+static NSString * const kChatLinkAttrName       = @"ChatLink";
+static NSString * const kChatAttachmentAttrName = @"NSAttachment";
+
+#pragma mark - Paragraph style conversion
+
+// NSParagraphStyle -> CTParagraphStyle。iOS 5 上部分属性不存在，逐个用
+// respondsToSelector 守卫；value 指针必须活到 CTParagraphStyleCreate 返回，
+// 所以所有局部变量都声明在函数作用域顶部。
+static CTParagraphStyleRef ChatCreateCTParagraphStyle(NSParagraphStyle *ps)
+{
+    if (!ps) return NULL;
+
+    CTParagraphStyleSetting settings[12];
+    int n = 0;
+
+    CTTextAlignment align = kCTLeftTextAlignment;
+    switch ([ps alignment]) {
+        case NSTextAlignmentCenter:    align = kCTCenterTextAlignment; break;
+        case NSTextAlignmentRight:     align = kCTRightTextAlignment; break;
+        case NSTextAlignmentJustified: align = kCTJustifiedTextAlignment; break;
+        default:                       align = kCTLeftTextAlignment; break;
+    }
+    settings[n].spec = kCTParagraphStyleSpecifierAlignment;
+    settings[n].valueSize = sizeof(CTTextAlignment);
+    settings[n].value = &align;
+    n++;
+
+    CTLineBreakMode lbm = kCTLineBreakByWordWrapping;
+    switch ([ps lineBreakMode]) {
+        case NSLineBreakByCharWrapping:     lbm = kCTLineBreakByCharWrapping; break;
+        case NSLineBreakByClipping:         lbm = kCTLineBreakByClipping; break;
+        case NSLineBreakByTruncatingHead:   lbm = kCTLineBreakByTruncatingHead; break;
+        case NSLineBreakByTruncatingTail:   lbm = kCTLineBreakByTruncatingTail; break;
+        case NSLineBreakByTruncatingMiddle: lbm = kCTLineBreakByTruncatingMiddle; break;
+        default:                            lbm = kCTLineBreakByWordWrapping; break;
+    }
+    settings[n].spec = kCTParagraphStyleSpecifierLineBreakMode;
+    settings[n].valueSize = sizeof(CTLineBreakMode);
+    settings[n].value = &lbm;
+    n++;
+
+    CGFloat lineSpacing = 0, paraSpacing = 0, paraSpacingBefore = 0;
+    CGFloat headIndent = 0, tailIndent = 0, firstLineHeadIndent = 0;
+    CGFloat minLineHeight = 0, maxLineHeight = 0, lineHeightMultiple = 0;
+
+    if ([ps respondsToSelector:@selector(lineSpacing)]) {
+        lineSpacing = [ps lineSpacing];
+        settings[n].spec = kCTParagraphStyleSpecifierLineSpacing;
+        settings[n].valueSize = sizeof(CGFloat);
+        settings[n].value = &lineSpacing;
+        n++;
+    }
+    if ([ps respondsToSelector:@selector(paragraphSpacing)]) {
+        paraSpacing = [ps paragraphSpacing];
+        settings[n].spec = kCTParagraphStyleSpecifierParagraphSpacing;
+        settings[n].valueSize = sizeof(CGFloat);
+        settings[n].value = &paraSpacing;
+        n++;
+    }
+    if ([ps respondsToSelector:@selector(paragraphSpacingBefore)]) {
+        paraSpacingBefore = [ps paragraphSpacingBefore];
+        settings[n].spec = kCTParagraphStyleSpecifierParagraphSpacingBefore;
+        settings[n].valueSize = sizeof(CGFloat);
+        settings[n].value = &paraSpacingBefore;
+        n++;
+    }
+    if ([ps respondsToSelector:@selector(headIndent)]) {
+        headIndent = [ps headIndent];
+        settings[n].spec = kCTParagraphStyleSpecifierHeadIndent;
+        settings[n].valueSize = sizeof(CGFloat);
+        settings[n].value = &headIndent;
+        n++;
+    }
+    if ([ps respondsToSelector:@selector(tailIndent)]) {
+        tailIndent = [ps tailIndent];
+        settings[n].spec = kCTParagraphStyleSpecifierTailIndent;
+        settings[n].valueSize = sizeof(CGFloat);
+        settings[n].value = &tailIndent;
+        n++;
+    }
+    if ([ps respondsToSelector:@selector(firstLineHeadIndent)]) {
+        firstLineHeadIndent = [ps firstLineHeadIndent];
+        settings[n].spec = kCTParagraphStyleSpecifierFirstLineHeadIndent;
+        settings[n].valueSize = sizeof(CGFloat);
+        settings[n].value = &firstLineHeadIndent;
+        n++;
+    }
+    if ([ps respondsToSelector:@selector(minimumLineHeight)]) {
+        minLineHeight = [ps minimumLineHeight];
+        settings[n].spec = kCTParagraphStyleSpecifierMinimumLineHeight;
+        settings[n].valueSize = sizeof(CGFloat);
+        settings[n].value = &minLineHeight;
+        n++;
+    }
+    if ([ps respondsToSelector:@selector(maximumLineHeight)]) {
+        maxLineHeight = [ps maximumLineHeight];
+        settings[n].spec = kCTParagraphStyleSpecifierMaximumLineHeight;
+        settings[n].valueSize = sizeof(CGFloat);
+        settings[n].value = &maxLineHeight;
+        n++;
+    }
+    if ([ps respondsToSelector:@selector(lineHeightMultiple)]) {
+        lineHeightMultiple = [ps lineHeightMultiple];
+        if (lineHeightMultiple > 0.0f) {
+            settings[n].spec = kCTParagraphStyleSpecifierLineHeightMultiple;
+            settings[n].valueSize = sizeof(CGFloat);
+            settings[n].value = &lineHeightMultiple;
+            n++;
+        }
+    }
+
+    return CTParagraphStyleCreate(settings, n);
+}
+
+#pragma mark - Attachment fallback
+
+// iOS 7+ 的内联图片以 NSTextAttachment (U+FFFC) 形式存在，CoreText 无法直接
+// 绘制 NSTextAttachment。这里将其降级为「[图]」文本占位，保证渲染/测量同源且
+// 不出现豆腐块；iOS 5/6 的 MarkdownParser 本身已走「[图:alt]」占位，不受影响。
+static NSAttributedString *ChatReplaceAttachments(NSAttributedString *attr)
+{
+    NSUInteger len = attr.length;
+    if (len == 0) return attr;
+
+    NSMutableArray *ranges = nil;
+    NSUInteger pos = 0;
+    while (pos < len) {
+        NSRange eff;
+        NSDictionary *attrs = [attr attributesAtIndex:pos
+                                longestEffectiveRange:&eff
+                                              inRange:NSMakeRange(pos, len - pos)];
+        if ([attrs objectForKey:kChatAttachmentAttrName]) {
+            if (!ranges) ranges = [NSMutableArray array];
+            [ranges addObject:[NSValue valueWithRange:eff]];
+        }
+        NSUInteger next = NSMaxRange(eff);
+        if (next <= pos) break;
+        pos = next;
+    }
+    if (!ranges) return attr;
+
+    NSMutableAttributedString *m = [[attr mutableCopy] autorelease];
+    UIFont *fallbackFont = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
+    UIColor *fallbackColor = [iOS6Theme textColor];
+    NSString *repl = @"[图]";
+    NSUInteger replLen = repl.length;
+
+    for (NSInteger i = (NSInteger)[ranges count] - 1; i >= 0; i--) {
+        NSRange r = [[ranges objectAtIndex:(NSUInteger)i] rangeValue];
+        if (r.location + r.length > m.length) continue;
+        [m replaceCharactersInRange:r withString:repl];
+        NSRange nr = NSMakeRange(r.location, replLen);
+        if (nr.location + nr.length > m.length) continue;
+        [m removeAttribute:kChatAttachmentAttrName range:nr];
+        if ([m attribute:NSFontAttributeName atIndex:nr.location effectiveRange:NULL] == nil) {
+            [m addAttribute:NSFontAttributeName value:fallbackFont range:nr];
+        }
+        if ([m attribute:NSForegroundColorAttributeName atIndex:nr.location effectiveRange:NULL] == nil) {
+            [m addAttribute:NSForegroundColorAttributeName value:fallbackColor range:nr];
+        }
+    }
+    return m;
+}
+
+#pragma mark - Background drawing
+
+static void ChatDrawBackgrounds(CFAttributedStringRef attr,
+                                CTFrameRef frame,
+                                CGContextRef ctx,
+                                CGRect bounds)
+{
+    CFArrayRef lines = CTFrameGetLines(frame);
+    CFIndex lineCount = lines ? CFArrayGetCount(lines) : 0;
+    if (lineCount <= 0) return;
+
+    CGPoint *origins = (CGPoint *)malloc(sizeof(CGPoint) * (size_t)lineCount);
+    if (!origins) return;
+    CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), origins);
+
+    CFIndex attrLen = CFAttributedStringGetLength(attr);
+    if (attrLen <= 0) {
+        free(origins);
+        return;
+    }
+
+    for (CFIndex i = 0; i < lineCount; i++) {
+        CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
+        CFRange lineRange = CTLineGetStringRange(line);
+        CFIndex lineStart = lineRange.location;
+        CFIndex lineEnd = lineRange.location + lineRange.length;
+        if (lineEnd > attrLen) lineEnd = attrLen;
+        if (lineStart < 0) lineStart = 0;
+
+        CGFloat ascent = 0, descent = 0, leading = 0;
+        CGFloat lineW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+        (void)leading;
+
+        CFIndex p = lineStart;
+        while (p < lineEnd) {
+            CFRange eff;
+            CGColorRef color = (CGColorRef)CFAttributedStringGetAttributeAndLongestEffectiveRange(
+                attr, p, (CFStringRef)kChatBackgroundAttrName,
+                CFRangeMake(0, attrLen), &eff);
+            CFIndex runStart = eff.location;
+            CFIndex runEnd = eff.location + eff.length;
+            if (runStart < p) runStart = p;
+            if (runEnd > lineEnd) runEnd = lineEnd;
+            if (runEnd <= p) break;
+
+            if (color) {
+                CGFloat x0 = CTLineGetOffsetForStringIndex(line, runStart, NULL);
+                CGFloat x1 = 0;
+                if (runEnd >= lineEnd) {
+                    x1 = lineW;
+                } else {
+                    x1 = CTLineGetOffsetForStringIndex(line, runEnd, NULL);
+                }
+                if (x1 < x0) x1 = x0;
+                // 整行带底色（代码块/表格行）：延伸铺满到行尾，避免右侧留白。
+                if (x0 <= 1.0f && runEnd >= lineEnd && bounds.size.width > x1) {
+                    x1 = bounds.size.width;
+                }
+                CGFloat w = x1 - x0;
+                if (w > 0.5f) {
+                    CGRect hr = CGRectMake(origins[i].x + x0,
+                                           origins[i].y - descent,
+                                           w,
+                                           ascent + descent);
+                    CGContextSetFillColorWithColor(ctx, color);
+                    CGContextFillRect(ctx, hr);
+                }
+            }
+            p = runEnd;
+        }
+    }
+
+    free(origins);
+}
+
+#pragma mark - ChatCTText
+
+@implementation ChatCTText
+
+- (id)initWithAttributedString:(NSAttributedString *)attr
+{
+    self = [super init];
+    if (!self) return nil;
+
+    if (!attr) {
+        attr = [[[NSAttributedString alloc] initWithString:@""] autorelease];
+    }
+    NSAttributedString *src = ChatReplaceAttachments(attr);
+    NSString *str = [src string] ?: @"";
+
+    CFMutableAttributedStringRef out = CFAttributedStringCreateMutable(kCFAllocatorDefault, 0);
+    if (!out) {
+        [self release];
+        return nil;
+    }
+    CFAttributedStringReplaceString(out, CFRangeMake(0, 0), (CFStringRef)str);
+
+    UIFont *defaultFont = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
+    UIColor *defaultColor = [iOS6Theme textColor];
+
+    NSUInteger len = src.length;
+    NSUInteger pos = 0;
+    BOOL hasBg = NO;
+    while (pos < len) {
+        NSRange eff;
+        NSDictionary *attrs = [src attributesAtIndex:pos
+                                longestEffectiveRange:&eff
+                                              inRange:NSMakeRange(pos, len - pos)];
+        if (eff.length == 0) break;
+        CFRange r = CFRangeMake((CFIndex)eff.location, (CFIndex)eff.length);
+
+        UIFont *font = [attrs objectForKey:NSFontAttributeName];
+        if (![font isKindOfClass:[UIFont class]]) font = defaultFont;
+        CTFontRef ctFont = CTFontCreateWithName((CFStringRef)[font fontName],
+                                                [font pointSize], NULL);
+        if (ctFont) {
+            CFAttributedStringSetAttribute(out, r, kCTFontAttributeName, ctFont);
+            CFRelease(ctFont);
+        }
+
+        UIColor *fg = [attrs objectForKey:NSForegroundColorAttributeName];
+        if (![fg isKindOfClass:[UIColor class]]) fg = defaultColor;
+        CGColorRef fgCG = [fg CGColor];
+        if (fgCG) {
+            CFAttributedStringSetAttribute(out, r, kCTForegroundColorAttributeName, fgCG);
+        }
+
+        UIColor *bg = [attrs objectForKey:NSBackgroundColorAttributeName];
+        if ([bg isKindOfClass:[UIColor class]]) {
+            CGColorRef bgCG = [bg CGColor];
+            if (bgCG) {
+                CFAttributedStringSetAttribute(out, r,
+                    (CFStringRef)kChatBackgroundAttrName, bgCG);
+                hasBg = YES;
+            }
+        }
+
+        id underline = [attrs objectForKey:NSUnderlineStyleAttributeName];
+        if (underline) {
+            CFAttributedStringSetAttribute(out, r, kCTUnderlineStyleAttributeName,
+                                           (CFTypeRef)underline);
+        }
+
+        NSParagraphStyle *ps = [attrs objectForKey:NSParagraphStyleAttributeName];
+        if ([ps isKindOfClass:[NSParagraphStyle class]]) {
+            CTParagraphStyleRef cps = ChatCreateCTParagraphStyle(ps);
+            if (cps) {
+                CFAttributedStringSetAttribute(out, r, kCTParagraphStyleAttributeName, cps);
+                CFRelease(cps);
+            }
+        }
+
+        id link = [attrs objectForKey:NSLinkAttributeName];
+        if ([link isKindOfClass:[NSURL class]]) {
+            link = [(NSURL *)link absoluteString];
+        }
+        if ([link isKindOfClass:[NSString class]] && [(NSString *)link length] > 0) {
+            CFAttributedStringSetAttribute(out, r,
+                (CFStringRef)kChatLinkAttrName, (CFTypeRef)link);
+        }
+
+        NSUInteger next = NSMaxRange(eff);
+        if (next <= pos) break;
+        pos = next;
+    }
+
+    _ctAttr = out;   // owns +1
+    _ctFramesetter = CTFramesetterCreateWithAttributedString(out);
+    _plainString = [str copy];
+    _length = str.length;
+    _hasBackground = hasBg;
+    return self;
+}
+
++ (ChatCTText *)textWithString:(NSString *)string font:(UIFont *)font color:(UIColor *)color
+{
+    NSString *s = string ?: @"";
+    NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
+    if (font) [attrs setObject:font forKey:NSFontAttributeName];
+    if (color) [attrs setObject:color forKey:NSForegroundColorAttributeName];
+    NSAttributedString *a = [[[NSAttributedString alloc] initWithString:s
+                                                             attributes:attrs] autorelease];
+    return [[[ChatCTText alloc] initWithAttributedString:a] autorelease];
+}
+
+- (void)dealloc
+{
+    if (_ctFramesetter) { CFRelease(_ctFramesetter); _ctFramesetter = NULL; }
+    if (_ctAttr) { CFRelease(_ctAttr); _ctAttr = NULL; }
+    [_plainString release];
+    _plainString = nil;
+    [super dealloc];
+}
+
+- (NSUInteger)length
+{
+    return _length;
+}
+
+- (CGSize)measureSizeForWidth:(CGFloat)width
+{
+    if (!_ctFramesetter || _length == 0 || width <= 0.0f) return CGSizeZero;
+    CGSize constraint = CGSizeMake(width, CGFLOAT_MAX);
+    CFRange fitRange = CFRangeMake(0, 0);
+    CGSize sz = CTFramesetterSuggestFrameSizeWithConstraints(
+        _ctFramesetter, CFRangeMake(0, (CFIndex)_length), NULL, constraint, &fitRange);
+    sz.width = ceilf(sz.width);
+    sz.height = ceilf(sz.height);
+    if (sz.height < 0) sz.height = 0;
+    return sz;
+}
+
+- (CGFloat)maxLineWidth
+{
+    if (!_ctAttr || _length == 0) return 0.0f;
+    CTTypesetterRef ts = CTTypesetterCreateWithAttributedString(_ctAttr);
+    if (!ts) return 0.0f;
+    CFIndex start = 0;
+    CFIndex len = (CFIndex)_length;
+    CGFloat maxW = 0.0f;
+    while (start < len) {
+        CFIndex count = CTTypesetterSuggestLineBreak(ts, start, 1000000.0);
+        if (count <= 0) count = 1;
+        CTLineRef line = CTTypesetterCreateLine(ts, CFRangeMake(start, count));
+        if (line) {
+            CGFloat w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+            if (w > maxW) maxW = w;
+            CFRelease(line);
+        }
+        start += count;
+    }
+    CFRelease(ts);
+    return ceilf(maxW);
+}
+
+- (CGFloat)maxLineWidthForWidth:(CGFloat)width
+{
+    if (!_ctAttr || _length == 0 || width <= 0.0f) return 0.0f;
+    CTTypesetterRef ts = CTTypesetterCreateWithAttributedString(_ctAttr);
+    if (!ts) return 0.0f;
+    CFIndex start = 0;
+    CFIndex len = (CFIndex)_length;
+    CGFloat maxW = 0.0f;
+    while (start < len) {
+        CFIndex count = CTTypesetterSuggestLineBreak(ts, start, (double)width);
+        if (count <= 0) count = 1;
+        CTLineRef line = CTTypesetterCreateLine(ts, CFRangeMake(start, count));
+        if (line) {
+            CGFloat w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+            if (w > maxW) maxW = w;
+            CFRelease(line);
+        }
+        start += count;
+    }
+    CFRelease(ts);
+    return ceilf(maxW);
+}
+
+- (void)drawInContext:(CGContextRef)ctx bounds:(CGRect)bounds
+{
+    if (!_ctFramesetter || !ctx || bounds.size.width <= 0.0f || bounds.size.height <= 0.0f) {
+        return;
+    }
+    CGContextSaveGState(ctx);
+    CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+    // UIKit 坐标（y 向下）→ CoreText 坐标（y 向上）。
+    CGContextTranslateCTM(ctx, 0, bounds.size.height);
+    CGContextScaleCTM(ctx, 1, -1);
+
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathAddRect(path, NULL, CGRectMake(0, 0, bounds.size.width, bounds.size.height));
+    CTFrameRef frame = CTFramesetterCreateFrame(_ctFramesetter,
+                                                CFRangeMake(0, 0), path, NULL);
+    CFRelease(path);
+    if (frame) {
+        if (_hasBackground) {
+            ChatDrawBackgrounds(_ctAttr, frame, ctx, bounds);
+        }
+        CTFrameDraw(frame, ctx);
+        CFRelease(frame);
+    }
+    CGContextRestoreGState(ctx);
+}
+
+- (NSString *)urlAtPoint:(CGPoint)point inBounds:(CGRect)bounds
+{
+    if (!_ctFramesetter || _length == 0 ||
+        bounds.size.width <= 0.0f || bounds.size.height <= 0.0f) {
+        return nil;
+    }
+    // UIKit point (origin top-left) -> CoreText point (origin bottom-left).
+    CGPoint p = CGPointMake(point.x, bounds.size.height - point.y);
+
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathAddRect(path, NULL, CGRectMake(0, 0, bounds.size.width, bounds.size.height));
+    CTFrameRef frame = CTFramesetterCreateFrame(_ctFramesetter,
+                                                CFRangeMake(0, 0), path, NULL);
+    CFRelease(path);
+    if (!frame) return nil;
+
+    NSString *result = nil;
+    CFArrayRef lines = CTFrameGetLines(frame);
+    CFIndex lineCount = lines ? CFArrayGetCount(lines) : 0;
+    CGPoint *origins = NULL;
+    if (lineCount > 0) {
+        origins = (CGPoint *)malloc(sizeof(CGPoint) * (size_t)lineCount);
+        if (origins) CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), origins);
+    }
+
+    for (CFIndex i = 0; i < lineCount && origins && !result; i++) {
+        CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
+        CGFloat ascent = 0, descent = 0, leading = 0;
+        CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+        (void)leading;
+        CGFloat top = origins[i].y + ascent + 4.0f;
+        CGFloat bottom = origins[i].y - descent - 4.0f;
+        if (p.y > top || p.y < bottom) continue;
+
+        CGPoint linePoint = CGPointMake(p.x - origins[i].x, p.y - origins[i].y);
+        CFIndex idx = CTLineGetStringIndexForPosition(line, linePoint);
+        if (idx == kCFNotFound) continue;
+        if (idx >= (CFIndex)_length) idx = (CFIndex)_length - 1;
+        if (idx < 0) continue;
+
+        // 1) 显式链接属性（markdown [label](url) / ![alt](url)）
+        for (CFIndex off = 0; off < 2 && !result; off++) {
+            CFIndex ci = idx - off;
+            if (ci < 0 || ci >= (CFIndex)_length) continue;
+            CFTypeRef link = CFAttributedStringGetAttribute(_ctAttr, ci,
+                (CFStringRef)kChatLinkAttrName, NULL);
+            if (link) {
+                result = [(NSString *)link copy];
+                break;
+            }
+        }
+        if (result) break;
+
+        // 2) 裸 URL：只对命中的这一行跑 NSDataDetector（成本可控）。
+        CFRange lr = CTLineGetStringRange(line);
+        if (lr.location < 0) continue;
+        NSUInteger loc = (NSUInteger)lr.location;
+        if (loc >= _length) continue;
+        NSUInteger lLen = (NSUInteger)lr.length;
+        if (loc + lLen > _length) lLen = _length - loc;
+        if (lLen == 0) continue;
+        NSString *lineStr = [_plainString substringWithRange:NSMakeRange(loc, lLen)];
+        static NSDataDetector *detector = nil;
+        if (!detector) {
+            detector = [[NSDataDetector dataDetectorWithTypes:NSTextCheckingTypeLink
+                                                        error:NULL] retain];
+        }
+        if (!detector) continue;
+        NSArray *matches = [detector matchesInString:lineStr
+                                             options:0
+                                               range:NSMakeRange(0, lineStr.length)];
+        for (NSTextCheckingResult *m in matches) {
+            if (m.resultType != NSTextCheckingTypeLink || !m.URL) continue;
+            NSUInteger matchStart = loc + m.range.location;
+            NSUInteger matchEnd = matchStart + m.range.length;
+            if ((NSUInteger)idx >= matchStart && (NSUInteger)idx < matchEnd) {
+                result = [[m.URL absoluteString] copy];
+                break;
+            }
+        }
+    }
+
+    if (origins) free(origins);
+    CFRelease(frame);
+    return result ? [result autorelease] : nil;
+}
+
+@end
+
+#pragma mark - ChatTextView
+
+@implementation ChatTextView
+
+@synthesize ctText = _ctText, delegate = _delegate;
+
+- (id)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.contentMode = UIViewContentModeRedraw;
+        self.userInteractionEnabled = YES;
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(_handleTap:)];
+        tap.numberOfTapsRequired = 1;
+        tap.cancelsTouchesInView = NO;
+        [self addGestureRecognizer:tap];
+        [tap release];
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    [_ctText release];
+    _ctText = nil;
+    _delegate = nil;
+    [super dealloc];
+}
+
+- (void)setCtText:(ChatCTText *)ctText
+{
+    if (_ctText == ctText) return;
+    [_ctText release];
+    _ctText = [ctText retain];
+    [self setNeedsDisplay];
+}
+
+- (void)setAttributedText:(NSAttributedString *)attr
+{
+    ChatCTText *t = attr ? [[[ChatCTText alloc] initWithAttributedString:attr] autorelease] : nil;
+    self.ctText = t;
+}
+
+- (void)drawRect:(CGRect)rect
+{
+    if (!_ctText) return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    [_ctText drawInContext:ctx bounds:self.bounds];
+}
+
+- (void)_handleTap:(UITapGestureRecognizer *)gr
+{
+    if (!_ctText || !_delegate) return;
+    if (![_delegate respondsToSelector:@selector(chatTextView:didTapURL:)]) return;
+    CGPoint pt = [gr locationInView:self];
+    NSString *urlStr = [_ctText urlAtPoint:pt inBounds:self.bounds];
+    if (!urlStr || urlStr.length == 0) return;
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return;
+    [_delegate chatTextView:self didTapURL:url];
+}
+
+@end

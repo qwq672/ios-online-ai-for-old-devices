@@ -230,3 +230,9 @@ jobs:
       # iOS5 validation build: intentionally NO release step. This IPA is
       # for on-device verification only and must never be attached to a
       # public tag/release until the user confirms it is stable.
+      # v261216-CHATV2: 新聊天展示栈 iOS5 编译验证（不发布）。
+      - name: Build chat v2 iOS5 variant (compile validation)
+        run: |
+          make -f Makefile.ios5 clean || true
+          make -f Makefile.ios5 package FLAT_REFACTOR=1 2>&1 | tail -80 || true
+          make -f Makefile.ios5 package FLAT_REFACTOR=1
