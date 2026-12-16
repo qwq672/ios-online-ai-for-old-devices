@@ -1035,10 +1035,13 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 - (void)_styleScrollToBottomButton
 {
     if (!_scrollToBottomButton) return;
-    UIImage *bg = [iOS6Theme pillButtonImageOfSize:CGSizeMake(40.0f, 40.0f)
-                                            round:YES
-                                           accent:YES
-                                            green:NO];
+    // v261216-B98: 是否扁平以 iOS6Theme isFlatUI 为准（兼容 FLAT_REFACTOR
+    // 在 iOS6 上强制扁平的测试变体），不能用 IsIOS7OrLater 单独判断。
+    BOOL flat = [iOS6Theme isFlatUI];
+    UIImage *bg = flat ? nil : [iOS6Theme pillButtonImageOfSize:CGSizeMake(40.0f, 40.0f)
+                                                          round:YES
+                                                         accent:YES
+                                                          green:NO];
     if (bg) {
         [_scrollToBottomButton setBackgroundImage:bg forState:UIControlStateNormal];
         _scrollToBottomButton.backgroundColor = [UIColor clearColor];
