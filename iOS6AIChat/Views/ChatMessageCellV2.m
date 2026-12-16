@@ -532,9 +532,9 @@ static NSDateFormatter *gTimeFormatter = nil;
 
     self.renderedAttr = nil;
     self.message = nil;
-    _bubble.role = BubbleRoleAssistant;
-    _bubble.documentPanel = NO;
-    [_bubble setNeedsDisplay];
+    // v261216-B98: 不再在复用时无条件重置气泡 role/documentPanel 并重绘 —
+    // applyMessage: 会通过属性 setter 的等值守卫按需更新；AI 面板走图层
+    // 后无需整高重绘，复用同一类消息时零光栅化。
 
     _regenerateButton.hidden = YES;
     _clipboardButton.hidden = YES;
@@ -556,9 +556,10 @@ static NSDateFormatter *gTimeFormatter = nil;
     _avatarNameLabel.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
     _timeLabel.textColor = [iOS6Theme secondaryTextColor];
     _timeLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:10]];
-    [_bubble setNeedsDisplay];
     if (_message) {
         [self applyMessage:_message];
+    } else {
+        [_bubble setNeedsDisplay];
     }
 }
 
@@ -794,7 +795,8 @@ static NSDateFormatter *gTimeFormatter = nil;
     } else {
         _bubble.tailSize = CGSizeMake(12, 6);
     }
-    [_bubble setNeedsDisplay];
+    // v261216-B98: 气泡属性 setter 已自带等值守卫并按需更新图层/artView，
+    // 不再无条件 setNeedsDisplay（AI 面板走图层后无需整块重绘）。
 
     // ---- 图片缩略图 ----
     for (UIView *v in _imageViews) {

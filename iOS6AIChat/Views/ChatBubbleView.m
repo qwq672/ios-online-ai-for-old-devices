@@ -6,15 +6,45 @@
 #import "ChatBubbleView.h"
 #import "iOS6Theme.h"
 #import "DiagConfig.h"      // v261213-DIAG: 诊断开关（默认全关）
+#import <QuartzCore/QuartzCore.h>
+
+// v261216-B98: 背景绘制拆层。
+// 旧实现在 ChatBubbleView 自身 drawRect 里按整条消息高度画气泡/AI 面板，
+// 长回复时会在 cell 进入视口前分配整高 backing store（几千 pt × 2x）并做
+// 整块光栅化，造成滚动到用户气泡/AI 卡片边界时卡一下。
+// 现在：
+//   · AI 文档面板走 CALayer（backgroundColor + cornerRadius + 细 rail /
+//     顶部 1px 内阴影子视图），不再有整高 drawRect；
+//   · 用户/错误气泡的矢量/模板绘制挪到小尺寸 art 子视图（高度只有气泡本身）；
+//   · ChatBubbleView 自身不再实现 drawRect，不会为面板分配位图。
+@interface ChatBubbleArtView : UIView
+@property (nonatomic, assign) ChatBubbleView *owner;
+@end
 
 @interface ChatBubbleView () {
     // v261206: 记录上次 _applyRoleColors 时的主题，供 setRole 等值守卫判断
     // 主题是否已变（主题切换时 role 不变但颜色必须重算）。
     BOOL _colorsDarkMode;
+    ChatBubbleArtView *_artView;
+    UIView *_panelRail;
+    UIView *_panelTopLine;
+    BOOL _layerPanelMode;
 }
 @property (nonatomic, retain) UIColor *fillColor;
 @property (nonatomic, retain) UIColor *borderColor;
 @property (nonatomic, retain) UIColor *shadowColor;
+- (void)_drawArtInRect:(CGRect)rect;
+@end
+
+@implementation ChatBubbleArtView
+
+@synthesize owner=_owner;
+
+- (void)drawRect:(CGRect)rect
+{
+    if (_owner) [_owner _drawArtInRect:rect];
+}
+
 @end
 
 @implementation ChatBubbleView
@@ -28,14 +58,30 @@
 {
     if (self = [super initWithFrame:frame]) {
         self.backgroundColor = [UIColor clearColor];
-        // v261207-FIX (笔记13.35 AI 面板硬拉伸)：默认 contentMode 是
-        // ScaleToFill —— bounds 变化时 UIKit 不调 drawRect，而是把旧位图
-        // 拉伸填新 bounds。流式输出时 cell.frame 随内容长高，但 b79 的
-        // setRole/cornerRadius/documentPanel 等值守卫让属性赋值全部 return、
-        // 不再 setNeedsDisplay → 面板渐变/gloss/圆角被硬拉伸。设 Redraw 让
-        // "bounds 变化"本身驱动重绘：流式高度增长会重画（修拉伸），滚动
-        // 复用高度不变则不触发（不回归 13.30 滑动卡顿）。这是根治点。
-        self.contentMode = UIViewContentModeRedraw;
+        self.opaque = NO;
+
+        _artView = [[ChatBubbleArtView alloc] initWithFrame:self.bounds];
+        _artView.owner = self;
+        _artView.backgroundColor = [UIColor clearColor];
+        _artView.opaque = NO;
+        _artView.userInteractionEnabled = NO;
+        _artView.contentMode = UIViewContentModeRedraw;
+        _artView.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
+                                     UIViewAutoresizingFlexibleHeight);
+        [self addSubview:_artView];
+
+        _panelRail = [[UIView alloc] initWithFrame:CGRectZero];
+        _panelRail.backgroundColor = [UIColor clearColor];
+        _panelRail.hidden = YES;
+        _panelRail.userInteractionEnabled = NO;
+        [self addSubview:_panelRail];
+
+        _panelTopLine = [[UIView alloc] initWithFrame:CGRectZero];
+        _panelTopLine.backgroundColor = [UIColor clearColor];
+        _panelTopLine.hidden = YES;
+        _panelTopLine.userInteractionEnabled = NO;
+        [self addSubview:_panelTopLine];
+
         // v261129-UI: 与 iOS6Theme 气泡模板几何一致（r20 / 尾巴 11pt）
         _cornerRadius = 20.0f;
         _tailSize = CGSizeMake(14.0f, 11.0f);
@@ -47,6 +93,100 @@
     return self;
 }
 
+- (void)setNeedsDisplay
+{
+    [_artView setNeedsDisplay];
+}
+
+- (void)setNeedsDisplayInRect:(CGRect)rect
+{
+    [_artView setNeedsDisplayInRect:rect];
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    _artView.frame = self.bounds;
+    if (_layerPanelMode) {
+        CGFloat w = self.bounds.size.width;
+        CGFloat h = self.bounds.size.height;
+        CGFloat r = self.layer.cornerRadius;
+        if (_panelRail && !_panelRail.hidden) {
+            CGFloat railY = 1.0f + r + 2.0f;
+            CGFloat railH = (h - 2.0f) - 2.0f * (r + 2.0f);
+            if (railH < 0.0f) railH = 0.0f;
+            _panelRail.frame = CGRectMake(4.0f, railY, 2.0f, railH);
+        }
+        if (_panelTopLine && !_panelTopLine.hidden) {
+            CGFloat tw = w - 2.0f * r;
+            if (tw < 0.0f) tw = 0.0f;
+            _panelTopLine.frame = CGRectMake(r, 1.0f, tw, 1.0f);
+        }
+    }
+}
+
+// 同步 AI 文档面板的图层化外观（flat: 纯色 + 左 rail；iOS6: 纯色纸卡 +
+// 顶部 1px 内阴影）。用户/错误气泡走 artView 矢量绘制。
+- (void)_syncLayerPanelAppearance
+{
+    BOOL panel = (_documentPanel && _drawBackground);
+    if (panel) {
+        BOOL wasPanel = _layerPanelMode;
+        _layerPanelMode = YES;
+        if (!wasPanel) {
+            // 清掉旧气泡位图，避免复用后残留矢量绘制内容。
+            self.layer.contents = nil;
+            _artView.hidden = YES;
+        }
+        self.backgroundColor = [UIColor clearColor];
+        CGFloat w = self.bounds.size.width;
+        CGFloat h = self.bounds.size.height;
+        CGFloat r = _cornerRadius;
+        CGFloat maxR = MIN(w, h) / 2.0f;
+        if (maxR > 0.0f && r > maxR) r = maxR;
+        if (r < 0.0f) r = 0.0f;
+        self.layer.cornerRadius = r;
+        self.layer.borderWidth = 0.0f;
+        self.layer.borderColor = NULL;
+        self.layer.backgroundColor = [_fillColor CGColor];
+        self.layer.masksToBounds = NO;
+
+        BOOL flat = [iOS6Theme isFlatUI];
+        _panelRail.hidden = !flat;
+        if (flat) {
+            _panelRail.backgroundColor = [[iOS6Theme secondaryTextColor]
+                                          colorWithAlphaComponent:0.22f];
+        }
+        _panelTopLine.hidden = flat;
+        if (!flat) {
+            _panelTopLine.backgroundColor = [UIColor colorWithWhite:0.0f
+                alpha:([iOS6Theme isDarkMode] ? 0.28f : 0.10f)];
+        }
+        [self setNeedsLayout];
+    } else {
+        BOOL wasPanel = _layerPanelMode;
+        _layerPanelMode = NO;
+        self.layer.backgroundColor = NULL;
+        self.layer.cornerRadius = 0.0f;
+        self.layer.borderWidth = 0.0f;
+        self.layer.borderColor = NULL;
+        _panelRail.hidden = YES;
+        _panelTopLine.hidden = YES;
+        if (wasPanel) {
+            _artView.hidden = NO;
+            [_artView setNeedsDisplay];
+        }
+    }
+}
+
+- (void)_refreshAppearance
+{
+    [self _syncLayerPanelAppearance];
+    if (!_layerPanelMode) {
+        [_artView setNeedsDisplay];
+    }
+}
+
 // v261207-FIX (笔记13.35/渲染审查 H3)：tailSize/drawBackground 原本是
 // @synthesize 直写 ivar，不走 setNeedsDisplay。错误卡↔普通 AI 等只变 tail
 // 的组合会留下旧形状。补等值守卫 setter，与 role/cornerRadius 一致。
@@ -54,28 +194,28 @@
 {
     if (CGSizeEqualToSize(_tailSize, tailSize)) return;
     _tailSize = tailSize;
-    [self setNeedsDisplay];
+    [self _refreshAppearance];
 }
 
 - (void)setDrawBackground:(BOOL)drawBackground
 {
     if (_drawBackground == drawBackground) return;
     _drawBackground = drawBackground;
-    [self setNeedsDisplay];
+    [self _refreshAppearance];
 }
 
 - (void)setDocumentPanel:(BOOL)documentPanel
 {
     if (_documentPanel == documentPanel) return;
     _documentPanel = documentPanel;
-    [self setNeedsDisplay];
+    [self _refreshAppearance];
 }
 
 - (void)setCornerRadius:(CGFloat)cornerRadius
 {
     if (_cornerRadius == cornerRadius) return;
     _cornerRadius = cornerRadius;
-    [self setNeedsDisplay];
+    [self _refreshAppearance];
 }
 
 - (void)setRole:(BubbleRole)role
@@ -88,7 +228,6 @@
     if (_role == role && _colorsDarkMode == [iOS6Theme isDarkMode]) return;
     _role = role;
     [self _applyRoleColors];
-    [self setNeedsDisplay];
 }
 
 - (void)_applyRoleColors
@@ -135,7 +274,7 @@
     [oldFill release];
     [oldBorder release];
     [oldShadow release];
-    [self setNeedsDisplay];
+    [self _refreshAppearance];
 }
 
 // v261114: AI document panel.
@@ -282,19 +421,12 @@
     }
 }
 
-- (void)drawRect:(CGRect)rect
+- (void)_drawArtInRect:(CGRect)rect
 {
-    // v261025-32: skip drawing when drawBackground=NO (AI messages use
-    // accent line instead of bubble). Subviews remain visible.
-    if (!_drawBackground) return;
+    // 面板由 CALayer 绘制；art 视图只画用户/错误气泡与旧矢量兜底。
+    if (!_drawBackground || _documentPanel) return;
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
-
-    // v261114: dedicated AI content surface — never the bubble path.
-    if (_documentPanel) {
-        [self _drawDocumentPanelInRect:self.bounds];
-        return;
-    }
 
     // v261025-4: PRE-RENDERED stretchable bubble. The gradient body,
     // fixed-height gloss band, inner highlight, hairline border, baked
@@ -554,9 +686,16 @@
     // or dealloc call cannot double-release.
     UIColor *f = _fillColor;     UIColor *b = _borderColor;     UIColor *s = _shadowColor;
     _fillColor = nil;            _borderColor = nil;            _shadowColor = nil;
+    ChatBubbleArtView *art = _artView; _artView = nil;
+    art.owner = nil;
+    UIView *rail = _panelRail; _panelRail = nil;
+    UIView *topLine = _panelTopLine; _panelTopLine = nil;
     [f release];
     [b release];
     [s release];
+    [art release];
+    [rail release];
+    [topLine release];
     [super dealloc];
 }
 

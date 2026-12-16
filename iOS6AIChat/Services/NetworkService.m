@@ -1624,10 +1624,13 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     // ChatMessageCell 解析 :::thinking 标记，在对应位置渲染可折叠卡片。
     // 同时保留 _thinkingAccumulated 给 message.thinking（兼容旧逻辑）。
     if (showToolCalls && _thinkingAccumulated.length > 0) {
-        NSString *thinkText = [NSString stringWithString:_thinkingAccumulated];
-        // 插入 :::thinking 标记到 _accumulated（在工具标记之前）
-        NSString *thinkMarker = [NSString stringWithFormat:
-            @"\n:::thinking\n%@\n:::\n", thinkText];
+        // v261216-B98: 避免先 stringWithString 整段复制再 stringWithFormat 再复制。
+        // 直接拼到一条 NSMutableString 上再 append，减少工具调用边界的峰值拷贝。
+        NSMutableString *thinkMarker = [NSMutableString stringWithCapacity:
+                                        _thinkingAccumulated.length + 24];
+        [thinkMarker appendString:@"\n:::thinking\n"];
+        [thinkMarker appendString:_thinkingAccumulated];
+        [thinkMarker appendString:@"\n:::\n"];
         [_accumulated appendString:thinkMarker];
         // 追加分隔符到 _thinkingAccumulated（兼容旧 message.thinking 逻辑）
         [_thinkingAccumulated appendString:@"\n\n──────────\n\n"];

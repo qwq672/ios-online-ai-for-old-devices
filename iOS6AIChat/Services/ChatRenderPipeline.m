@@ -17,6 +17,27 @@
 static NSCache *gDocumentCache = nil;
 static NSMutableSet *gStreamingMessageIDs = nil;
 
+// v261216-B98: 流式单条文档缓存。一次刷新内 cell applyMessage 与表格
+// heightForRow 会多次取同一消息文档；旧做法每次重跑全文切块 + CoreText 转换。
+// 这里按 (messageID,width,variant,内容指针,思考指针) 复用最近一份流式文档，
+// 内容一变（下一 chunk）自然失效；完成态仍走 gDocumentCache。
+static ChatDocument *gLastStreamDoc = nil;
+static NSString *gLastStreamMessageID = nil;
+static NSString *gLastStreamContent = nil;
+static NSString *gLastStreamThinking = nil;
+static CGFloat gLastStreamWidth = 0;
+static NSInteger gLastStreamVariant = -1;
+
+static void ChatClearLastStreamDoc(void)
+{
+    [gLastStreamDoc release]; gLastStreamDoc = nil;
+    [gLastStreamMessageID release]; gLastStreamMessageID = nil;
+    [gLastStreamContent release]; gLastStreamContent = nil;
+    [gLastStreamThinking release]; gLastStreamThinking = nil;
+    gLastStreamWidth = 0;
+    gLastStreamVariant = -1;
+}
+
 @implementation ChatRenderPipeline
 
 + (void)_ensureStatics
@@ -53,6 +74,18 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     [self _ensureStatics];
     @synchronized(gStreamingMessageIDs) {
         [gStreamingMessageIDs removeObject:messageID];
+    }
+    BOOL clearStreamDoc = NO;
+    @synchronized(self) {
+        if (gLastStreamMessageID &&
+            [gLastStreamMessageID isEqualToString:messageID]) {
+            clearStreamDoc = YES;
+        }
+    }
+    if (clearStreamDoc) {
+        @synchronized(self) {
+            ChatClearLastStreamDoc();
+        }
     }
 }
 
@@ -91,6 +124,20 @@ static NSMutableSet *gStreamingMessageIDs = nil;
     NSString *renderID = message.messageID ?: @"__nil__";
     if (variantIndex >= 0) {
         renderID = [NSString stringWithFormat:@"%@_v%ld", renderID, (long)variantIndex];
+    }
+
+    if (streaming) {
+        @synchronized(self) {
+            if (gLastStreamDoc && gLastStreamWidth == width &&
+                gLastStreamVariant == variantIndex &&
+                gLastStreamContent == origContent &&
+                gLastStreamThinking == dispThinking &&
+                gLastStreamMessageID &&
+                ((gLastStreamMessageID == message.messageID) ||
+                 [gLastStreamMessageID isEqualToString:(message.messageID ?: @"")])) {
+                return [[gLastStreamDoc retain] autorelease];
+            }
+        }
     }
 
     NSString *cacheKey = nil;
@@ -135,6 +182,16 @@ static NSMutableSet *gStreamingMessageIDs = nil;
         NSInteger cost = 1024 + (NSInteger)(origContent.length * 64 +
                                             dispThinking.length * 32);
         [gDocumentCache setObject:doc forKey:cacheKey cost:cost];
+    } else if (streaming && doc) {
+        @synchronized(self) {
+            ChatClearLastStreamDoc();
+            gLastStreamDoc = [doc retain];
+            gLastStreamMessageID = [message.messageID copy];
+            gLastStreamContent = [origContent retain];
+            gLastStreamThinking = [dispThinking retain];
+            gLastStreamWidth = width;
+            gLastStreamVariant = variantIndex;
+        }
     }
     return doc;
 }
@@ -154,6 +211,9 @@ static NSMutableSet *gStreamingMessageIDs = nil;
 + (void)flushCaches
 {
     if (gDocumentCache) [gDocumentCache removeAllObjects];
+    @synchronized(self) {
+        ChatClearLastStreamDoc();
+    }
     [IncrementalRenderer flushAllCaches];
     [ChatLayoutEngine flushLayoutCaches];
 }

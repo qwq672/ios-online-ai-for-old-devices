@@ -339,7 +339,12 @@ static ChatLayout *gMemoLayout = nil;
             CGSize sz = [ct measureSizeForWidth:textWidth];
             CGFloat h = sz.height;
             if (h < 1.0f) continue;
-            CGFloat lineW = [ct maxLineWidthForWidth:textWidth];
+            // AI 面板宽度固定为 contentMaxWidth，不需要按内容收缩；
+            // 省掉一次 CTTypesetter 全量排版（流式每 chunk × 文本块的成本）。
+            CGFloat lineW = 0.0f;
+            if (useBubble) {
+                lineW = [ct maxLineWidthForWidth:textWidth];
+            }
 
             if (contentStarted) y += kChatBlockGap;
             ChatLayoutItem *it = [[[ChatLayoutItem alloc] init] autorelease];

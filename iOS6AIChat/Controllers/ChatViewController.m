@@ -166,6 +166,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 // 手势结束后补一次 beginUpdates/endUpdates，防止表格 contentSize 停留在
 // 流式旧行高导致"回复完划不动"，直到下次 reloadData 才恢复。
 @property (nonatomic, assign) BOOL pendingRowHeightFlush;
+// v261216-B98: 上翻历史时显示的「回到底部」悬浮按钮。
+@property (nonatomic, retain) UIButton *scrollToBottomButton;
 @end
 
 @implementation ChatViewController
@@ -187,6 +189,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             pendingEditOriginalText=_pendingEditOriginalText,
             autoFollowStream=_autoFollowStream,
             pendingRowHeightFlush=_pendingRowHeightFlush,
+            scrollToBottomButton=_scrollToBottomButton,
             imageGenInProgress=_imageGenInProgress,
             imageGenCancelled=_imageGenCancelled,
             imageGenAssistantMessage=_imageGenAssistantMessage,
@@ -248,6 +251,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     [_composer release];
     [_searchStatusView release];
     [_searchStatusLabel release];
+    [_scrollToBottomButton release];
     // v261025-5: empty-state placeholder ivars.
     [_emptyTitleLabel release];
     [_emptyHintLabel release];
@@ -360,6 +364,18 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     _searchStatusLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [_searchStatusView addSubview:_searchStatusLabel];
 
+    // v261216-B98: 回到底部悬浮按钮（上翻历史时出现）。
+    _scrollToBottomButton = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
+    _scrollToBottomButton.hidden = YES;
+    _scrollToBottomButton.autoresizingMask = (UIViewAutoresizingFlexibleLeftMargin |
+                                              UIViewAutoresizingFlexibleTopMargin);
+    [_scrollToBottomButton addTarget:self
+                              action:@selector(_scrollToBottomButtonTapped)
+                    forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_scrollToBottomButton];
+    [self _styleScrollToBottomButton];
+    [self _layoutScrollToBottomButton];
+
     // v261025-5: empty-state placeholder — centered title + hint label,
     // shown when the conversation has no messages. Hidden by default;
     // _reload toggles its visibility based on _conversation.messages count.
@@ -431,6 +447,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // 算一次 frame，转屏后停在旧尺寸、要手动关掉重开才恢复（笔记13.20）。
     [_plusMenu relayoutIfVisible];
     [self _scrollToBottomAnimated:NO];
+    [self _layoutScrollToBottomButton];
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -456,6 +473,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     _composer.backgroundColor = [UIColor clearColor];
     _searchStatusView.backgroundColor = [iOS6Theme thinkingBackgroundColor];
     _searchStatusLabel.textColor = [iOS6Theme secondaryTextColor];
+    [self _styleScrollToBottomButton];
+    [self _layoutScrollToBottomButton];
     // v261025-5: refresh the empty-state placeholder colors so they match
     // the new theme (light/dark). Nil-guarded: _themeChanged can fire
     // before viewDidLoad on certain launch orderings, in which case
@@ -598,6 +617,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     self.autoFollowStream = YES;
     [self _scrollToBottomAnimated:NO];
     [self _updateEmptyPlaceholder];
+    [self _updateScrollToBottomButton];
 }
 
 // v261025-5: empty-state placeholder. The chat view used to show a blank
@@ -985,6 +1005,115 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         maxOffset = -insetTop;
     }
     [_tableView setContentOffset:CGPointMake(0, maxOffset) animated:animated];
+    [self _updateScrollToBottomButton];
+}
+
+#pragma mark - Scroll-to-bottom button (v261216-B98)
+
+- (UIImage *)_scrollToBottomArrowImage
+{
+    CGSize sz = CGSizeMake(18.0f, 18.0f);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [[UIColor whiteColor] setStroke];
+        CGContextSetLineWidth(ctx, 2.0f);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextMoveToPoint(ctx, 9.0f, 3.0f);
+        CGContextAddLineToPoint(ctx, 9.0f, 14.0f);
+        CGContextMoveToPoint(ctx, 4.5f, 10.0f);
+        CGContextAddLineToPoint(ctx, 9.0f, 14.5f);
+        CGContextAddLineToPoint(ctx, 13.5f, 10.0f);
+        CGContextStrokePath(ctx);
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
+
+- (void)_styleScrollToBottomButton
+{
+    if (!_scrollToBottomButton) return;
+    UIImage *bg = [iOS6Theme pillButtonImageOfSize:CGSizeMake(40.0f, 40.0f)
+                                            round:YES
+                                           accent:YES
+                                            green:NO];
+    if (bg) {
+        [_scrollToBottomButton setBackgroundImage:bg forState:UIControlStateNormal];
+        _scrollToBottomButton.backgroundColor = [UIColor clearColor];
+        _scrollToBottomButton.layer.cornerRadius = 0.0f;
+        _scrollToBottomButton.layer.masksToBounds = NO;
+    } else {
+        [_scrollToBottomButton setBackgroundImage:nil forState:UIControlStateNormal];
+        _scrollToBottomButton.backgroundColor = [iOS6Theme tintColor];
+        _scrollToBottomButton.layer.cornerRadius = 20.0f;
+        _scrollToBottomButton.layer.masksToBounds = YES;
+    }
+    [_scrollToBottomButton setImage:[self _scrollToBottomArrowImage]
+                           forState:UIControlStateNormal];
+}
+
+- (void)_layoutScrollToBottomButton
+{
+    if (!_scrollToBottomButton) return;
+    CGFloat composerH = _composer ? _composer.frame.size.height : 44.0f;
+    CGFloat statusH = (_searchStatusView && !_searchStatusView.hidden)
+        ? kSearchStatusHeight : 0.0f;
+    CGFloat kbH = self.lastKeyboardHeight;
+    CGFloat w = 40.0f, h = 40.0f, margin = 12.0f;
+    CGFloat bottomY = self.view.bounds.size.height - kbH - composerH - statusH;
+    _scrollToBottomButton.frame = CGRectMake(self.view.bounds.size.width - w - margin,
+                                            bottomY - h - 10.0f, w, h);
+}
+
+- (void)_updateScrollToBottomButton
+{
+    if (!_scrollToBottomButton) return;
+    BOOL hasMessages = (_conversation && [_conversation.messages count] > 0);
+    CGFloat contentH = _tableView.contentSize.height;
+    CGFloat viewH = _tableView.bounds.size.height;
+    CGFloat offsetY = _tableView.contentOffset.y;
+    CGFloat insetBottom = _tableView.contentInset.bottom;
+    CGFloat dist = contentH - viewH - offsetY + insetBottom;
+    BOOL shouldShow = (hasMessages && dist > 120.0f);
+    if (_scrollToBottomButton.hidden == shouldShow) {
+        _scrollToBottomButton.hidden = !shouldShow;
+        if (shouldShow) [self _layoutScrollToBottomButton];
+    }
+}
+
+- (void)_scrollToBottomButtonTapped
+{
+    self.autoFollowStream = YES;
+    [self _flushPendingRowHeightUpdate];
+    [_tableView layoutIfNeeded];
+    [self _scrollToBottomAnimated:YES];
+    [self _updateScrollToBottomButton];
+}
+
+// 状态条显示/隐藏时的无动画 frame 同步：只改必要的 frame，不触发
+// 多个 UIView 动画互相打架，也不再强制 animated 滚底。
+- (void)_applyFramesForStatusChange
+{
+    CGFloat composerH = _composer ? _composer.frame.size.height : 44.0f;
+    CGFloat statusH = (_searchStatusView && !_searchStatusView.hidden)
+        ? kSearchStatusHeight : 0.0f;
+    CGFloat kbH = self.lastKeyboardHeight;
+    CGRect tableFrame = _tableView.frame;
+    tableFrame.origin.y = 0;
+    tableFrame.size.height = self.view.bounds.size.height - kbH - composerH - statusH;
+    _tableView.frame = tableFrame;
+    _composer.frame = CGRectMake(0,
+                                 self.view.bounds.size.height - kbH - composerH,
+                                 self.view.bounds.size.width, composerH);
+    _searchStatusView.frame = CGRectMake(0,
+                                         self.view.bounds.size.height - kbH - composerH - statusH,
+                                         self.view.bounds.size.width, kSearchStatusHeight);
+    [self _layoutScrollToBottomButton];
+    if (self.autoFollowStream && !self.tableViewUserDragging) {
+        [self _scrollToBottomAnimated:NO];
+    }
 }
 
 - (void)_dismissKeyboard
@@ -1199,6 +1328,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                                              self.view.bounds.size.width, kSearchStatusHeight);
     }];
     [self _scrollToBottomAnimated:YES];
+    [self _layoutScrollToBottomButton];
 }
 
 #pragma mark - Sending
@@ -1737,15 +1867,26 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 
 - (void)_showSearchStatus:(NSString *)msg
 {
-    _searchStatusLabel.text = msg;
-    _searchStatusView.hidden = NO;
-    [self _adjustForComposerHeight];
+    NSString *text = msg ?: @"";
+    BOOL wasHidden = _searchStatusView.hidden;
+    if (!wasHidden && _searchStatusLabel.text &&
+        [_searchStatusLabel.text isEqualToString:text]) {
+        return;
+    }
+    if (!(_searchStatusLabel.text && [_searchStatusLabel.text isEqualToString:text])) {
+        _searchStatusLabel.text = text;
+    }
+    if (wasHidden) {
+        _searchStatusView.hidden = NO;
+        [self _applyFramesForStatusChange];
+    }
 }
 
 - (void)_hideSearchStatus
 {
+    if (_searchStatusView.hidden) return;
     _searchStatusView.hidden = YES;
-    [self _adjustForComposerHeight];
+    [self _applyFramesForStatusChange];
 }
 
 // Refactored helper — kicks off the streaming API call.
@@ -2267,9 +2408,17 @@ didFailForConversationID:(NSString *)conversationID
             cost * 1000.0, (unsigned long)last.content.length]];
     }
     self.lastRowReloadTime = [NSDate timeIntervalSinceReferenceDate];
+    [self _updateScrollToBottomButton];
 }
 
 #pragma mark - Scroll gesture tracking (v261208-b85)
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView
+{
+    if (scrollView == _tableView) {
+        [self _updateScrollToBottomButton];
+    }
+}
 
 // 用户手指按下开始拖动 —— 立刻标记，流式刷新见到此标志就跳过
 // setContentOffset / beginUpdates，手势不再被打断。
@@ -2663,6 +2812,7 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
         CGRect sf = _searchStatusView.frame;
         sf.origin.y = self.view.bounds.size.height - kbH - _composer.bounds.size.height - statusH;
         _searchStatusView.frame = sf;
+        [self _layoutScrollToBottomButton];
     }];
     [self _scrollToBottomAnimated:YES];
 }
@@ -2689,6 +2839,7 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
         CGRect sf = _searchStatusView.frame;
         sf.origin.y = self.view.bounds.size.height - _composer.bounds.size.height - statusH;
         _searchStatusView.frame = sf;
+        [self _layoutScrollToBottomButton];
     }];
 }
 
