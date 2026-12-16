@@ -28,6 +28,7 @@
 #import "ChatDocument.h"
 #import "ChatTextView.h"
 #import "Logger.h"
+#include <math.h>
 
 #pragma mark - Image caches
 
@@ -192,6 +193,7 @@ static NSDateFormatter *gTimeFormatter = nil;
         self.bounces = YES;
         self.alwaysBounceVertical = NO;
         self.directionalLockEnabled = YES;
+        self.scrollsToTop = NO;
         self.clipsToBounds = YES;
         self.layer.cornerRadius = 6.0f;
         self.backgroundColor = [UIColor clearColor];
@@ -233,6 +235,19 @@ static NSDateFormatter *gTimeFormatter = nil;
     _contentView.ctText = nil;
     _contentView.delegate = nil;
     self.hidden = YES;
+}
+
+// 纵向滑动手势交还给外层 UITableView：横滑卡片只消费横向拖动，
+// 否则回复完成后手指落在代码块/表格上会"划不动"聊天列表。
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer
+{
+    if (gestureRecognizer == self.panGestureRecognizer) {
+        CGPoint v = [self.panGestureRecognizer velocityInView:self];
+        if (fabs((double)v.y) > fabs((double)v.x)) {
+            return NO;
+        }
+    }
+    return [super gestureRecognizerShouldBegin:gestureRecognizer];
 }
 
 @end

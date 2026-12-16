@@ -162,6 +162,10 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 // v261208-b85: 自动跟随开关 —— 用户主动上滑离开底部后置 NO（不再被拽回）；
 // 发送新消息/主动滚回底部时恢复 YES。
 @property (nonatomic, assign) BOOL autoFollowStream;
+// v261216-B97: 流式/完成态末行高度变化在用户拖拽期间被推迟时置 YES，
+// 手势结束后补一次 beginUpdates/endUpdates，防止表格 contentSize 停留在
+// 流式旧行高导致"回复完划不动"，直到下次 reloadData 才恢复。
+@property (nonatomic, assign) BOOL pendingRowHeightFlush;
 @end
 
 @implementation ChatViewController
@@ -181,6 +185,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             brandAnchorView=_brandAnchorView,
             pendingEditMessageID=_pendingEditMessageID,
             pendingEditOriginalText=_pendingEditOriginalText,
+            autoFollowStream=_autoFollowStream,
+            pendingRowHeightFlush=_pendingRowHeightFlush,
             imageGenInProgress=_imageGenInProgress,
             imageGenCancelled=_imageGenCancelled,
             imageGenAssistantMessage=_imageGenAssistantMessage,
@@ -585,6 +591,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 
 - (void)_reload
 {
+    // v261216-B97: 整表重载后高度全部重算，丢弃任何挂起的末行高度补刷。
+    self.pendingRowHeightFlush = NO;
     [_tableView reloadData];
     // v261208-b85: 整表重载总是落在最新位置 → 恢复自动跟随。
     self.autoFollowStream = YES;
@@ -2187,6 +2195,7 @@ didFailForConversationID:(NSString *)conversationID
                                               inSection:0];
     if (!lastIdx || lastIdx.row < 0 ||
         lastIdx.row >= (NSInteger)[_tableView numberOfRowsInSection:0]) {
+        self.pendingRowHeightFlush = NO;
         [_tableView reloadData];
     } else {
         // v261103-36: 直接 applyMessage 不走 reloadRows（避免 cross-fade 重叠）
@@ -2204,14 +2213,25 @@ didFailForConversationID:(NSString *)conversationID
             [cell applyMessage:m];
             CGFloat newRowH = [self tableView:_tableView heightForRowAtIndexPath:lastIdx];
             BOOL heightChanged = (newRowH - oldRowH > 0.5f || oldRowH - newRowH > 0.5f);
-            if (heightChanged) {
+            // v261216-B97: 完成/失败(force)时无论高度差是否超过 0.5pt，都强制
+            // 同步一次表格行高与 contentSize —— 流式→完成态（fast=NO）会从纯
+            // 文字变成横滑卡片，若这里漏同步，表格会沿用流式旧 contentSize，
+            // 表现为"首次回复完毕时划不动"，直到下次 reloadData 才恢复。
+            if (heightChanged || force) {
                 // v261208-b85: 用户正在拖拽/惯性滚动时，beginUpdates/endUpdates
                 // 会让 tableView 重排可见行 + 微调 contentOffset，直接打断手势
                 // （"流式划不到底"根因）。拖拽中只布局 cell 自身、不碰 table；
-                // 手势结束后的下一次刷新会补齐行高。
+                // 记下待刷新，手势结束后在 scrollView 代理里补做。
                 if (!self.tableViewUserDragging) {
+                    self.pendingRowHeightFlush = NO;
                     [_tableView beginUpdates];
                     [_tableView endUpdates];
+                    // begin/endUpdates 后表格的 contentSize 可能要到下一次布局
+                    // 才更新；先 layoutIfNeeded，确保随后的 _scrollToBottom 读到
+                    // 的是新 contentSize。
+                    [_tableView layoutIfNeeded];
+                } else {
+                    self.pendingRowHeightFlush = YES;
                 }
                 // cell.frame 更新后强制立即布局（消除新文字短暂溢出被盖住）。
                 [cell layoutIfNeeded];
@@ -2222,9 +2242,12 @@ didFailForConversationID:(NSString *)conversationID
             // 渲染，既卡顿又无必要。改为只重载这一行。
             // v261208-b85: 拖拽中连这一行也跳过 —— reloadRows 会触发 table
             // 内部 update，破坏手势连续性；末行本就不可见，停手后下个 chunk
-            // 会补上。
+            // 会补上；v261216-B97: 用 pending 标志保证停手后一定补上。
             [_tableView reloadRowsAtIndexPaths:[NSArray arrayWithObject:lastIdx]
                               withRowAnimation:UITableViewRowAnimationNone];
+            self.pendingRowHeightFlush = NO;
+        } else {
+            self.pendingRowHeightFlush = YES;
         }
     }
     // v261122-2 + v261208-b85: 仅当"在底部 + 未主动上滑 + 未拖拽"才跟随。
@@ -2255,19 +2278,46 @@ didFailForConversationID:(NSString *)conversationID
     self.tableViewUserDragging = YES;
 }
 
+// v261216-B97: 拖拽期间被推迟的末行高度同步，在停手后补做。
+- (void)_flushPendingRowHeightUpdate
+{
+    if (!self.pendingRowHeightFlush || self.tableViewUserDragging) return;
+    self.pendingRowHeightFlush = NO;
+    if (!_conversation || [_conversation.messages count] == 0) return;
+    NSInteger rows = (NSInteger)[_conversation.messages count];
+    NSInteger tableRows = (NSInteger)[_tableView numberOfRowsInSection:0];
+    if (rows <= 0 || tableRows <= 0) return;
+    NSIndexPath *lastIdx = [NSIndexPath indexPathForRow:rows - 1 inSection:0];
+    if (lastIdx.row >= tableRows) return;
+    [_tableView beginUpdates];
+    [_tableView endUpdates];
+    [_tableView layoutIfNeeded];
+    ChatMessageCell *cell =
+        (ChatMessageCell *)[_tableView cellForRowAtIndexPath:lastIdx];
+    if (cell) [cell layoutIfNeeded];
+}
+
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate
 {
     // 松手后还会惯性滚动一段，仍算"用户在动"，等 didEndDecelerating 才解除。
     if (!decelerate) {
         self.tableViewUserDragging = NO;
+        [self _flushPendingRowHeightUpdate];
         [self _updateAutoFollowAfterUserScroll];
+        if (self.autoFollowStream) {
+            [self _scrollToBottomAnimated:NO];
+        }
     }
 }
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView
 {
     self.tableViewUserDragging = NO;
+    [self _flushPendingRowHeightUpdate];
     [self _updateAutoFollowAfterUserScroll];
+    if (self.autoFollowStream) {
+        [self _scrollToBottomAnimated:NO];
+    }
 }
 
 // 用户滚动停下后，按当前位置决定是否恢复自动跟随：
