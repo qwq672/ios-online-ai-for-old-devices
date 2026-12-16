@@ -26,11 +26,13 @@ static CTParagraphStyleRef ChatCreateCTParagraphStyle(NSParagraphStyle *ps)
     int n = 0;
 
     CTTextAlignment align = kCTLeftTextAlignment;
-    switch ([ps alignment]) {
-        case NSTextAlignmentCenter:    align = kCTCenterTextAlignment; break;
-        case NSTextAlignmentRight:     align = kCTRightTextAlignment; break;
-        case NSTextAlignmentJustified: align = kCTJustifiedTextAlignment; break;
-        default:                       align = kCTLeftTextAlignment; break;
+    if ([ps respondsToSelector:@selector(alignment)]) {
+        switch ([ps alignment]) {
+            case NSTextAlignmentCenter:    align = kCTCenterTextAlignment; break;
+            case NSTextAlignmentRight:     align = kCTRightTextAlignment; break;
+            case NSTextAlignmentJustified: align = kCTJustifiedTextAlignment; break;
+            default:                       align = kCTLeftTextAlignment; break;
+        }
     }
     settings[n].spec = kCTParagraphStyleSpecifierAlignment;
     settings[n].valueSize = sizeof(CTTextAlignment);
@@ -38,13 +40,15 @@ static CTParagraphStyleRef ChatCreateCTParagraphStyle(NSParagraphStyle *ps)
     n++;
 
     CTLineBreakMode lbm = kCTLineBreakByWordWrapping;
-    switch ([ps lineBreakMode]) {
-        case NSLineBreakByCharWrapping:     lbm = kCTLineBreakByCharWrapping; break;
-        case NSLineBreakByClipping:         lbm = kCTLineBreakByClipping; break;
-        case NSLineBreakByTruncatingHead:   lbm = kCTLineBreakByTruncatingHead; break;
-        case NSLineBreakByTruncatingTail:   lbm = kCTLineBreakByTruncatingTail; break;
-        case NSLineBreakByTruncatingMiddle: lbm = kCTLineBreakByTruncatingMiddle; break;
-        default:                            lbm = kCTLineBreakByWordWrapping; break;
+    if ([ps respondsToSelector:@selector(lineBreakMode)]) {
+        switch ([ps lineBreakMode]) {
+            case NSLineBreakByCharWrapping:     lbm = kCTLineBreakByCharWrapping; break;
+            case NSLineBreakByClipping:         lbm = kCTLineBreakByClipping; break;
+            case NSLineBreakByTruncatingHead:   lbm = kCTLineBreakByTruncatingHead; break;
+            case NSLineBreakByTruncatingTail:   lbm = kCTLineBreakByTruncatingTail; break;
+            case NSLineBreakByTruncatingMiddle: lbm = kCTLineBreakByTruncatingMiddle; break;
+            default:                            lbm = kCTLineBreakByWordWrapping; break;
+        }
     }
     settings[n].spec = kCTParagraphStyleSpecifierLineBreakMode;
     settings[n].valueSize = sizeof(CTLineBreakMode);
@@ -122,6 +126,45 @@ static CTParagraphStyleRef ChatCreateCTParagraphStyle(NSParagraphStyle *ps)
     }
 
     return CTParagraphStyleCreate(settings, n);
+}
+
+#pragma mark - CTFont cache
+
+// UIFont -> CTFont。MarkdownParser 一次解析内大量 run 复用同一批 UIFont 实例，
+// 按 UIFont 指针身份缓存（持有 font，避免地址复用误命中），返回 +1 的 CTFontRef
+// 由调用方 CFRelease。
+typedef struct {
+    UIFont *font;
+    CTFontRef ctFont;
+} ChatFontCacheEntry;
+
+static ChatFontCacheEntry gChatFontCache[8];
+static int gChatFontCacheNext = 0;
+
+static CTFontRef ChatCreateCTFontForUIFont(UIFont *font)
+{
+    if (!font) return NULL;
+    @synchronized([ChatCTText class]) {
+        for (int i = 0; i < 8; i++) {
+            if (gChatFontCache[i].font == font && gChatFontCache[i].ctFont) {
+                return (CTFontRef)CFRetain(gChatFontCache[i].ctFont);
+            }
+        }
+        CTFontRef ct = CTFontCreateWithName((CFStringRef)[font fontName],
+                                            [font pointSize], NULL);
+        if (!ct) return NULL;
+        int slot = gChatFontCacheNext;
+        gChatFontCacheNext = (gChatFontCacheNext + 1) % 8;
+        if (gChatFontCache[slot].ctFont) {
+            CFRelease(gChatFontCache[slot].ctFont);
+        }
+        if (gChatFontCache[slot].font) {
+            [gChatFontCache[slot].font release];
+        }
+        gChatFontCache[slot].font = [font retain];
+        gChatFontCache[slot].ctFont = ct;   // cache owns +1
+        return (CTFontRef)CFRetain(ct);
+    }
 }
 
 #pragma mark - Attachment fallback
@@ -287,8 +330,7 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
         UIFont *font = [attrs objectForKey:NSFontAttributeName];
         if (![font isKindOfClass:[UIFont class]]) font = defaultFont;
-        CTFontRef ctFont = CTFontCreateWithName((CFStringRef)[font fontName],
-                                                [font pointSize], NULL);
+        CTFontRef ctFont = ChatCreateCTFontForUIFont(font);
         if (ctFont) {
             CFAttributedStringSetAttribute(out, r, kCTFontAttributeName, ctFont);
             CFRelease(ctFont);
@@ -317,9 +359,9 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
                                            (CFTypeRef)underline);
         }
 
-        NSParagraphStyle *ps = [attrs objectForKey:NSParagraphStyleAttributeName];
-        if ([ps isKindOfClass:[NSParagraphStyle class]]) {
-            CTParagraphStyleRef cps = ChatCreateCTParagraphStyle(ps);
+        id psObj = [attrs objectForKey:@"NSParagraphStyle"];
+        if (psObj && [psObj respondsToSelector:@selector(alignment)]) {
+            CTParagraphStyleRef cps = ChatCreateCTParagraphStyle((NSParagraphStyle *)psObj);
             if (cps) {
                 CFAttributedStringSetAttribute(out, r, kCTParagraphStyleAttributeName, cps);
                 CFRelease(cps);

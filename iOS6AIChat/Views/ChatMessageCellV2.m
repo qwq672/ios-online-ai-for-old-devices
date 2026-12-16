@@ -1056,6 +1056,7 @@ static NSDateFormatter *gTimeFormatter = nil;
             [_layout release];
             _layout = [layout retain];
             _layoutOuterWidth = w;
+            [self _reconcileBlockViews];
             [self _applyLayoutFrames];
         }
     }
