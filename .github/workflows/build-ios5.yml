@@ -230,9 +230,94 @@ jobs:
       # iOS5 validation build: intentionally NO release step. This IPA is
       # for on-device verification only and must never be attached to a
       # public tag/release until the user confirms it is stable.
-      # v261216-CHATV2: 新聊天展示栈 iOS5 编译验证（不发布）。
-      - name: Build chat v2 iOS5 variant (compile validation)
+      # v261216-CHATV2: 新聊天展示栈 iOS5 测试变体（独立 bundle id
+      # awa.qwq672.iosonlineai.flatref.ios5），仅上传 artifact 供真机验证，
+      # 不发布到 release；默认正式版仍走旧实现。
+      - name: Build chat v2 iOS5 variant (compile + test ipa)
         run: |
           make -f Makefile.ios5 clean || true
           make -f Makefile.ios5 package FLAT_REFACTOR=1 2>&1 | tail -80 || true
           make -f Makefile.ios5 package FLAT_REFACTOR=1
+          BUILT_APP=$(find .theos/_ -name "iOS6AIChat.app" -type d | head -1)
+          if [ -z "$BUILT_APP" ]; then echo "No v2 iOS5 .app found"; exit 1; fi
+          rm -rf Payload iOS6AIChat-ios5-flatrefactor-unsigned.ipa
+          mkdir Payload
+          cp -R "$BUILT_APP" Payload/
+          APP=Payload/iOS6AIChat.app
+          cp iOS6AIChat/Resources/iOS6AIChat-Info-ios5-flatrefactor.plist "$APP/Info.plist"
+          for icon in Icon.png Icon@2x.png Icon-72.png Icon-72@2x.png lightbulb.png camera.png send.png; do
+            [ -f "iOS6AIChat/Resources/Icons/$icon" ] && cp "iOS6AIChat/Resources/Icons/$icon" "$APP/$icon"
+          done
+          python3 scripts/patch_macho.py "$APP/iOS6AIChat"
+          python3 scripts/patch_macho_ios5.py "$APP/iOS6AIChat"
+          python3 - "$APP/iOS6AIChat" <<'PYEOF'
+          import sys, struct
+          d = open(sys.argv[1], 'rb').read()
+          def slices():
+              if struct.unpack_from('>I', d, 0)[0] == 0xCAFEBABE:
+                  n = struct.unpack_from('>I', d, 4)[0]
+                  for i in range(n):
+                      yield struct.unpack_from('>iiIII', d, 8 + i * 20)[2]
+              else:
+                  yield 0
+          LC_MAIN = 0x80000028
+          LC_UNIXTHREAD = 0x5
+          bad = False
+          for off in slices():
+              hdr = 32 if struct.unpack_from('<I', d, off)[0] == 0xFEEDFACF else 28
+              ncmds = struct.unpack_from('<I', d, off + 16)[0]
+              cur = off + hdr
+              cmds = []
+              for _ in range(ncmds):
+                  cmd, sz = struct.unpack_from('<II', d, cur)
+                  cmds.append(cmd)
+                  cur += sz
+              has_main = LC_MAIN in cmds
+              has_unixthread = LC_UNIXTHREAD in cmds
+              minos = None
+              c2 = off + hdr
+              for _ in range(ncmds):
+                  cmd, sz = struct.unpack_from('<II', d, c2)
+                  if cmd == 0x24 and sz >= 16:
+                      v, = struct.unpack_from('<I', d, c2 + 8)
+                      minos = (v >> 16, (v >> 8) & 0xFF, v & 0xFF)
+                  elif cmd == 0x32 and sz >= 24:
+                      m, = struct.unpack_from('<I', d, c2 + 12)
+                      minos = (m >> 16, (m >> 8) & 0xFF, m & 0xFF)
+                  c2 += sz
+              print(f"slice@{off}: LC_MAIN={has_main} LC_UNIXTHREAD={has_unixthread} minOS={minos}")
+              if has_main or not has_unixthread:
+                  bad = True
+              if minos is not None and minos[0] != 5:
+                  bad = True
+          if bad:
+              print("FATAL: binary is NOT iOS5-loadable")
+              sys.exit(1)
+          print("OK: iOS5-loadable")
+          PYEOF
+          python3 - "$APP/Info.plist" <<'PYEOF'
+          import sys, plistlib
+          p = sys.argv[1]
+          try:
+              with open(p, 'rb') as f:
+                  d = plistlib.load(f)
+              fam = d.get('UIDeviceFamily')
+              if not isinstance(fam, list) or 2 not in fam:
+                  d['UIDeviceFamily'] = [1, 2]
+              d['MinimumOSVersion'] = '5.0'
+              with open(p, 'wb') as f:
+                  plistlib.dump(d, f)
+              print('v2 ios5 bundle:', d.get('CFBundleIdentifier'),
+                    d.get('CFBundleShortVersionString'), d.get('CFBundleVersion'))
+          except Exception as e:
+              print('plist injection skipped:', e)
+          PYEOF
+          ldid -S "$APP/iOS6AIChat" 2>/dev/null || true
+          zip -r -X iOS6AIChat-ios5-flatrefactor-unsigned.ipa Payload >/dev/null
+          ls -la iOS6AIChat-ios5-flatrefactor-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iOS6AIChat-ios5-flatrefactor-ipa
+          path: iOS6AIChat-ios5-flatrefactor-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30

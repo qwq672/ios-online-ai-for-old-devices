@@ -181,10 +181,47 @@ jobs:
             True iOS 6+ compatibility.
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: false
-      # v261216-CHATV2: 编译验证新聊天展示栈（FLAT_REFACTOR=1 独立变体），
-      # 仅验证编译，不发布产物；默认正式版仍走旧实现。
-      - name: Build chat v2 variant (compile validation)
+      # v261216-CHATV2: 编译并打包新聊天展示栈测试变体（FLAT_REFACTOR=1，
+      # 独立 bundle id awa.qwq672.iosonlineai.flatref），仅作为 Actions
+      # artifact 供真机验证，不发布到 release；默认正式版仍走旧实现。
+      - name: Build chat v2 variant (compile + test ipa)
         run: |
           make clean || true
           make package FLAT_REFACTOR=1 TARGET="iphone:clang:7.1:6.0" 2>&1 | tail -80 || true
           make package FLAT_REFACTOR=1 TARGET="iphone:clang:7.1:6.0"
+          BUILT_APP=$(find .theos/_ -name "iOS6AIChat.app" -type d | head -1)
+          if [ -z "$BUILT_APP" ]; then echo "No v2 .app found"; exit 1; fi
+          rm -rf Payload iOS6AIChat-flatrefactor-unsigned.ipa
+          mkdir Payload
+          cp -R "$BUILT_APP" Payload/
+          APP=Payload/iOS6AIChat.app
+          cp iOS6AIChat/Resources/iOS6AIChat-Info-flatrefactor.plist "$APP/Info.plist"
+          for icon in Icon.png Icon@2x.png Icon-72.png Icon-72@2x.png lightbulb.png camera.png send.png; do
+            [ -f "iOS6AIChat/Resources/Icons/$icon" ] && cp "iOS6AIChat/Resources/Icons/$icon" "$APP/$icon"
+          done
+          python3 scripts/patch_macho.py "$APP/iOS6AIChat" 2>/dev/null || echo "patch skipped"
+          python3 - "$APP/Info.plist" <<'PYEOF'
+          import sys, plistlib
+          p = sys.argv[1]
+          try:
+              with open(p, 'rb') as f:
+                  d = plistlib.load(f)
+              fam = d.get('UIDeviceFamily')
+              if not isinstance(fam, list) or 2 not in fam:
+                  d['UIDeviceFamily'] = [1, 2]
+                  with open(p, 'wb') as f:
+                      plistlib.dump(d, f)
+              print('v2 bundle:', d.get('CFBundleIdentifier'),
+                    d.get('CFBundleShortVersionString'), d.get('CFBundleVersion'))
+          except Exception as e:
+              print('plist injection skipped:', e)
+          PYEOF
+          ldid -S "$APP/iOS6AIChat" 2>/dev/null || true
+          zip -r -X iOS6AIChat-flatrefactor-unsigned.ipa Payload >/dev/null
+          ls -la iOS6AIChat-flatrefactor-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iOS6AIChat-flatrefactor-ipa
+          path: iOS6AIChat-flatrefactor-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
