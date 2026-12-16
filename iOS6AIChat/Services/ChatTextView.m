@@ -467,11 +467,23 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
 - (CGSize)measureSizeForWidth:(CGFloat)width
 {
-    if (!_ctFramesetter || _length == 0 || width <= 0.0f) return CGSizeZero;
+    return [self measureSizeForRange:NSMakeRange(0, _length) width:width];
+}
+
+- (CGSize)measureSizeForRange:(NSRange)range width:(CGFloat)width
+{
+    if (!_ctFramesetter || _length == 0 || width <= 0.0f || range.length == 0) {
+        return CGSizeZero;
+    }
+    if (range.location >= _length) return CGSizeZero;
+    if (range.location + range.length > _length) {
+        range.length = _length - range.location;
+    }
     CGSize constraint = CGSizeMake(width, CGFLOAT_MAX);
     CFRange fitRange = CFRangeMake(0, 0);
     CGSize sz = CTFramesetterSuggestFrameSizeWithConstraints(
-        _ctFramesetter, CFRangeMake(0, (CFIndex)_length), NULL, constraint, &fitRange);
+        _ctFramesetter, CFRangeMake((CFIndex)range.location, (CFIndex)range.length),
+        NULL, constraint, &fitRange);
     sz.width = ceilf(sz.width);
     sz.height = ceilf(sz.height);
     if (sz.height < 0) sz.height = 0;
@@ -524,10 +536,69 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
     return ceilf(maxW);
 }
 
+- (NSArray *)tileRangesForWidth:(CGFloat)width maxHeight:(CGFloat)maxHeight
+{
+    if (!_ctAttr || _length == 0) return [NSArray array];
+    if (width <= 0.0f) width = 320.0f;
+    if (maxHeight < 120.0f) maxHeight = 480.0f;
+    CTTypesetterRef ts = CTTypesetterCreateWithAttributedString(_ctAttr);
+    if (!ts) {
+        return [NSArray arrayWithObject:[NSValue valueWithRange:NSMakeRange(0, _length)]];
+    }
+    NSMutableArray *ranges = [NSMutableArray array];
+    CFIndex start = 0;
+    CFIndex len = (CFIndex)_length;
+    NSUInteger tileStart = 0;
+    CGFloat tileH = 0.0f;
+    while (start < len) {
+        CFIndex count = CTTypesetterSuggestLineBreak(ts, start, (double)width);
+        if (count <= 0) count = 1;
+        if (start + count > len) count = len - start;
+        CTLineRef line = CTTypesetterCreateLine(ts, CFRangeMake(start, count));
+        CGFloat ascent = 0, descent = 0, leading = 0;
+        if (line) {
+            CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+            CFRelease(line);
+        }
+        CGFloat lineH = ascent + descent + leading;
+        if (lineH <= 0.0f) lineH = 18.0f;
+        if (tileH > 0.0f && tileH + lineH > maxHeight) {
+            NSUInteger end = (NSUInteger)start;
+            if (end > tileStart) {
+                [ranges addObject:[NSValue valueWithRange:
+                                   NSMakeRange(tileStart, end - tileStart)]];
+            }
+            tileStart = end;
+            tileH = 0.0f;
+        }
+        tileH += lineH;
+        start += count;
+    }
+    if (tileStart < _length) {
+        [ranges addObject:[NSValue valueWithRange:
+                           NSMakeRange(tileStart, _length - tileStart)]];
+    }
+    CFRelease(ts);
+    if ([ranges count] == 0) {
+        [ranges addObject:[NSValue valueWithRange:NSMakeRange(0, _length)]];
+    }
+    return ranges;
+}
+
 - (void)drawInContext:(CGContextRef)ctx bounds:(CGRect)bounds
+{
+    [self drawRange:NSMakeRange(0, _length) inContext:ctx bounds:bounds];
+}
+
+- (void)drawRange:(NSRange)range inContext:(CGContextRef)ctx bounds:(CGRect)bounds
 {
     if (!_ctFramesetter || !ctx || bounds.size.width <= 0.0f || bounds.size.height <= 0.0f) {
         return;
+    }
+    if (_length == 0 || range.length == 0) return;
+    if (range.location >= _length) return;
+    if (range.location + range.length > _length) {
+        range.length = _length - range.location;
     }
     CGContextSaveGState(ctx);
     CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
@@ -538,7 +609,7 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
     CGMutablePathRef path = CGPathCreateMutable();
     CGPathAddRect(path, NULL, CGRectMake(0, 0, bounds.size.width, bounds.size.height));
     CTFrameRef frame = CTFramesetterCreateFrame(_ctFramesetter,
-                                                CFRangeMake(0, 0), path, NULL);
+        CFRangeMake((CFIndex)range.location, (CFIndex)range.length), path, NULL);
     CFRelease(path);
     if (frame) {
         if (_hasBackground) {
@@ -552,9 +623,18 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
 - (NSString *)urlAtPoint:(CGPoint)point inBounds:(CGRect)bounds
 {
-    if (!_ctFramesetter || _length == 0 ||
+    return [self urlAtPoint:point inBounds:bounds range:NSMakeRange(0, _length)];
+}
+
+- (NSString *)urlAtPoint:(CGPoint)point inBounds:(CGRect)bounds range:(NSRange)range
+{
+    if (!_ctFramesetter || _length == 0 || range.length == 0 ||
         bounds.size.width <= 0.0f || bounds.size.height <= 0.0f) {
         return nil;
+    }
+    if (range.location >= _length) return nil;
+    if (range.location + range.length > _length) {
+        range.length = _length - range.location;
     }
     // UIKit point (origin top-left) -> CoreText point (origin bottom-left).
     CGPoint p = CGPointMake(point.x, bounds.size.height - point.y);
@@ -562,7 +642,7 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
     CGMutablePathRef path = CGPathCreateMutable();
     CGPathAddRect(path, NULL, CGRectMake(0, 0, bounds.size.width, bounds.size.height));
     CTFrameRef frame = CTFramesetterCreateFrame(_ctFramesetter,
-                                                CFRangeMake(0, 0), path, NULL);
+        CFRangeMake((CFIndex)range.location, (CFIndex)range.length), path, NULL);
     CFRelease(path);
     if (!frame) return nil;
 
@@ -643,7 +723,7 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
 @implementation ChatTextView
 
-@synthesize ctText = _ctText, delegate = _delegate;
+@synthesize ctText = _ctText, charRange = _charRange, delegate = _delegate;
 
 - (id)initWithFrame:(CGRect)frame
 {
@@ -673,9 +753,22 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
 - (void)setCtText:(ChatCTText *)ctText
 {
-    if (_ctText == ctText) return;
+    [self setCtText:ctText range:NSMakeRange(0, [ctText length])];
+}
+
+- (void)setCtText:(ChatCTText *)ctText range:(NSRange)range
+{
+    if (_ctText == ctText && NSEqualRanges(_charRange, range)) return;
     [_ctText release];
     _ctText = [ctText retain];
+    _charRange = range;
+    [self setNeedsDisplay];
+}
+
+- (void)setCharRange:(NSRange)range
+{
+    if (NSEqualRanges(_charRange, range)) return;
+    _charRange = range;
     [self setNeedsDisplay];
 }
 
@@ -690,7 +783,7 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
     if (!_ctText) return;
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
-    [_ctText drawInContext:ctx bounds:self.bounds];
+    [_ctText drawRange:_charRange inContext:ctx bounds:self.bounds];
 }
 
 - (void)_handleTap:(UITapGestureRecognizer *)gr
@@ -698,7 +791,7 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
     if (!_ctText || !_delegate) return;
     if (![_delegate respondsToSelector:@selector(chatTextView:didTapURL:)]) return;
     CGPoint pt = [gr locationInView:self];
-    NSString *urlStr = [_ctText urlAtPoint:pt inBounds:self.bounds];
+    NSString *urlStr = [_ctText urlAtPoint:pt inBounds:self.bounds range:_charRange];
     if (!urlStr || urlStr.length == 0) return;
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) return;

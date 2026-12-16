@@ -896,7 +896,7 @@ static NSDateFormatter *gTimeFormatter = nil;
         ChatLayoutItem *item = [items objectAtIndex:i];
         if (item.type == ChatLayoutItemTypeText) {
             ChatTextView *tv = [self _textViewAt:textIdx++];
-            tv.ctText = item.block.ctText;
+            [tv setCtText:item.block.ctText range:item.textRange];
             tv.delegate = self;
             tv.hidden = NO;
         } else if (item.type == ChatLayoutItemTypeThinkingCard) {

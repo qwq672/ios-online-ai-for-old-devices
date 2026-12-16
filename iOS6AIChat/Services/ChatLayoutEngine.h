@@ -44,12 +44,15 @@ typedef enum {
     CGFloat _contentWidth;
     CGFloat _contentHeight;
     NSArray *_thumbRects;
+    NSRange _textRange;
 }
 
 @property (nonatomic, assign) ChatLayoutItemType type;
 @property (nonatomic, assign) NSInteger blockIndex;
 @property (nonatomic, assign) CGRect frame;            // 相对气泡坐标
 @property (nonatomic, retain) ChatBlock *block;
+// 文本块 tile 化时，本条 item 对应的整段文本字符范围（默认全文）。
+@property (nonatomic, assign) NSRange textRange;
 
 // 思考卡
 @property (nonatomic, assign) CGRect toggleFrame;

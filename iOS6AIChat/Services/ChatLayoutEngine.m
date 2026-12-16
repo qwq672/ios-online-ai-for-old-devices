@@ -28,6 +28,7 @@ static CGFloat const kChatTailH           = 11.0f;  // 用户气泡尾巴预留
 @implementation ChatLayoutItem
 
 @synthesize type=_type, blockIndex=_blockIndex, frame=_frame, block=_block,
+            textRange=_textRange,
             toggleFrame=_toggleFrame, bodyFrame=_bodyFrame,
             separatorFrame=_separatorFrame, expanded=_expanded,
             headerTitle=_headerTitle, contentWidth=_contentWidth,
@@ -336,25 +337,43 @@ static ChatLayout *gMemoLayout = nil;
         if (block.type == ChatBlockTypeText) {
             ChatCTText *ct = block.ctText;
             if (!ct || [ct length] == 0) continue;
-            CGSize sz = [ct measureSizeForWidth:textWidth];
-            CGFloat h = sz.height;
-            if (h < 1.0f) continue;
             // AI 面板宽度固定为 contentMaxWidth，不需要按内容收缩；
             // 省掉一次 CTTypesetter 全量排版（流式每 chunk × 文本块的成本）。
             CGFloat lineW = 0.0f;
             if (useBubble) {
                 lineW = [ct maxLineWidthForWidth:textWidth];
             }
-
-            if (contentStarted) y += kChatBlockGap;
-            ChatLayoutItem *it = [[[ChatLayoutItem alloc] init] autorelease];
-            it.type = ChatLayoutItemTypeText;
-            it.blockIndex = (NSInteger)i;
-            it.block = block;
-            it.frame = CGRectMake(kChatContentInset, y, textWidth, h);
-            [items addObject:it];
-            y += h;
-            contentStarted = YES;
+            // v261216-B99: 长文本在布局层按行边界切成 ≤480pt 的 tile，
+            // 每个 tile 仍是同一份 ChatCTText 的字符范围，不重复转换/拷贝。
+            NSArray *tileRanges = nil;
+            if ([ct length] > 1000) {
+                tileRanges = [ct tileRangesForWidth:textWidth maxHeight:480.0f];
+            }
+            if (!tileRanges || [tileRanges count] == 0) {
+                tileRanges = [NSArray arrayWithObject:
+                    [NSValue valueWithRange:NSMakeRange(0, [ct length])]];
+            }
+            BOOL firstTile = YES;
+            for (NSValue *rv in tileRanges) {
+                NSRange tr = [rv rangeValue];
+                if (tr.length == 0) continue;
+                CGSize sz = [ct measureSizeForRange:tr width:textWidth];
+                CGFloat h = sz.height;
+                if (h < 1.0f) continue;
+                if (firstTile) {
+                    if (contentStarted) y += kChatBlockGap;
+                }
+                ChatLayoutItem *it = [[[ChatLayoutItem alloc] init] autorelease];
+                it.type = ChatLayoutItemTypeText;
+                it.blockIndex = (NSInteger)i;
+                it.block = block;
+                it.textRange = tr;
+                it.frame = CGRectMake(kChatContentInset, y, textWidth, h);
+                [items addObject:it];
+                y += h;
+                contentStarted = YES;
+                firstTile = NO;
+            }
             if (lineW > maxContentW) maxContentW = lineW;
 
         } else if (block.type == ChatBlockTypeThinking) {

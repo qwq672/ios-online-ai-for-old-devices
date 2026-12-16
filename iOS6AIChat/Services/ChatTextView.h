@@ -48,11 +48,21 @@
 // 在给定宽度约束下测量所需高度（宽度回包实际使用宽度）。
 - (CGSize)measureSizeForWidth:(CGFloat)width;
 
+// v261216-B99: 只测量/绘制全文中的某一段字符范围（长文本 tile 用）。
+- (CGSize)measureSizeForRange:(NSRange)range width:(CGFloat)width;
+- (void)drawRange:(NSRange)range inContext:(CGContextRef)ctx bounds:(CGRect)bounds;
+- (NSString *)urlAtPoint:(CGPoint)point inBounds:(CGRect)bounds range:(NSRange)range;
+
 // 不换行时最长一行的像素宽度（用于横滑卡片内容宽度）。
 - (CGFloat)maxLineWidth;
 
 // 在给定宽度约束下（按同样的换行规则）最长一行的像素宽度。
 - (CGFloat)maxLineWidthForWidth:(CGFloat)width;
+
+// v261216-B99: 按行边界把长文本切成多个有界高度的绘制块（每个不超过
+// maxHeight），返回覆盖全文的 NSValue(NSRange) 数组。用于避免整条长回复
+// 作为单个巨型 ChatTextView 分配大位图/一次性排版。
+- (NSArray *)tileRangesForWidth:(CGFloat)width maxHeight:(CGFloat)maxHeight;
 
 // 在 CGContext 中绘制（坐标原点左上、y 向下，与 UIView drawRect: 一致）。
 - (void)drawInContext:(CGContextRef)ctx bounds:(CGRect)bounds;
@@ -68,12 +78,16 @@
 {
 @private
     ChatCTText *_ctText;
+    NSRange _charRange;
     id<ChatTextViewDelegate> _delegate;
 }
 
 @property (nonatomic, retain) ChatCTText *ctText;
+// 当前视图要绘制/命中检测的字符范围；默认全文。
+@property (nonatomic, assign) NSRange charRange;
 @property (nonatomic, assign) id<ChatTextViewDelegate> delegate;
 
+- (void)setCtText:(ChatCTText *)ctText range:(NSRange)range;
 - (void)setAttributedText:(NSAttributedString *)attr;
 
 @end
