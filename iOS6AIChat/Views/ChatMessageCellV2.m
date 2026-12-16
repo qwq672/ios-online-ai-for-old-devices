@@ -247,7 +247,12 @@ static NSDateFormatter *gTimeFormatter = nil;
             return NO;
         }
     }
-    return [super gestureRecognizerShouldBegin:gestureRecognizer];
+    // gestureRecognizerShouldBegin: 是 iOS 6+ 的 UIView 方法，iOS 5 上
+    // super 可能未实现，避免 unrecognized selector。
+    if ([super respondsToSelector:@selector(gestureRecognizerShouldBegin:)]) {
+        return [super gestureRecognizerShouldBegin:gestureRecognizer];
+    }
+    return YES;
 }
 
 @end
