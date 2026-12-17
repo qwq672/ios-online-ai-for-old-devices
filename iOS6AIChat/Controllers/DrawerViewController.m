@@ -565,6 +565,11 @@ static NSInteger const kMaxRecent = 6;
                                              selector:@selector(_conversationDidChange)
                                                  name:ChatViewControllerDidLoadConversationNotification
                                                object:nil];
+    // v261217: 会话列表变化（新发消息/切会话）→ 重建最近对话并刷新「当前对话」标题。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_conversationListDidChange)
+                                                 name:ChatViewControllerConversationListDidChangeNotification
+                                               object:nil];
 
     // --- Main interface -------------------------------------------------
     // 2011 概念稿：iPhone 上主界面保持静止，只有菜单层滑出/滑回；
@@ -800,6 +805,13 @@ static NSInteger const kMaxRecent = 6;
 
 - (void)_conversationDidChange
 {
+    [self _rebuildRecentList];
+    if (_menuTable) [_menuTable reloadData];
+}
+
+- (void)_conversationListDidChange
+{
+    [self _rebuildRecentList];
     if (_menuTable) [_menuTable reloadData];
 }
 

@@ -13,6 +13,8 @@
 extern NSString *const ChatViewControllerDidLoadConversationNotification;
 extern NSString *const ChatViewControllerConversationIDKey;
 extern NSString *const ChatViewControllerCurrentConversationIDKey;
+// v261217: 当前会话/会话列表变化通知（抽屉侧栏刷新「当前对话」标题与最近对话）。
+extern NSString *const ChatViewControllerConversationListDidChangeNotification;
 
 @interface ChatViewController : UIViewController
                               <UITableViewDataSource,

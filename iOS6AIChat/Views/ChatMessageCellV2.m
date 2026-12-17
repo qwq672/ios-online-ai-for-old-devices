@@ -886,6 +886,20 @@ static NSDateFormatter *gTimeFormatter = nil;
 
     [self _reconcileBlockViews];
     [self _applyLayoutFrames];
+
+    // v261217-DIAG: AI 消息异常超高（如"正在思考…"却撑满整屏）时记一条日志，
+    // 输出块类型/数量/行高，便于下次定位（正常消息不刷屏）。
+    if (!message.isUser && layout.rowHeight > 700.0f) {
+        NSMutableString *desc = [NSMutableString string];
+        for (ChatLayoutItem *it in layout.items) {
+            [desc appendFormat:@" t=%d h=%.0f", (int)it.type, it.frame.size.height];
+        }
+        [[Logger sharedLogger] warn:[NSString stringWithFormat:
+            @"[DIAG] huge AI cell rowH=%.0f blocks=%lu items=%@ contentLen=%lu thinkingLen=%lu",
+            layout.rowHeight, (unsigned long)[layout.document.blocks count], desc,
+            (unsigned long)displayedContent.length,
+            (unsigned long)(message.thinking ? message.thinking.length : 0)]];
+    }
 }
 
 - (void)_reconcileBlockViews

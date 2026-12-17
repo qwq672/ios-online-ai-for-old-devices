@@ -122,9 +122,22 @@ static UIColor *HistoryCurrentPaperColor(void)
     NSString *_searchText;
     UITextField *_searchField;
     UIView *_woodBg;
+    NSArray *_displayedCache;   // v261217-PERF: 搜索过滤结果缓存
 }
 - (void)_pinTapped:(UIButton *)sender;
+- (void)_invalidateDisplayedCache;
 @end
+
+// v261217-PERF: 静态日期格式化器（NSDateFormatter 初始化很贵，原实现每行 new 一个）。
+static NSDateFormatter *HistoryDateFormatter(void)
+{
+    static NSDateFormatter *df = nil;
+    if (!df) {
+        df = [[NSDateFormatter alloc] init];
+        [df setDateFormat:@"yyyy-MM-dd HH:mm"];
+    }
+    return df;
+}
 
 @implementation HistoryViewController
 
@@ -285,8 +298,30 @@ static UIColor *HistoryCurrentPaperColor(void)
     [self.navigationController pushViewController:mvc animated:YES];
 }
 
+- (void)_invalidateDisplayedCache
+{
+    [_displayedCache release];
+    _displayedCache = nil;
+}
+
+- (NSArray *)_displayedConversations
+{
+    NSArray *all = [ConversationStore sharedStore].conversations;
+    if (!(_searchText && _searchText.length > 0)) return all;
+    if (_displayedCache) return _displayedCache;
+    NSMutableArray *filtered = [NSMutableArray array];
+    for (Conversation *conv in all) {
+        if ([conv.displayTitle rangeOfString:_searchText options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            [filtered addObject:conv];
+        }
+    }
+    _displayedCache = [filtered copy];
+    return _displayedCache;
+}
+
 - (void)_themeChanged
 {
+    [self _invalidateDisplayedCache];
     BOOL classic = [self _usesClassicShelfStyle];
     if (classic) {
         _tableView.backgroundColor = [UIColor clearColor];
@@ -314,6 +349,7 @@ static UIColor *HistoryCurrentPaperColor(void)
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
+    [self _invalidateDisplayedCache];
     [[Logger sharedLogger] info:@"HistoryVC viewWillAppear"];
     if (![self _usesClassicShelfStyle]) {
         self.view.backgroundColor = [iOS6Theme pinstripeBackground];
@@ -353,6 +389,7 @@ static UIColor *HistoryCurrentPaperColor(void)
 {
     [_searchText release];
     _searchText = [tf.text copy];
+    [self _invalidateDisplayedCache];
     [_tableView reloadData];
 }
 
@@ -372,6 +409,7 @@ static UIColor *HistoryCurrentPaperColor(void)
     [[Logger sharedLogger] info:[NSString stringWithFormat:
         @"HistoryVC %@ conversation %@", c.pinned ? @"pin" : @"unpin",
         c.conversationID ?: @"?"]];
+    [self _invalidateDisplayedCache];
     [_tableView reloadData];
 }
 
@@ -379,6 +417,7 @@ static UIColor *HistoryCurrentPaperColor(void)
 {
     [_searchText release];
     _searchText = [searchText copy];
+    [self _invalidateDisplayedCache];
     [_tableView reloadData];
 }
 
@@ -399,10 +438,9 @@ static CGFloat const kHistoryCardHFull    = 78.0f;   // 有摘要（2 行）
 {
     if (!c || !c.lastMessage) return NO;
     NSString *raw = c.lastMessage.content ?: @"";
-    raw = [raw stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-    raw = [raw stringByTrimmingCharactersInSet:
-           [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    return raw.length > 0;
+    // 只看是否存在非空白内容，避免在 heightForRow 里做整串替换。
+    return [raw stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
 }
 
 - (CGFloat)_cardWidthForTableWidth:(CGFloat)tableW
@@ -424,31 +462,14 @@ static CGFloat const kHistoryCardHFull    = 78.0f;   // 有摘要（2 行）
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-    if (_searchText && _searchText.length > 0) {
-        NSInteger cnt = 0;
-        for (Conversation *conv in [ConversationStore sharedStore].conversations) {
-            if ([conv.displayTitle rangeOfString:_searchText options:NSCaseInsensitiveSearch].location != NSNotFound) cnt++;
-        }
-        return cnt;
-    }
-    return (NSInteger)[[ConversationStore sharedStore].conversations count];
+    return (NSInteger)[[self _displayedConversations] count];
 }
 
 - (Conversation *)_conversationAtRow:(NSInteger)row
 {
-    NSArray *allConvs = [ConversationStore sharedStore].conversations;
-    if (_searchText && _searchText.length > 0) {
-        NSMutableArray *filtered = [NSMutableArray array];
-        for (Conversation *conv in allConvs) {
-            if ([conv.displayTitle rangeOfString:_searchText options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                [filtered addObject:conv];
-            }
-        }
-        if (row < 0 || row >= (NSInteger)[filtered count]) return nil;
-        return [filtered objectAtIndex:row];
-    }
-    if (row < 0 || row >= (NSInteger)[allConvs count]) return nil;
-    return [allConvs objectAtIndex:row];
+    NSArray *list = [self _displayedConversations];
+    if (row < 0 || row >= (NSInteger)[list count]) return nil;
+    return [list objectAtIndex:row];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
@@ -464,9 +485,7 @@ static CGFloat const kHistoryCardHFull    = 78.0f;   // 有摘要（2 行）
     }
 
     Conversation *c = [self _conversationAtRow:indexPath.row];
-    NSDateFormatter *df = [[[NSDateFormatter alloc] init] autorelease];
-    [df setDateFormat: @"yyyy-MM-dd HH:mm"];
-    NSString *dateStr = c ? [df stringFromDate:c.updatedAt] : @"";
+    NSString *dateStr = c ? [HistoryDateFormatter() stringFromDate:c.updatedAt] : @"";
 
     if (classic) {
         cell.backgroundColor = [UIColor clearColor];
@@ -725,6 +744,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
         Conversation *c = [self _conversationAtRow:indexPath.row];
         if (!c) return;
         [[ConversationStore sharedStore] deleteConversationWithID:c.conversationID];
+        [self _invalidateDisplayedCache];
         [_tableView reloadData];
         [[Logger sharedLogger] info:[NSString stringWithFormat:@"Deleted conversation %@", c.conversationID]];
     }
@@ -738,6 +758,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
     [_searchText release];
     [_searchField release];
     [_woodBg release];
+    [_displayedCache release];
     [super dealloc];
 }
 

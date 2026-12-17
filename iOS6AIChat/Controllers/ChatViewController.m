@@ -47,6 +47,8 @@ NSString *const ChatViewControllerDidLoadConversationNotification = @"ChatViewCo
 NSString *const ChatViewControllerConversationIDKey               = @"conversationID";
 // v261217: 当前对话 ID（抽屉「当前对话」/ 书架蓝边高亮共用）。
 NSString *const ChatViewControllerCurrentConversationIDKey        = @"chat.currentConversationID";
+NSString *const ChatViewControllerConversationListDidChangeNotification =
+    @"ChatViewControllerConversationListDidChange";
 
 static NSString *const kCellReuseID = @"ChatMessageCell";
 
@@ -170,6 +172,10 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 @property (nonatomic, assign) BOOL pendingRowHeightFlush;
 // v261216-B98: 上翻历史时显示的「回到底部」悬浮按钮。
 @property (nonatomic, retain) UIButton *scrollToBottomButton;
+// v261217-PERF: 流式增量文本先暂存，跟随 UI 刷新节拍再写回 Message（避免
+// 每 50ms 被 copy 属性整段复制一次）。
+@property (nonatomic, retain) NSString *pendingChunkText;
+@property (nonatomic, retain) NSString *pendingThinkingText;
 - (void)_rememberCurrentConversation;
 @end
 
@@ -193,6 +199,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             autoFollowStream=_autoFollowStream,
             pendingRowHeightFlush=_pendingRowHeightFlush,
             scrollToBottomButton=_scrollToBottomButton,
+            pendingChunkText=_pendingChunkText,
+            pendingThinkingText=_pendingThinkingText,
             imageGenInProgress=_imageGenInProgress,
             imageGenCancelled=_imageGenCancelled,
             imageGenAssistantMessage=_imageGenAssistantMessage,
@@ -267,6 +275,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // v261025-6: pending edit alert state.
     [_pendingEditMessageID release];
     [_pendingEditOriginalText release];
+    [_pendingChunkText release];
+    [_pendingThinkingText release];
     // v261025-8: image-gen in-flight state (the block holds its own
     // retain on the message, so releasing here can't dangle it).
     [_imageGenAssistantMessage release];
@@ -389,6 +399,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         Conversation *c = [[ConversationStore sharedStore] createNewConversation];
         self.conversation = c;
     }
+    [self _rememberCurrentConversation];
     [self _reload];
 
     // v261025-32: tap ANYWHERE to dismiss keyboard (not just table view).
@@ -567,6 +578,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 // the interactive state. Safe to call any time.
 - (void)_teardownActiveStream
 {
+    self.pendingChunkText = nil;
+    self.pendingThinkingText = nil;
     if (_networkService) {
         [_networkService cancelStream];
     }
@@ -604,6 +617,9 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     } else {
         [d removeObjectForKey:ChatViewControllerCurrentConversationIDKey];
     }
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:ChatViewControllerConversationListDidChangeNotification
+                      object:nil];
 }
 
 - (void)startNewConversation
@@ -1247,6 +1263,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 {
     self.streamWatchdog = nil;
     if (!_composer.isStreaming) return;
+    self.pendingChunkText = nil;
+    self.pendingThinkingText = nil;
     [[Logger sharedLogger] error:@"WATCHDOG: 90s 无任何数据，判定流僵死，强制解锁"];
     [_networkService cancelStream];
     if ([_conversation.messages count] > 0) {
@@ -2000,6 +2018,9 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                                  tavilyMaxResults:tavilyMaxResults];
         // v261129-8: 请求已发出，此刻再做主线程深拷贝持久化（与网络往返重叠）
         [[ConversationStore sharedStore] saveConversation:_conversation];
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:ChatViewControllerConversationListDidChangeNotification
+                          object:nil];
     } else {
         [_networkService streamChatWithUseTransit:useTransit
                                         transitURL:transitURL
@@ -2012,6 +2033,9 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                                    conversationID:conversationID];
         // v261129-8: 同上 —— 请求发出后再持久化，降低首字延迟
         [[ConversationStore sharedStore] saveConversation:_conversation];
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:ChatViewControllerConversationListDidChangeNotification
+                          object:nil];
     }
 }
 
@@ -2023,12 +2047,10 @@ didReceiveChunkForConversationID:(NSString *)conversationID
 {
     [self _armStreamWatchdog];   // 有数据 → 重置看门狗
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
-    [_conversation updateLastAssistantMessageContent:fullText];
+    // v261217-PERF: 先暂存，等 _refreshLastRowForce 真正刷新时再写入
+    // Message.content（copy 属性），避免每个 50ms chunk 都整段复制一次。
+    self.pendingChunkText = fullText;
     // Don't save to disk on every chunk — only on finish/thinking-change.
-    // The throttle on _refreshLastRow already limits UI updates to 250ms,
-    // but writing the whole conversation to disk every 250ms during a
-    // long answer is a major perf killer (NSKeyedArchiver serializes
-    // the entire message array each call).
     [self _refreshLastRow];
 }
 
@@ -2039,12 +2061,10 @@ didReceiveThinkingForConversationID:(NSString *)conversationID
     [self _armStreamWatchdog];
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
     if ([_conversation.messages count] == 0) return;
-    Message *lastMsg = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
-    if ([lastMsg isAssistant]) {
-        lastMsg.thinking = thinkingText;
-        // Don't save to disk on every chunk — only on finish.
-        [self _refreshLastRow];
-    }
+    // v261217-PERF: 同上，思考文本也等刷新节拍再写入（thinking 也是 copy 属性）。
+    self.pendingThinkingText = thinkingText;
+    // Don't save to disk on every chunk — only on finish.
+    [self _refreshLastRow];
 }
 
 - (void)networkService:(NetworkService *)svc
@@ -2106,6 +2126,9 @@ didFinishForConversationID:(NSString *)conversationID
             fullText = NSLocalizedString(@"⚠️ 服务器返回了空回复（详见日志——可能为上游异常）", nil);
         }
     }
+    // v261217-PERF: 最终全文直接落消息，丢弃暂存的中间态。
+    self.pendingChunkText = nil;
+    self.pendingThinkingText = nil;
     [_conversation updateLastAssistantMessageContent:fullText ?: @""];
     // Attach accumulated thinking text to the message — preserves it
     // across launches / conversation switches.
@@ -2274,6 +2297,8 @@ didFailForConversationID:(NSString *)conversationID
             break;
         }
     }
+    self.pendingChunkText = nil;
+    self.pendingThinkingText = nil;
     [_conversation updateLastAssistantMessageContent:errText];
     [[ConversationStore sharedStore] saveConversation:_conversation];
     // v261103-1: clear streaming flag on failure too — the message is
@@ -2339,6 +2364,19 @@ didFailForConversationID:(NSString *)conversationID
     }
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (!force && now - self.lastRowReloadTime < throttleInterval) return;
+
+    // v261217-PERF: 把暂存的流式文本/思考写回消息（每个刷新节拍最多一次 copy）。
+    if (self.pendingChunkText) {
+        [_conversation updateLastAssistantMessageContent:self.pendingChunkText];
+        self.pendingChunkText = nil;
+    }
+    if (self.pendingThinkingText) {
+        if ([_conversation.messages count] > 0) {
+            Message *lastMsg = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
+            if ([lastMsg isAssistant]) lastMsg.thinking = self.pendingThinkingText;
+        }
+        self.pendingThinkingText = nil;
+    }
 
     // Measure from the start, but publish the timestamp only after the
     // refresh completes. Publishing it before the work let a slow refresh
