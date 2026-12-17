@@ -19,6 +19,16 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
+// v261217-FENCE: 围栏行分类（供解析器与 IncrementalRenderer 的前缀扫描共用，
+// 避免两处对 ``` / ~~~ / 单行围栏的判定不一致）。
+// 返回值：0=非围栏；1=开启围栏（可带 info string/语言）；2=纯围栏行
+// （块外=开启，块内=关闭）；3=单行围栏（```code```）。
+// outChar/outLen 输出围栏字符与长度；outSingleContent 输出单行围栏内的代码。
+NSInteger MDClassifyFenceLine(NSString *trimmedLine,
+                              unichar *outChar,
+                              NSUInteger *outLen,
+                              NSString **outSingleContent);
+
 @interface MarkdownParser : NSObject
 
 + (NSAttributedString *)attributedStringFromMarkdown:(NSString *)markdown

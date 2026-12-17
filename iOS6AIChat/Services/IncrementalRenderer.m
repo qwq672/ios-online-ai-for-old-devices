@@ -86,6 +86,8 @@ static NSCache *gIRStateCache = nil;
 
     NSUInteger safeEnd = fromIndex;
     BOOL inFence = NO, inTool = NO, inTable = NO, inMath = NO;
+    unichar fenceChar = 0;
+    NSUInteger fenceLen = 0;
     NSUInteger lineStart = fromIndex;
     if (lineStart > 0) {
         NSRange prevNl = [content rangeOfString:@"\n"
@@ -101,14 +103,20 @@ static NSCache *gIRStateCache = nil;
         NSString *line = [content substringWithRange:NSMakeRange(lineStart, lineEnd - lineStart)];
         NSString *trim = [line stringByTrimmingCharactersInSet:
                           [NSCharacterSet whitespaceCharacterSet]];
-        BOOL isFence = [trim hasPrefix:@"```"];
+        unichar fc = 0;
+        NSUInteger fl = 0;
+        NSInteger fkind = MDClassifyFenceLine(trim, &fc, &fl, NULL);
         BOOL isToolOpen = [trim hasPrefix:@":::tool"] || [trim hasPrefix:@":::thinking"];
         BOOL isToolClose = [trim isEqualToString:@":::"];
         BOOL isTableLine = [trim hasPrefix:@"|"];
         BOOL isMathSingle = [trim hasPrefix:@"$$"] && [trim hasSuffix:@"$$"] && trim.length > 4;
         BOOL isMathToggle = [trim hasPrefix:@"$$"] && !isMathSingle;
         if (inFence) {
-            if (isFence) inFence = NO;
+            if (fkind == 2 && fc == fenceChar && fl >= fenceLen) {
+                inFence = NO;
+                fenceChar = 0;
+                fenceLen = 0;
+            }
         } else if (inTool) {
             if (isToolClose || isToolOpen) inTool = NO;
         } else if (inTable) {
@@ -116,8 +124,13 @@ static NSCache *gIRStateCache = nil;
         } else if (inMath) {
             if (isMathToggle) inMath = NO;
         } else {
-            if (isFence) inFence = YES;
-            else if (isToolOpen) inTool = YES;
+            if (fkind == 1 || fkind == 2) {
+                inFence = YES;
+                fenceChar = fc;
+                fenceLen = fl;
+            } else if (fkind == 3) {
+                // 单行围栏 ```code```：自闭合，不进入块状态
+            } else if (isToolOpen) inTool = YES;
             else if (isTableLine) inTable = YES;
             else if (isMathToggle) inMath = YES;
         }
@@ -142,6 +155,8 @@ static NSCache *gIRStateCache = nil;
 
     NSUInteger safeEnd = fromIndex;  // 从上次的稳定点继续
     BOOL inFence = NO;
+    unichar fenceChar = 0;
+    NSUInteger fenceLen = 0;
     BOOL inTool = NO;
     BOOL inTable = NO;
     BOOL inMath = NO;   // v261207: $$ 数学块也需追踪，避免流式/完成态不同源
@@ -164,7 +179,9 @@ static NSCache *gIRStateCache = nil;
         NSString *trim = [line stringByTrimmingCharactersInSet:
                           [NSCharacterSet whitespaceCharacterSet]];
 
-        BOOL isFence = [trim hasPrefix:@"```"];
+        unichar fc = 0;
+        NSUInteger fl = 0;
+        NSInteger fkind = MDClassifyFenceLine(trim, &fc, &fl, NULL);
         BOOL isToolOpen = [trim hasPrefix:@":::tool"] || [trim hasPrefix:@":::thinking"];
         BOOL isToolClose = [trim isEqualToString:@":::"];
         BOOL isTableLine = [trim hasPrefix:@"|"];
@@ -173,7 +190,11 @@ static NSCache *gIRStateCache = nil;
         BOOL isMathToggle = [trim hasPrefix:@"$$"] && !isMathSingle;
 
         if (inFence) {
-            if (isFence) inFence = NO;
+            if (fkind == 2 && fc == fenceChar && fl >= fenceLen) {
+                inFence = NO;
+                fenceChar = 0;
+                fenceLen = 0;
+            }
         } else if (inTool) {
             if (isToolClose || isToolOpen) inTool = NO;
         } else if (inTable) {
@@ -183,8 +204,13 @@ static NSCache *gIRStateCache = nil;
             if (isMathToggle) inMath = NO;
         } else {
             // 块外：检测新块开始。
-            if (isFence) inFence = YES;
-            else if (isToolOpen) inTool = YES;
+            if (fkind == 1 || fkind == 2) {
+                inFence = YES;
+                fenceChar = fc;
+                fenceLen = fl;
+            } else if (fkind == 3) {
+                // 单行围栏 ```code```：自闭合，不进入块状态
+            } else if (isToolOpen) inTool = YES;
             else if (isTableLine) inTable = YES;
             else if (isMathToggle) inMath = YES;
         }

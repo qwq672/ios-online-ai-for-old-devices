@@ -717,6 +717,107 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     #undef FLUSH_PLAIN
 }
 
+#pragma mark - Fence helpers (v261217)
+
+// 去掉行尾 \r（CRLF 输入）：围栏内容若带 \r 会在 CoreText 里显示异常，
+// 也会让围栏内表格判定（hasSuffix:@"|"）失败。
+static NSString *_MDStripTrailingCR(NSString *s)
+{
+    if (!s || s.length == 0) return s;
+    if ([s characterAtIndex:s.length - 1] == '\r') {
+        return [s substringToIndex:s.length - 1];
+    }
+    return s;
+}
+
+// 单行围栏 ```python print(1)``` 去掉可选语言前缀。
+// 仅当首个词是常见语言名时才剥离，避免把 `ls -la` 的 ls 当语言吃掉。
+static NSString *_MDStripSingleLineLang(NSString *content)
+{
+    if (!content || content.length == 0) return @"";
+    NSString *s = [content stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceCharacterSet]];
+    if (s.length == 0) return @"";
+    static NSSet *langs = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        langs = [[NSSet alloc] initWithObjects:
+            @"python", @"py", @"swift", @"objc", @"objective-c", @"c",
+            @"cpp", @"c++", @"java", @"kotlin", @"kt", @"js", @"javascript",
+            @"ts", @"typescript", @"jsx", @"tsx", @"json", @"yaml", @"yml",
+            @"xml", @"html", @"css", @"scss", @"sql", @"bash", @"sh",
+            @"shell", @"zsh", @"fish", @"ruby", @"rb", @"php", @"go",
+            @"golang", @"rust", @"rs", @"csharp", @"cs", @"dart", @"lua",
+            @"markdown", @"md", @"diff", @"patch", @"dockerfile",
+            @"makefile", nil];
+    });
+    NSRange ws = [s rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]];
+    if (ws.location == NSNotFound) {
+        return [langs containsObject:[s lowercaseString]] ? @"" : s;
+    }
+    NSString *first = [[s substringToIndex:ws.location] lowercaseString];
+    if ([langs containsObject:first]) {
+        return [[s substringFromIndex:NSMaxRange(ws)]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    }
+    return s;
+}
+
+NSInteger MDClassifyFenceLine(NSString *trimmedLine,
+                              unichar *outChar,
+                              NSUInteger *outLen,
+                              NSString **outSingleContent)
+{
+    if (outChar) *outChar = 0;
+    if (outLen) *outLen = 0;
+    if (outSingleContent) *outSingleContent = nil;
+    if (!trimmedLine || trimmedLine.length < 3) return 0;
+    unichar c0 = [trimmedLine characterAtIndex:0];
+    if (c0 != '`' && c0 != '~') return 0;
+    NSUInteger len = trimmedLine.length;
+    NSUInteger run = 0;
+    while (run < len && [trimmedLine characterAtIndex:run] == c0) run++;
+    if (run < 3) return 0;
+    if (outChar) *outChar = c0;
+    if (outLen) *outLen = run;
+    NSString *rest = (run < len) ? [trimmedLine substringFromIndex:run] : @"";
+    if (rest.length == 0) {
+        // 纯围栏行：块外视为开启，块内视为关闭
+        return 2;
+    }
+    if (c0 == '`') {
+        NSRange closeRun = [rest rangeOfString:@"```"];
+        if (closeRun.location != NSNotFound) {
+            // 同一行里有闭合围栏 → 单行代码块 ```lang code```
+            if (outSingleContent) {
+                NSString *content = [rest substringToIndex:closeRun.location];
+                *outSingleContent = _MDStripSingleLineLang(content);
+            }
+            return 3;
+        }
+    }
+    return 1;  // 开启围栏，rest 是语言/info string
+}
+
+// 收紧围栏内表格判定：分隔行只能由 | - : 和空白组成，且至少包含 '-'。
+// 旧判定(首尾 '|' 且含 "---")会把带 --- 的代码片段误认成表格。
+static BOOL _MDIsTableSeparatorRow(NSString *raw)
+{
+    if (!raw) return NO;
+    NSString *s = [raw stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length < 3) return NO;
+    if (![s hasPrefix:@"|"] || ![s hasSuffix:@"|"]) return NO;
+    BOOL hasDash = NO;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c == '-') { hasDash = YES; continue; }
+        if (c == '|' || c == ':' || c == ' ' || c == '\t') continue;
+        return NO;
+    }
+    return hasDash;
+}
+
 @implementation MarkdownParser
 
 + (NSAttributedString *)attributedStringFromMarkdown:(NSString *)markdown
@@ -754,6 +855,8 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
     // Pass 1: detect + render block-level structures.
     NSUInteger i = 0;
     BOOL inFence = NO;
+    unichar fenceChar = 0;       // v261217-FENCE: 当前围栏字符（` 或 ~）
+    NSUInteger fenceLen = 0;     // v261217-FENCE: 当前围栏长度（>=3）
     BOOL inMathBlock = NO;
     BOOL inToolBlock = NO;  // v261102-1: :::tool ... ::: gray status box
     NSMutableArray *fencedLines = [NSMutableArray array];
@@ -771,6 +874,48 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
         NSString *rawLine = [lines objectAtIndex:i];
         NSString *line = [rawLine stringByTrimmingCharactersInSet:
                            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+        // === Code fence content / close (v261217-FENCE，最高优先级) =========
+        // 围栏内不解析任何其他块（代码里的 :::、$$、| 都只是代码文本）。
+        // 旧实现见 ``` 开头就 toggle 并把整行丢弃：
+        //   · 单行围栏 ```python print(1)``` 被整行吞掉 → 代码消失；
+        //   · 代码内容里以 ``` 开头的行会提前关闭围栏；
+        //   · 不支持 ~~~ 与 4 个反引号围栏。
+        // 现在按字符+长度匹配：关闭行必须只由同字符组成且长度 >= 开启长度；
+        // 单行围栏（同一行内有闭合围栏）直接渲染成单行代码块。
+        if (inFence) {
+            unichar fc = 0;
+            NSUInteger fl = 0;
+            NSInteger fkind = MDClassifyFenceLine(line, &fc, &fl, NULL);
+            BOOL isClose = (fkind == 2 && fc == fenceChar && fl >= fenceLen);
+            if (isClose) {
+                // v261103-7: AI 偶尔把表格包在 ``` 里；收紧判定：只有真正的
+                // 表格分隔行（|---|:---:|）才按表格渲染，避免带 --- 的代码被误认。
+                BOOL isTable = NO;
+                for (NSString *fline in fencedLines) {
+                    if (_MDIsTableSeparatorRow(fline)) {
+                        isTable = YES;
+                        break;
+                    }
+                }
+                if (isTable) {
+                    [self _appendTable:fencedLines to:out baseFont:baseFont width:width emitScroll:emitScroll];
+                } else {
+                    [self _appendFencedCode:fencedLines to:out baseFont:baseFont width:width emitScroll:emitScroll];
+                }
+                inFence = NO;
+                fenceChar = 0;
+                fenceLen = 0;
+                [fencedLines removeAllObjects];
+                [out appendAttributedString:[[[NSAttributedString alloc]
+                                                initWithString:@"\n"] autorelease]];
+            } else {
+                // 围栏内的行一律按原始文本保存（去掉 CRLF 的 \r）。
+                [fencedLines addObject:_MDStripTrailingCR(rawLine)];
+            }
+            i++;
+            continue;
+        }
 
         // === Tool status fence (:::tool ... :::) =========================
         // v261102-1: gray status box for tool-call process / done markers.
@@ -806,42 +951,35 @@ static void AppendHighlightedCodeLine(NSMutableAttributedString *out,
             continue;
         }
 
-        // === Code fence toggle ============================================
-        if ([line hasPrefix:@"```"]) {
-            if (!inFence) {
-                inFence = YES;
-                [fencedLines removeAllObjects];
-            } else {
-                // v261103-7: before rendering as code block, check if the
-                // fenced content is actually a TABLE (AI sometimes wraps
-                // tables in ``` fences). If we detect a table separator row
-                // (|---|---|), render as table instead of code block.
-                BOOL isTable = NO;
-                for (NSString *fl in fencedLines) {
-                    // A table separator row looks like |---|---| or | --- | --- |
-                    if ([fl hasPrefix:@"|"] && [fl hasSuffix:@"|"] &&
-                        [fl rangeOfString:@"---"].location != NSNotFound) {
-                        isTable = YES;
-                        break;
-                    }
-                }
-                if (isTable) {
-                    [self _appendTable:fencedLines to:out baseFont:baseFont width:width emitScroll:emitScroll];
-                } else {
-                    [self _appendFencedCode:fencedLines to:out baseFont:baseFont width:width emitScroll:emitScroll];
-                }
-                inFence = NO;
-                [fencedLines removeAllObjects];
+        // 不在围栏内：判断开启 / 单行围栏
+        {
+            unichar fc = 0;
+            NSUInteger fl = 0;
+            NSString *singleContent = nil;
+            NSInteger fkind = MDClassifyFenceLine(line, &fc, &fl, &singleContent);
+            if (fkind == 3) {
+                // 单行围栏 ```lang code```：渲染成单行代码块，不再吞掉
+                NSArray *singleLines = [NSArray arrayWithObject:
+                    (singleContent.length > 0 ? singleContent : @" ")];
+                [self _appendFencedCode:singleLines
+                                     to:out
+                               baseFont:baseFont
+                                  width:width
+                             emitScroll:emitScroll];
                 [out appendAttributedString:[[[NSAttributedString alloc]
                                                 initWithString:@"\n"] autorelease]];
+                i++;
+                continue;
             }
-            i++;
-            continue;
-        }
-        if (inFence) {
-            [fencedLines addObject:rawLine];
-            i++;
-            continue;
+            if (fkind == 1 || fkind == 2) {
+                // kind 1: 带语言/info string 的开启行；kind 2: 纯围栏行
+                inFence = YES;
+                fenceChar = fc;
+                fenceLen = fl;
+                [fencedLines removeAllObjects];
+                i++;
+                continue;
+            }
         }
 
         // === Math block toggle ($$...$$) =================================
