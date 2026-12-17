@@ -8,7 +8,7 @@
 @implementation Conversation
 
 @synthesize conversationID=_conversationID, title=_title, messages=_messages,
-            createdAt=_createdAt, updatedAt=_updatedAt;
+            createdAt=_createdAt, updatedAt=_updatedAt, pinned=_pinned;
 
 + (Conversation *)newConversation
 {
@@ -105,6 +105,7 @@
         _messages        = [[NSMutableArray alloc] initWithArray:decoded ?: @[]];
         _createdAt       = [[coder decodeObjectForKey:@"createdAt"] copy];
         _updatedAt       = [[coder decodeObjectForKey:@"updatedAt"] copy];
+        _pinned          = [coder decodeBoolForKey:@"pinned"];
     }
     return self;
 }
@@ -116,6 +117,7 @@
     [coder encodeObject:_messages        forKey:@"messages"];
     [coder encodeObject:_createdAt       forKey:@"createdAt"];
     [coder encodeObject:_updatedAt       forKey:@"updatedAt"];
+    [coder encodeBool:_pinned            forKey:@"pinned"];
 }
 
 #pragma mark - NSCopying
@@ -138,6 +140,7 @@
     c.messages        = msgCopies;
     c.createdAt       = _createdAt;
     c.updatedAt       = _updatedAt;
+    c.pinned          = _pinned;
     return c;
 }
 

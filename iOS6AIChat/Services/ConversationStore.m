@@ -226,6 +226,8 @@ static NSString * const kConvFileExtension     = @"conv";
 - (void)_sortByUpdated
 {
     [_mutableConversations sortUsingComparator:^NSComparisonResult(Conversation *a, Conversation *b) {
+        // v261217: 置顶（红封蜡书签）优先，其余按更新时间倒序。
+        if (a.pinned != b.pinned) return a.pinned ? NSOrderedAscending : NSOrderedDescending;
         return [b.updatedAt compare:a.updatedAt];
     }];
 }

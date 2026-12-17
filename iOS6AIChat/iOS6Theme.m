@@ -248,16 +248,10 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 
 + (BOOL)isFlatUI
 {
-#ifdef AICHAT_FLAT_REFACTOR
-    // 扁平重构测试版：聊天系统统一强制走扁平 UI「试水」（气泡/面板/头像铭牌）。
-    // 注意这只是聊天系统的样式开关（isFlatUI 仅 3 处调用，全在聊天渲染），
-    // 不改变 IsIOS7OrLater() 的 API 可用性判定 —— 不是整个 App 都切扁平，
-    // 也不会在 iOS5/6 上误调 iOS7-only API。扁平分支本身是 iOS5 安全的
-    // UIBezierPath / CGContextFillRect，真机 5.0 起可用。
-    return YES;
-#else
+    // v261217-SKEUO: 回到硬规则「iOS5/6 全拟物、iOS7+ 全扁平」——聊天系统
+    // 不再在 FLAT_REFACTOR 构建里强制扁平（真机 iOS6 上也能看到拟物气泡 /
+    // AI 回复纸卡）。FLAT_REFACTOR 仅决定聊天 V2 渲染管线是否启用。
     return IsIOS7OrLater();
-#endif
 }
 
 + (UIStatusBarStyle)statusBarStyleForTheme
@@ -1340,6 +1334,152 @@ static const uint8_t kNoiseCells[24] = {
      9, 12,  3, 15,   6,  1, 11,  4,
     15,  8,  1, 10,   3, 13,  0,  7
 };
+
+#pragma mark - v261217 Classic 2011 page materials
+
+static UIColor *ClassicPaperAColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.984f green:0.965f blue:0.914f alpha:1.0f]; // #FBF6E9
+    return c;
+}
+static UIColor *ClassicPaperBColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.965f green:0.933f blue:0.863f alpha:1.0f]; // #F6EEDC
+    return c;
+}
+static UIColor *ClassicInkCColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.235f green:0.200f blue:0.153f alpha:1.0f]; // #3C3327
+    return c;
+}
+static UIColor *ClassicSubInkCColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.478f green:0.420f blue:0.322f alpha:1.0f]; // #7A6B52
+    return c;
+}
+static UIColor *ClassicBrassCColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.702f green:0.608f blue:0.463f alpha:1.0f]; // #B39B76
+    return c;
+}
+static UIColor *ClassicCardBorderCColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.722f green:0.651f blue:0.510f alpha:1.0f]; // #B8A682
+    return c;
+}
+
++ (BOOL)isClassic2011UI
+{
+    return !IsIOS7OrLater();
+}
+
++ (UIColor *)classicLeatherBackgroundColor
+{
+    if (IsIOS7OrLater()) return [self pinstripeBackground];
+    static NSString *key = @"classic_leather_pattern";
+    NSMutableDictionary *cache = [self _themeImageCache];
+    UIColor *cached = [cache objectForKey:key];
+    if (cached) return cached;
+
+    const CGFloat W = 64.0f, H = 64.0f;
+    CGFloat scale = [[UIScreen mainScreen] scale];
+    if (scale < 1) scale = 1;
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(W, H), YES, scale);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) { UIGraphicsEndImageContext(); return [self colorWithHex:@"#33241A"]; }
+    CGContextSetFillColorWithColor(ctx, [[self colorWithHex:@"#34241A"] CGColor]);
+    CGContextFillRect(ctx, CGRectMake(0, 0, W, H));
+    // 细竖纹（皮革颗粒感，低对比）
+    for (CGFloat x = 3.0f; x < W; x += 7.0f) {
+        BOOL lighter = (((int)x) % 2 == 0);
+        CGFloat alpha = lighter ? 0.045f : 0.075f;
+        CGContextSetStrokeColorWithColor(ctx,
+            [UIColor colorWithWhite:(lighter ? 1.0f : 0.0f) alpha:alpha].CGColor);
+        CGContextSetLineWidth(ctx, 1.0f);
+        CGContextMoveToPoint(ctx, x, 0.0f);
+        CGContextAddLineToPoint(ctx, x, H);
+        CGContextStrokePath(ctx);
+    }
+    // 少量短横纹（随机但确定性，平铺时不出明显接缝）
+    for (NSInteger k = 0; k < 10; k++) {
+        CGFloat y = (CGFloat)((k * 17 + 5) % 61) + 1.0f;
+        CGFloat x0 = (CGFloat)((k * 23 + 3) % 40);
+        CGFloat len = 10.0f + (CGFloat)((k * 7) % 14);
+        CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.0f alpha:0.06f].CGColor);
+        CGContextSetLineWidth(ctx, 1.0f);
+        CGContextMoveToPoint(ctx, x0, y);
+        CGContextAddLineToPoint(ctx, x0 + len, y);
+        CGContextStrokePath(ctx);
+    }
+    UIImage *tile = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    UIColor *pat = tile ? [UIColor colorWithPatternImage:tile] : [self colorWithHex:@"#34241A"];
+    if (pat) [cache setObject:pat forKey:key];
+    return pat;
+}
+
++ (UIColor *)classicPaperColor { return ClassicPaperAColor(); }
++ (UIColor *)classicPaperAltColor { return ClassicPaperBColor(); }
++ (UIColor *)classicInkColor { return ClassicInkCColor(); }
++ (UIColor *)classicSubInkColor { return ClassicSubInkCColor(); }
++ (UIColor *)classicBrassColor { return ClassicBrassCColor(); }
++ (UIColor *)classicCardBorderColor { return ClassicCardBorderCColor(); }
+
++ (UIColor *)classicPageCellColor
+{
+    if (IsIOS7OrLater()) return [self bubbleAssistantColor];
+    return [self isDarkMode] ? [self bubbleAssistantColor] : ClassicPaperAColor();
+}
+
++ (UIView *)classicSectionHeaderViewWithTitle:(NSString *)title width:(CGFloat)width
+{
+    if (width < 50) width = [UIScreen mainScreen].bounds.size.width;
+    UIView *header = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 26)] autorelease];
+    header.backgroundColor = [UIColor clearColor];
+    header.opaque = NO;
+    if (title.length > 0) {
+        UILabel *label = [[[UILabel alloc] initWithFrame:CGRectMake(16, 4, width - 32, 20)] autorelease];
+        label.text = title;
+        label.font = [UIFont boldSystemFontOfSize:[self fontPointSizeForBase:12]];
+        label.textColor = ClassicBrassCColor();
+        label.backgroundColor = [UIColor clearColor];
+        label.opaque = NO;
+        label.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.55f];
+        label.shadowOffset = CGSizeMake(0, -1);
+        label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [header addSubview:label];
+    }
+    return header;
+}
+
++ (UIView *)classicSectionFooterViewWithTitle:(NSString *)title width:(CGFloat)width
+{
+    CGFloat h = [self groupedSectionFooterHeightForTitle:title width:width];
+    if (width < 50) width = [UIScreen mainScreen].bounds.size.width;
+    UIView *footer = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, width, h)] autorelease];
+    footer.backgroundColor = [UIColor clearColor];
+    footer.opaque = NO;
+    if (title.length > 0) {
+        UILabel *label = [[[UILabel alloc] initWithFrame:CGRectMake(16, 4, width - 32, h - 8)] autorelease];
+        label.text = title;
+        label.font = [UIFont systemFontOfSize:[self fontPointSizeForBase:12]];
+        label.textColor = [UIColor colorWithWhite:0.80f green:0.74f blue:0.62f alpha:1.0f];
+        label.backgroundColor = [UIColor clearColor];
+        label.opaque = NO;
+        label.numberOfLines = 0;
+        label.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.45f];
+        label.shadowOffset = CGSizeMake(0, 1);
+        label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [footer addSubview:label];
+    }
+    return footer;
+}
 
 // --- Messages-style chat backdrop ---------------------------------------
 // v261103-1: chat background is now ALWAYS a flat solid color (was a

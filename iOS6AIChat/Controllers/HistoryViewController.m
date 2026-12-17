@@ -66,6 +66,25 @@ static UIColor *HistoryPlankColor(void)
     if (!c) c = [[UIColor alloc] initWithRed:0.353f green:0.235f blue:0.133f alpha:1.0f];
     return c;
 }
+// v261217：书架语义色 —— 红封蜡书签=置顶，蓝玻璃竖边=当前对话。
+static UIColor *HistorySealRedColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.690f green:0.227f blue:0.180f alpha:1.0f]; // #B03A2E
+    return c;
+}
+static UIColor *HistoryBlueEdgeColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.247f green:0.561f blue:0.878f alpha:1.0f]; // #3F8FE0
+    return c;
+}
+static UIColor *HistoryCurrentPaperColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:1.0f green:0.996f blue:0.965f alpha:1.0f]; // #FFFEF6
+    return c;
+}
 
 // 木架背景：竖向深木渐变 + 细木纹 + 固定竖板缝。
 @interface HistoryWoodBackgroundView : UIView
@@ -104,6 +123,7 @@ static UIColor *HistoryPlankColor(void)
     UITextField *_searchField;
     UIView *_woodBg;
 }
+- (void)_pinTapped:(UIButton *)sender;
 @end
 
 @implementation HistoryViewController
@@ -341,6 +361,20 @@ static UIColor *HistoryPlankColor(void)
     [tf resignFirstResponder];
 }
 
+// v261217: 书架红封蜡书签 —— 点击切换置顶（置顶会话排到书架最前）。
+- (void)_pinTapped:(UIButton *)sender
+{
+    NSInteger row = sender.tag - 1000;
+    Conversation *c = [self _conversationAtRow:row];
+    if (!c) return;
+    c.pinned = !c.pinned;
+    [[ConversationStore sharedStore] saveConversation:c];
+    [[Logger sharedLogger] info:[NSString stringWithFormat:
+        @"HistoryVC %@ conversation %@", c.pinned ? @"pin" : @"unpin",
+        c.conversationID ?: @"?"]];
+    [_tableView reloadData];
+}
+
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText
 {
     [_searchText release];
@@ -351,6 +385,34 @@ static UIColor *HistoryPlankColor(void)
 - (void)searchBarSearchBarButtonClicked:(UISearchBar *)searchBar
 {
     [searchBar resignFirstResponder];
+}
+
+#pragma mark - Classic card geometry (v261217: 空摘要紧凑 / 日期右对齐 / 限宽)
+
+static CGFloat const kHistoryRowPadTop    = 3.0f;
+static CGFloat const kHistoryCardGap      = 6.0f;
+static CGFloat const kHistoryPlankH       = 8.0f;
+static CGFloat const kHistoryCardHCompact = 46.0f;   // 无摘要
+static CGFloat const kHistoryCardHFull    = 78.0f;   // 有摘要（2 行）
+
+- (BOOL)_hasSnippetForConversation:(Conversation *)c
+{
+    if (!c || !c.lastMessage) return NO;
+    NSString *raw = c.lastMessage.content ?: @"";
+    raw = [raw stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    raw = [raw stringByTrimmingCharactersInSet:
+           [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return raw.length > 0;
+}
+
+- (CGFloat)_cardWidthForTableWidth:(CGFloat)tableW
+{
+    CGFloat w = tableW - 20.0f;
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad && w > 640.0f) {
+        w = 640.0f;   // iPad 横屏：索引卡限宽居中，避免全宽大空卡
+    }
+    if (w < 40.0f) w = 40.0f;
+    return w;
 }
 
 #pragma mark - Table data source
@@ -416,8 +478,10 @@ static UIColor *HistoryPlankColor(void)
         CGFloat cellW = tableView.bounds.size.width;
         if (cellW < 100.0f) cellW = self.view.bounds.size.width;
         if (cellW < 100.0f) cellW = 320.0f;
-        CGFloat cardW = cellW - 20.0f;
-        if (cardW < 40.0f) cardW = 40.0f;
+        CGFloat cardW = [self _cardWidthForTableWidth:cellW];
+        CGFloat cardX = floorf((cellW - cardW) / 2.0f);
+        BOOL hasSnip = [self _hasSnippetForConversation:c];
+        CGFloat cardH = hasSnip ? kHistoryCardHFull : kHistoryCardHCompact;
 
         UIView *card = [cell.contentView viewWithTag:9201];
         if (!card) {
@@ -432,7 +496,7 @@ static UIColor *HistoryPlankColor(void)
             UILabel *title = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
             title.tag = 9202;
             title.backgroundColor = [UIColor clearColor];
-            title.font = [UIFont boldSystemFontOfSize:13.0f];
+            title.font = [UIFont boldSystemFontOfSize:14.0f];
             title.textColor = HistoryInkColor();
             title.lineBreakMode = NSLineBreakByTruncatingTail;
             [card addSubview:title];
@@ -448,30 +512,128 @@ static UIColor *HistoryPlankColor(void)
             UILabel *date = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
             date.tag = 9204;
             date.backgroundColor = [UIColor clearColor];
-            date.font = [UIFont systemFontOfSize:9.0f];
+            date.font = [UIFont systemFontOfSize:9.5f];
             date.textColor = HistoryDateColor();
+            date.textAlignment = NSTextAlignmentRight;
             [card addSubview:date];
 
             UIView *plank = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
-            plank.tag = 9205;
+            plank.tag = 9206;
             plank.backgroundColor = HistoryPlankColor();
             [cell.contentView addSubview:plank];
+
+            // 木架上的卡槽阴影线（搁板顶缘一条浅色高光）
+            UIView *plankHi = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+            plankHi.tag = 9207;
+            plankHi.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.14f];
+            [cell.contentView addSubview:plankHi];
+
+            // 蓝玻璃竖边（当前对话）—— 放在 card 内，随圆角裁切
+            UIView *blueEdge = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+            blueEdge.tag = 9209;
+            blueEdge.backgroundColor = HistoryBlueEdgeColor();
+            blueEdge.hidden = YES;
+            [card addSubview:blueEdge];
+
+            // 红封蜡书签（置顶）
+            UIView *bookmark = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+            bookmark.tag = 9208;
+            bookmark.backgroundColor = [UIColor clearColor];
+            bookmark.layer.cornerRadius = 3.0f;
+            bookmark.layer.borderWidth = 1.0f;
+            bookmark.layer.borderColor = [HistorySealRedColor() CGColor];
+            bookmark.userInteractionEnabled = NO;
+            [cell.contentView addSubview:bookmark];
+            UIView *sealDot = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+            sealDot.tag = 9209;
+            sealDot.backgroundColor = HistorySealRedColor();
+            sealDot.layer.cornerRadius = 3.5f;
+            [bookmark addSubview:sealDot];
+
+            // 书签点击区（置顶/取消置顶）
+            UIButton *pinBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+            pinBtn.tag = 9210;
+            pinBtn.backgroundColor = [UIColor clearColor];
+            pinBtn.frame = CGRectZero;
+            [pinBtn addTarget:self action:@selector(_pinTapped:)
+             forControlEvents:UIControlEventTouchUpInside];
+            [cell.contentView addSubview:pinBtn];
         }
-        card.frame = CGRectMake(10.0f, 4.0f, cardW, 76.0f);
-        card.backgroundColor = (indexPath.row % 2 == 0) ? HistoryPaperColorA() : HistoryPaperColorB();
+        UIView *oldPlank = [cell.contentView viewWithTag:9205];
+        if (oldPlank) [oldPlank removeFromSuperview];
+
+        NSString *curID = [[NSUserDefaults standardUserDefaults]
+                           objectForKey:ChatViewControllerCurrentConversationIDKey];
+        BOOL isCurrent = (c && c.conversationID && curID.length > 0 &&
+                          [c.conversationID isEqualToString:curID]);
+        BOOL pinned = c ? c.pinned : NO;
+
+        // 当前对话：卡片"抽出"一点（上移 + 变宽 + 阴影 + 蓝玻璃竖边）
+        CGFloat drawX = cardX, drawY = kHistoryRowPadTop, drawW = cardW;
+        if (isCurrent) {
+            drawX = MAX(4.0f, cardX - 2.0f);
+            drawY = MAX(1.0f, kHistoryRowPadTop - 2.0f);
+            drawW = cardW + 4.0f;
+        }
+        card.frame = CGRectMake(drawX, drawY, drawW, cardH);
+        card.backgroundColor = isCurrent ? HistoryCurrentPaperColor()
+            : ((indexPath.row % 2 == 0) ? HistoryPaperColorA() : HistoryPaperColorB());
+        if (isCurrent) {
+            card.layer.shadowColor = [UIColor blackColor].CGColor;
+            card.layer.shadowOpacity = 0.35f;
+            card.layer.shadowRadius = 3.0f;
+            card.layer.shadowOffset = CGSizeMake(0.0f, 2.0f);
+            card.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:card.bounds
+                                                               cornerRadius:5.0f].CGPath;
+        } else {
+            card.layer.shadowOpacity = 0.0f;
+            card.layer.shadowPath = NULL;
+        }
         UILabel *title = (UILabel *)[card viewWithTag:9202];
         UILabel *snip = (UILabel *)[card viewWithTag:9203];
         UILabel *date = (UILabel *)[card viewWithTag:9204];
-        UIView *plank = [cell.contentView viewWithTag:9205];
-        title.frame = CGRectMake(10.0f, 8.0f, cardW - 20.0f, 18.0f);
-        snip.frame = CGRectMake(10.0f, 29.0f, cardW - 20.0f, 30.0f);
-        date.frame = CGRectMake(10.0f, 60.0f, cardW - 20.0f, 12.0f);
-        plank.frame = CGRectMake(0.0f, 86.0f, cellW, 10.0f);
+        UIView *blueEdge = [card viewWithTag:9209];
+        UIView *plank = [cell.contentView viewWithTag:9206];
+        UIView *plankHi = [cell.contentView viewWithTag:9207];
+        UIView *bookmark = [cell.contentView viewWithTag:9208];
+        UIButton *pinBtn = (UIButton *)[cell.contentView viewWithTag:9210];
+        CGFloat dateW = 86.0f;
+        title.frame = CGRectMake(14.0f, 8.0f, MAX(40.0f, drawW - 14.0f - 10.0f - dateW - 28.0f), 18.0f);
+        date.frame = CGRectMake(drawW - 10.0f - dateW - 22.0f, 9.0f, dateW, 14.0f);
+        if (hasSnip) {
+            snip.hidden = NO;
+            snip.frame = CGRectMake(14.0f, 28.0f, drawW - 24.0f, 34.0f);
+        } else {
+            snip.hidden = YES;
+            snip.frame = CGRectZero;
+        }
+        blueEdge.hidden = !isCurrent;
+        blueEdge.frame = CGRectMake(0.0f, 0.0f, 4.0f, cardH);
+
+        // 书签：置顶时实心红封蜡 + 顶部圆点；未置顶时仅显示淡描边提示可点
+        CGFloat bmX = drawX + drawW - 10.0f - 16.0f;
+        bookmark.hidden = NO;
+        bookmark.frame = CGRectMake(bmX, drawY + 7.0f, 16.0f, 20.0f);
+        bookmark.backgroundColor = pinned ? HistorySealRedColor() : [UIColor clearColor];
+        bookmark.layer.borderColor = [HistorySealRedColor() CGColor];
+        bookmark.layer.borderWidth = pinned ? 0.0f : 1.0f;
+        bookmark.alpha = pinned ? 1.0f : 0.35f;
+        UIView *sealDot = [bookmark viewWithTag:9209];
+        sealDot.hidden = !pinned;
+        sealDot.frame = CGRectMake(4.0f, 3.0f, 8.0f, 8.0f);
+        pinBtn.frame = CGRectMake(bmX - 6.0f, drawY + 2.0f, 32.0f, 32.0f);
+        pinBtn.tag = 1000 + indexPath.row;
+
+        CGFloat plankY = drawY + cardH + kHistoryCardGap;
+        plank.frame = CGRectMake(drawX, plankY, drawW, kHistoryPlankH);
+        plankHi.frame = CGRectMake(drawX, plankY, drawW, 1.0f);
 
         title.text = c ? [c displayTitle] : @"";
         NSString *rawSnip = c.lastMessage ? [c.lastMessage content] : @"";
         rawSnip = [rawSnip stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-        snip.text = rawSnip ?: @"";
+        rawSnip = [rawSnip stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        snip.text = hasSnip ? rawSnip : @"";
         date.text = dateStr;
         return cell;
     }
@@ -492,7 +654,11 @@ static UIColor *HistoryPlankColor(void)
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    return [self _usesClassicShelfStyle] ? 96.0f : 44.0f;
+    if (![self _usesClassicShelfStyle]) return 44.0f;
+    Conversation *c = [self _conversationAtRow:indexPath.row];
+    CGFloat cardH = [self _hasSnippetForConversation:c]
+        ? kHistoryCardHFull : kHistoryCardHCompact;
+    return kHistoryRowPadTop + cardH + kHistoryCardGap + kHistoryPlankH + 6.0f;
 }
 
 - (NSString *)tableView:(UITableView *)tableView

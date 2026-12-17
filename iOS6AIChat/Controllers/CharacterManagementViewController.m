@@ -228,7 +228,6 @@ enum {
 - (void)viewDidLoad
 {
     [super viewDidLoad];
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
     CGRect frame = self.view.bounds;
     _tableView = [[UITableView alloc] initWithFrame:frame style:UITableViewStyleGrouped];
     _tableView.dataSource = self;
@@ -239,17 +238,32 @@ enum {
     _tableView.backgroundView = nil;
     _tableView.opaque = NO;
     [self.view addSubview:_tableView];
+    [self _applyPageBackground];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(_themeChanged)
                                                  name:@"iOS6ThemeDidChangeNotification"
                                                    object:nil];
 }
 
-- (void)_themeChanged
+- (void)_applyPageBackground
 {
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    if ([iOS6Theme isClassic2011UI]) {
+        // 2011：皮革通讯录底 + 象牙纸行卡
+        self.view.backgroundColor = [iOS6Theme classicLeatherBackgroundColor];
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+        _tableView.separatorColor = [UIColor clearColor];
+    } else {
+        self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleSingleLine;
+    }
     _tableView.backgroundColor = [UIColor clearColor];
     _tableView.backgroundView = nil;
+    _tableView.opaque = NO;
+}
+
+- (void)_themeChanged
+{
+    [self _applyPageBackground];
     [_tableView reloadData];
 }
 
@@ -260,9 +274,7 @@ enum {
     [_characters release];
     _characters = [[NSMutableArray arrayWithArray:
                     [CharacterManagementViewController loadCharacters]] retain];
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
-    _tableView.backgroundColor = [UIColor clearColor];
-    _tableView.backgroundView = nil;
+    [self _applyPageBackground];
     [_tableView reloadData];
 }
 
@@ -320,6 +332,10 @@ enum {
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section
 {
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
+    if ([iOS6Theme isClassic2011UI]) {
+        return [iOS6Theme classicSectionHeaderViewWithTitle:title
+                                                      width:tableView.bounds.size.width];
+    }
     return [iOS6Theme groupedSectionHeaderViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -333,6 +349,10 @@ enum {
 - (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section
 {
     NSString *title = [self tableView:tableView titleForFooterInSection:section];
+    if ([iOS6Theme isClassic2011UI]) {
+        return [iOS6Theme classicSectionFooterViewWithTitle:title
+                                                      width:tableView.bounds.size.width];
+    }
     return [iOS6Theme groupedSectionFooterViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -363,19 +383,42 @@ enum {
     NSArray *oldSubviews = [cell.contentView.subviews copy];
     for (UIView *v in oldSubviews) [v removeFromSuperview];
     [oldSubviews release];
-    cell.backgroundColor = [iOS6Theme bubbleAssistantColor];
+    BOOL classic = [iOS6Theme isClassic2011UI];
+    UIColor *paperBG = classic ? [iOS6Theme classicPageCellColor]
+                               : [iOS6Theme bubbleAssistantColor];
+    UIColor *inkColor = classic ? [iOS6Theme classicInkColor] : [iOS6Theme textColor];
+    UIColor *subInkColor = classic ? [iOS6Theme classicSubInkColor]
+                                   : [iOS6Theme secondaryTextColor];
+    cell.backgroundColor = paperBG;
+    cell.contentView.backgroundColor = [UIColor clearColor];
+    cell.textLabel.alpha = 1.0f;
     // v261025-7: explicit CLEAR label backgrounds (dark-mode white-plate fix).
     cell.textLabel.backgroundColor = [UIColor clearColor];
     cell.textLabel.opaque = NO;
     cell.detailTextLabel.backgroundColor = [UIColor clearColor];
     cell.detailTextLabel.opaque = NO;
-    cell.textLabel.textColor = [iOS6Theme textColor];
+    cell.textLabel.textColor = inkColor;
     cell.textLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:16]];
-    cell.detailTextLabel.textColor = [iOS6Theme secondaryTextColor];
+    cell.detailTextLabel.textColor = subInkColor;
     cell.detailTextLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
+    cell.detailTextLabel.text = @"";
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.textLabel.text = @"";
+    // 2011 通讯录：行内纸张细边（仅经典模式）
+    UIView *rule = [cell.contentView viewWithTag:9301];
+    if (classic) {
+        if (!rule) {
+            rule = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+            rule.tag = 9301;
+            rule.backgroundColor = [iOS6Theme classicCardBorderColor];
+            rule.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        }
+        [cell.contentView addSubview:rule];
+        rule.frame = CGRectMake(0, 43.0f, cell.contentView.bounds.size.width, 1.0f);
+    } else if (rule) {
+        [rule removeFromSuperview];
+    }
 
     switch (indexPath.section) {
         case kCharSectionAdd:

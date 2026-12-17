@@ -270,6 +270,7 @@ static NSDateFormatter *gTimeFormatter = nil;
     NSString *_currentMessageKey;
     NSString *_timeTextCacheID;
     NSString *_timeTextCacheValue;
+    BOOL _pendingWidthRelayout;
     UIColor *_thumbHairlineUIColor;
     UIImageView *_generatedImageView;
     UIImageView *_avatarPlate;
@@ -789,7 +790,8 @@ static NSDateFormatter *gTimeFormatter = nil;
     _bubble.role = role;
     _bubble.drawBackground = YES;
     _bubble.documentPanel = (role == BubbleRoleAssistant);
-    _bubble.cornerRadius = (role == BubbleRoleAssistant) ? 8.0f : 14.0f;
+    _bubble.cornerRadius = (role == BubbleRoleAssistant)
+        ? ([iOS6Theme isFlatUI] ? 8.0f : 12.0f) : 14.0f;
     if (isError || !message.isUser) {
         _bubble.tailSize = CGSizeZero;
     } else {
@@ -1066,6 +1068,21 @@ static NSDateFormatter *gTimeFormatter = nil;
     }
 }
 
+- (void)_syncLayoutForCurrentWidth
+{
+    if (!_message) return;
+    CGFloat w = self.bounds.size.width;
+    if (w < 1.0f) return;
+    if (fabs(w - _layoutOuterWidth) <= 0.5f) return;
+    ChatLayout *layout = [ChatRenderPipeline layoutForMessage:_message outerWidth:w];
+    if (!layout) return;
+    [_layout release];
+    _layout = [layout retain];
+    _layoutOuterWidth = w;
+    [self _reconcileBlockViews];
+    [self _applyLayoutFrames];
+}
+
 - (void)layoutSubviews
 {
     [super layoutSubviews];
@@ -1073,14 +1090,18 @@ static NSDateFormatter *gTimeFormatter = nil;
     CGFloat w = self.bounds.size.width;
     if (w < 1.0f) return;
     if (fabs(w - _layoutOuterWidth) > 0.5f) {
-        ChatLayout *layout = [ChatRenderPipeline layoutForMessage:_message outerWidth:w];
-        if (layout) {
-            [_layout release];
-            _layout = [layout retain];
-            _layoutOuterWidth = w;
-            [self _reconcileBlockViews];
-            [self _applyLayoutFrames];
-        }
+        // v261217-CRASH: 宽度变化（iPad 旋转 / 侧栏宽度变化）时不在此处同步重跑
+        // Markdown 解析、重建块视图并改 subview frame —— 这段发生在 UITableView
+        // 的 _updateVisibleCellsNow: 布局栈内，会重入 CA 布局（真机 SIGSEGV）。
+        // 延迟到下一 runloop 再重排，期间保持旧布局一帧。
+        if (_pendingWidthRelayout) return;
+        _pendingWidthRelayout = YES;
+        ChatMessageCell *selfRef = [self retain];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            selfRef->_pendingWidthRelayout = NO;
+            if (selfRef.superview != nil) [selfRef _syncLayoutForCurrentWidth];
+            [selfRef release];
+        });
     }
 }
 

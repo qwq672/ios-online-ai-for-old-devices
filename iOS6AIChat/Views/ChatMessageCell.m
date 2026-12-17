@@ -1514,7 +1514,8 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // This is a separate drawing path, not a bubble with tailSize=(0,0).
     _bubble.drawBackground = YES;
     _bubble.documentPanel = (role == BubbleRoleAssistant);
-    _bubble.cornerRadius = (role == BubbleRoleAssistant) ? 8.0f : 14.0f;
+    _bubble.cornerRadius = (role == BubbleRoleAssistant)
+        ? ([iOS6Theme isFlatUI] ? 8.0f : 12.0f) : 14.0f;
     if (isError) {
         _bubble.tailSize = CGSizeMake(0, 0);
     } else if (!message.isUser) {

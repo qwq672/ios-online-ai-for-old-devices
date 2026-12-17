@@ -49,6 +49,9 @@
 #import <errno.h>
 #import <execinfo.h>
 #import <signal.h>
+#import <stdint.h>
+#import <pthread.h>
+#import <sys/ucontext.h>
 
 NSString *const iOS6LoggerDidWriteNotification = @"iOS6LoggerDidWrite";
 NSString *const SettingsKeyLoggingEnabled = @"loggingEnabled";
@@ -65,6 +68,7 @@ static const NSUInteger kLogMaxBytes = 1 * 1024 * 1024;
 // ---------------------------------------------------------------------------
 static char gCrashLogPath[1024] = {0};   // filled once at Logger init
 static volatile sig_atomic_t gInCrashHandler = 0;
+static pthread_t gMainThread;            // for crash-time thread labeling
 
 // Raw C append — the ONLY writer allowed on the crash path.
 // O_APPEND keeps concurrent appends from the async queue and the crash
@@ -100,7 +104,7 @@ static const char *iOS6LoggerSignalName(int sig)
     }
 }
 
-static void iOS6AIChatSignalHandler(int sig)
+static void iOS6AIChatSignalHandler(int sig, siginfo_t *info, void *context)
 {
     if (gInCrashHandler == 0) {
         gInCrashHandler = 1;
@@ -109,6 +113,25 @@ static void iOS6AIChatSignalHandler(int sig)
         int n = snprintf(header, sizeof(header),
             "\n=== FATAL SIGNAL %d: %s ===", sig, iOS6LoggerSignalName(sig));
         if (n > 0) iOS6LoggerWriteRaw(header, (size_t)n);
+
+        // v261217-CRASH: 记录出错地址/fault PC。只打 raw frames 无法判断是
+        // 野指针访问还是布局重入踩坏对象，这两个地址能直接定位崩溃指令。
+        unsigned long faultAddr = info ? (unsigned long)(uintptr_t)info->si_addr : 0;
+        unsigned long faultPC = 0;
+#if defined(__arm__)
+        if (context) {
+            const ucontext_t *uc = (const ucontext_t *)context;
+            if (uc->uc_mcontext) {
+                faultPC = (unsigned long)(uintptr_t)uc->uc_mcontext->__ss.__pc;
+            }
+        }
+#endif
+        char addrLine[256];
+        int an = snprintf(addrLine, sizeof(addrLine),
+            "faultAddr=0x%lx  pc=0x%lx  thread=%s",
+            faultAddr, faultPC,
+            (pthread_equal(pthread_self(), gMainThread) != 0) ? "main" : "bg");
+        if (an > 0) iOS6LoggerWriteRaw(addrLine, (size_t)an);
 
         // Best-effort backtrace. backtrace_symbols_fd writes straight to
         // the fd without the malloc that backtrace_symbols would do.
@@ -208,6 +231,7 @@ static void iOS6AIChatUncaughtExceptionHandler(NSException *exception)
         // dispatch_queue_create returns a queue we own (+1); we store it
         // directly in the ivar and dispatch_release it in dealloc.
         _queue = dispatch_queue_create("awa.qwq672.iosonlineai.logger", NULL);
+        gMainThread = pthread_self();   // Logger init runs on main thread (AppDelegate)
 
         NSArray *dirs = NSSearchPathForDirectoriesInDomains(
             NSDocumentDirectory, NSUserDomainMask, YES);
@@ -226,9 +250,10 @@ static void iOS6AIChatUncaughtExceptionHandler(NSException *exception)
         NSSetUncaughtExceptionHandler(iOS6AIChatUncaughtExceptionHandler);
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = iOS6AIChatSignalHandler;
+        sa.sa_sigaction = iOS6AIChatSignalHandler;
         sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_RESETHAND;   // auto-reset so re-raise works
+        // v261217-CRASH: SA_SIGINFO 拿 siginfo(出错地址) + ucontext(fault PC)
+        sa.sa_flags = SA_SIGINFO | SA_RESETHAND;   // auto-reset so re-raise works
         sigaction(SIGSEGV, &sa, NULL);
         sigaction(SIGBUS,  &sa, NULL);
         sigaction(SIGABRT, &sa, NULL);

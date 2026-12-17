@@ -479,9 +479,13 @@ static void AppendScrollMarker(NSMutableAttributedString *out,
                                UIFont *baseFont)
 {
     if (!lines || [lines count] == 0) return;
+    // v261217-FIX: 必须存不可变拷贝。调用方传进来的 fencedLines 在闭合围栏后
+    // 紧接着就被 removeAllObjects（开新围栏时也会清空），原先直接存引用会导致
+    // 完成态 ChatDocument 拿到空数组 → 卡片整块消失（"代码块回复完毕后消失"）。
+    NSArray *linesCopy = [NSArray arrayWithArray:lines];
     NSDictionary *card = [NSDictionary dictionaryWithObjectsAndKeys:
         type ?: @"T", @"type",
-        lines, @"lines",
+        linesCopy, @"lines",
         nil];
     // 用换行符做占位：既是段落分隔，又天然只占一行高度（cell 端建卡片高度时
     // 会把这一行从 textRect 扣除，见 ChatMessageCell 滚动卡片处理）。

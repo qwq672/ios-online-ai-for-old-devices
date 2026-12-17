@@ -105,6 +105,8 @@ typedef struct {
     // 现在只测一次存这里，layoutSubviews 直接读，垂直定位固定不再二次居中。
     CGFloat _measuredTextH;      // 取整后的文本框内容高度
     CGFloat _measuredForWidth;   // 测量时的 tvW，宽度变了（旋转）需重测
+    BOOL _inLayoutPass;          // 正在 layoutSubviews 回调内（禁止同步改 frame/通知）
+    BOOL _pendingWidthRelayout;  // 已排队一次延迟重排，避免重复 dispatch
 }
 @end
 
@@ -586,12 +588,31 @@ typedef struct {
     }
     _inRelayout = NO;
     if (heightChanged) {
+        // v261217-CRASH: 不再在布局回调里同步 [self layoutIfNeeded] ——
+        // CA 的 layoutSublayers 进行中再次 layout_if_needed 会重入 UIKit 布局，
+        // 真机日志出现过 CA::Layer::layout_if_needed → UITableView 布局的 SIGSEGV。
         [self setNeedsLayout];
-        [self layoutIfNeeded];
-        if (notify && [_delegate respondsToSelector:@selector(composerDidChangeHeight:)]) {
+        if (notify && !_inLayoutPass &&
+            [_delegate respondsToSelector:@selector(composerDidChangeHeight:)]) {
             [_delegate composerDidChangeHeight:self];
         }
     }
+}
+
+// 宽度变化 / 布局期高度不一致时，延迟到下一次 runloop 重测与同步高度。
+// 绝不在 layoutSubviews 回调栈内同步改自身/父视图 frame 或启动动画。
+- (void)_scheduleDeferredRelayout
+{
+    if (_pendingWidthRelayout) return;
+    _pendingWidthRelayout = YES;
+    ComposerView *selfRef = [self retain];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        selfRef->_pendingWidthRelayout = NO;
+        if (selfRef.superview != nil || selfRef.window != nil) {
+            [selfRef _relayoutAndSyncHeight:YES];
+        }
+        [selfRef release];
+    });
 }
 
 - (void)layoutSubviews
@@ -601,11 +622,16 @@ typedef struct {
     CGFloat w = self.bounds.size.width;
     if (w <= 0.5f) return;
 
-    // 宽度变化（iPad 旋转）：按新宽度重测文本高度并通知外层
+    _inLayoutPass = YES;
+    // 宽度变化（iPad 旋转 / 常驻侧栏宽度变化）：按新宽度重测文本高度。
+    // 旧实现在这里同步调 _relayoutAndSyncHeight:YES（改 frame + layoutIfNeeded +
+    // delegate 动画改 table frame），在 CA 布局回调里重入布局 → 真机 SIGSEGV。
+    // 改为延迟到下一 runloop 执行，布局回调本身只推迟、不做任何 frame 变更。
     if (_measuredForWidth > 0.5f) {
         ComposerLayout probe = [self _computeLayoutForWidth:w];
         if (fabsf(probe.tvW - _measuredForWidth) > 0.5f) {
-            [self _relayoutAndSyncHeight:YES];
+            [self _scheduleDeferredRelayout];
+            _inLayoutPass = NO;
             return;
         }
     }
@@ -615,16 +641,13 @@ typedef struct {
     _measuredForWidth = L.tvW;
     _measuredTextH = L.tvH;
     if (fabsf(self.bounds.size.height - L.barHeight) >= 0.5f) {
-        // 外部改过 frame 高度（如首次布局）：同步到内容需要的高度
-        _inRelayout = YES;
-        CGRect f = self.frame;
-        f.size.height = L.barHeight;
-        self.frame = f;
-        _inRelayout = NO;
-        if ([_delegate respondsToSelector:@selector(composerDidChangeHeight:)]) {
-            [_delegate composerDidChangeHeight:self];
-        }
+        // 外部改过 frame 高度（如首次布局）：同样延迟到布局回调外同步高度，
+        // 避免在 layoutSublayers 栈里改自己的 frame。
+        [self _scheduleDeferredRelayout];
+        _inLayoutPass = NO;
+        return;
     }
+    _inLayoutPass = NO;
 }
 
 #pragma mark - Toggles (class accessors — same keys as v261025-8)

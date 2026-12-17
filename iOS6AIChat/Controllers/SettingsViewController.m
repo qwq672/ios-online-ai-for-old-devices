@@ -199,7 +199,9 @@ enum {
 
 - (void)_applyTheme
 {
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    // v261217: 2011 皮革底 + 象牙纸卡（仅 iOS5/6；iOS7+ 仍用系统扁平）
+    self.view.backgroundColor = [iOS6Theme isClassic2011UI]
+        ? [iOS6Theme classicLeatherBackgroundColor] : [iOS6Theme pinstripeBackground];
     _tableView.backgroundColor = [UIColor clearColor];
     _tableView.backgroundView = nil;  // remove iOS 6 default striped pattern
     // Re-style the nav bar with the current dark/light mode.
@@ -566,6 +568,10 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     // v261025-7: shared transparent header (replaces the local variant —
     // same idea, one implementation everywhere).
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
+    if ([iOS6Theme isClassic2011UI]) {
+        return [iOS6Theme classicSectionHeaderViewWithTitle:title
+                                                      width:tableView.bounds.size.width];
+    }
     return [iOS6Theme groupedSectionHeaderViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -581,6 +587,10 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
 - (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section
 {
     NSString *title = [self tableView:tableView titleForFooterInSection:section];
+    if ([iOS6Theme isClassic2011UI]) {
+        return [iOS6Theme classicSectionFooterViewWithTitle:title
+                                                      width:tableView.bounds.size.width];
+    }
     return [iOS6Theme groupedSectionFooterViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -636,7 +646,7 @@ titleForFooterInSection:(NSInteger)section
         cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                        reuseIdentifier:kID] autorelease];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.contentView.backgroundColor = [iOS6Theme bubbleAssistantColor];
+        cell.contentView.backgroundColor = [iOS6Theme classicPageCellColor];
     }
     // v261025-2: snapshot subviews — see CharacterManagementVC for the
     // full root-cause writeup. Mutating subviews while iterating it is
@@ -655,8 +665,9 @@ titleForFooterInSection:(NSInteger)section
     cell.textLabel.opaque = NO;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    cell.contentView.backgroundColor = [iOS6Theme bubbleAssistantColor];
-    cell.backgroundColor = [iOS6Theme bubbleAssistantColor];
+    UIColor *paperCell = [iOS6Theme classicPageCellColor];
+    cell.contentView.backgroundColor = paperCell;
+    cell.backgroundColor = paperCell;
 
     NSInteger logical = [self _logicalSectionForDisplayed:indexPath.section];
     NSDictionary *settings = [SettingsViewController loadSettings];

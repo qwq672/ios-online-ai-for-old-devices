@@ -386,4 +386,17 @@ typedef enum {
 + (CGFloat)space4;  // 16
 + (CGFloat)space6;  // 22
 
+// === v261217: 2011 经典拟物页面材质（仅 iOS5/6；iOS7+ 自动降级）=========
++ (BOOL)isClassic2011UI;
++ (UIColor *)classicLeatherBackgroundColor;   // 平铺皮革 pattern（固定深棕）
++ (UIColor *)classicPaperColor;                // 象牙纸 A #FBF6E9
++ (UIColor *)classicPaperAltColor;             // 象牙纸 B #F6EEDC
++ (UIColor *)classicInkColor;                  // 纸面正文墨色 #3C3327
++ (UIColor *)classicSubInkColor;               // 纸面次要文字 #7A6B52
++ (UIColor *)classicBrassColor;                // 皮革上的黄铜标题 #B39B76
++ (UIColor *)classicCardBorderColor;           // 纸卡边框 #B8A682
++ (UIColor *)classicPageCellColor;             // 页面单元格纸色（暗色模式沿用暗卡）
++ (UIView *)classicSectionHeaderViewWithTitle:(NSString *)title width:(CGFloat)width;
++ (UIView *)classicSectionFooterViewWithTitle:(NSString *)title width:(CGFloat)width;
+
 @end

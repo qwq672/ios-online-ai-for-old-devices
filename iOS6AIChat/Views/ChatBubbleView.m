@@ -21,6 +21,119 @@
 @property (nonatomic, assign) ChatBubbleView *owner;
 @end
 
+// v261217-SKEUO: 2011 拟物纸卡的高光/压暗小层。只画顶部/底部一条
+// 渐层（高度 ~20-28pt），不生成整块面板大小的位图；圆角裁切与卡片一致。
+@interface ChatPanelSheenView : UIView
+{
+    BOOL _bottom;
+    CGFloat _cornerRadius;
+}
+@property (nonatomic, assign) BOOL bottom;
+@property (nonatomic, assign) CGFloat cornerRadius;
+@end
+
+@implementation ChatPanelSheenView
+
+@synthesize bottom=_bottom, cornerRadius=_cornerRadius;
+
+- (id)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+
+- (void)setBottom:(BOOL)bottom
+{
+    if (_bottom == bottom) return;
+    _bottom = bottom;
+    [self setNeedsDisplay];
+}
+
+- (void)setCornerRadius:(CGFloat)cornerRadius
+{
+    if (fabsf(_cornerRadius - cornerRadius) < 0.1f) return;
+    _cornerRadius = cornerRadius;
+    [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect
+{
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGRect b = self.bounds;
+    if (b.size.width < 2.0f || b.size.height < 2.0f) return;
+
+    CGFloat r = _cornerRadius;
+    CGFloat maxR = MIN(b.size.width, b.size.height) / 2.0f;
+    if (r > maxR) r = maxR;
+    if (r < 0.0f) r = 0.0f;
+
+    UIBezierPath *path = _bottom
+        ? [UIBezierPath bezierPathWithRoundedRect:b
+                                byRoundingCorners:(UIRectCornerBottomLeft | UIRectCornerBottomRight)
+                                      cornerRadii:CGSizeMake(r, r)]
+        : [UIBezierPath bezierPathWithRoundedRect:b
+                                byRoundingCorners:(UIRectCornerTopLeft | UIRectCornerTopRight)
+                                      cornerRadii:CGSizeMake(r, r)];
+
+    BOOL dark = [iOS6Theme isDarkMode];
+    CGContextSaveGState(ctx);
+    [path addClip];
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (cs) {
+        UIColor *c0 = nil, *c1 = nil;
+        if (_bottom) {
+            c0 = [UIColor colorWithWhite:0.0f alpha:0.0f];
+            c1 = [UIColor colorWithWhite:0.0f alpha:(dark ? 0.30f : 0.09f)];
+        } else {
+            // 顶部玻璃高光：上亮下透明
+            c0 = [UIColor colorWithWhite:1.0f alpha:(dark ? 0.10f : 0.62f)];
+            c1 = [UIColor colorWithWhite:1.0f alpha:0.0f];
+        }
+        CGColorRef g0 = CGColorRetain(c0.CGColor);
+        CGColorRef g1 = CGColorRetain(c1.CGColor);
+        if (g0 && g1) {
+            const void *vals[] = { g0, g1 };
+            CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 2,
+                                              &kCFTypeArrayCallBacks);
+            if (colors) {
+                CGFloat locs[] = { 0.0f, 1.0f };
+                CGGradientRef grad = CGGradientCreateWithColors(cs, colors, locs);
+                if (grad) {
+                    CGContextDrawLinearGradient(ctx, grad,
+                        CGPointMake(CGRectGetMidX(b), CGRectGetMinY(b)),
+                        CGPointMake(CGRectGetMidX(b), CGRectGetMaxY(b)), 0);
+                    CGGradientRelease(grad);
+                }
+                CFRelease(colors);
+            }
+        }
+        if (g1) CGColorRelease(g1);
+        if (g0) CGColorRelease(g0);
+        CGColorSpaceRelease(cs);
+    }
+
+    // 顶部 1px 内高光线（模拟玻璃/纸张厚度）
+    if (!_bottom && r > 0.0f && b.size.width > 2.0f * r + 2.0f) {
+        CGContextSetStrokeColorWithColor(ctx,
+            [UIColor colorWithWhite:1.0f alpha:(dark ? 0.16f : 0.80f)].CGColor);
+        CGContextSetLineWidth(ctx, 1.0f);
+        CGContextMoveToPoint(ctx, r, 1.0f);
+        CGContextAddLineToPoint(ctx, b.size.width - r, 1.0f);
+        CGContextStrokePath(ctx);
+    }
+    CGContextRestoreGState(ctx);
+}
+
+@end
+
 @interface ChatBubbleView () {
     // v261206: 记录上次 _applyRoleColors 时的主题，供 setRole 等值守卫判断
     // 主题是否已变（主题切换时 role 不变但颜色必须重算）。
@@ -28,6 +141,8 @@
     ChatBubbleArtView *_artView;
     UIView *_panelRail;
     UIView *_panelTopLine;
+    ChatPanelSheenView *_panelGloss;
+    ChatPanelSheenView *_panelBottomShade;
     BOOL _layerPanelMode;
 }
 @property (nonatomic, retain) UIColor *fillColor;
@@ -82,6 +197,17 @@
         _panelTopLine.userInteractionEnabled = NO;
         [self addSubview:_panelTopLine];
 
+        // v261217-SKEUO: 经典模式顶部高光/底部压暗渐层
+        _panelGloss = [[ChatPanelSheenView alloc] initWithFrame:CGRectZero];
+        _panelGloss.bottom = NO;
+        _panelGloss.hidden = YES;
+        [self addSubview:_panelGloss];
+
+        _panelBottomShade = [[ChatPanelSheenView alloc] initWithFrame:CGRectZero];
+        _panelBottomShade.bottom = YES;
+        _panelBottomShade.hidden = YES;
+        [self addSubview:_panelBottomShade];
+
         // v261129-UI: 与 iOS6Theme 气泡模板几何一致（r20 / 尾巴 11pt）
         _cornerRadius = 20.0f;
         _tailSize = CGSizeMake(14.0f, 11.0f);
@@ -122,11 +248,27 @@
             if (tw < 0.0f) tw = 0.0f;
             _panelTopLine.frame = CGRectMake(r, 1.0f, tw, 1.0f);
         }
+        if (_panelGloss && !_panelGloss.hidden) {
+            CGFloat gh = MIN(28.0f, h);
+            _panelGloss.frame = CGRectMake(0.0f, 0.0f, w, gh);
+            _panelGloss.cornerRadius = r;
+        }
+        if (_panelBottomShade && !_panelBottomShade.hidden) {
+            CGFloat sh = MIN(18.0f, h);
+            _panelBottomShade.frame = CGRectMake(0.0f, h - sh, w, sh);
+            _panelBottomShade.cornerRadius = r;
+        }
+        if (self.layer.shadowOpacity > 0.0f && w > 1.0f && h > 1.0f) {
+            UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:self.bounds
+                                                              cornerRadius:r];
+            self.layer.shadowPath = bp.CGPath;
+        }
     }
 }
 
-// 同步 AI 文档面板的图层化外观（flat: 纯色 + 左 rail；iOS6: 纯色纸卡 +
-// 顶部 1px 内阴影）。用户/错误气泡走 artView 矢量绘制。
+// 同步 AI 文档面板的图层化外观（flat: 纯色 + 左 rail；iOS6 经典: 拟物玻璃
+// 纸卡：细边 + 柔和投影 + 顶部高光渐层 + 底部压暗 + 顶部 1px 内阴影）。
+// 用户/错误气泡走 artView（经典=预渲染光泽气泡图，扁平=纯色矢量）。
 - (void)_syncLayerPanelAppearance
 {
     BOOL panel = (_documentPanel && _drawBackground);
@@ -146,21 +288,38 @@
         if (maxR > 0.0f && r > maxR) r = maxR;
         if (r < 0.0f) r = 0.0f;
         self.layer.cornerRadius = r;
-        self.layer.borderWidth = 0.0f;
-        self.layer.borderColor = NULL;
         self.layer.backgroundColor = [_fillColor CGColor];
         self.layer.masksToBounds = NO;
 
         BOOL flat = [iOS6Theme isFlatUI];
-        _panelRail.hidden = !flat;
         if (flat) {
+            // iOS7+ 扁平：纯色 + 左 rail，无边框/阴影/高光
+            self.layer.borderWidth = 0.0f;
+            self.layer.borderColor = NULL;
+            self.layer.shadowOpacity = 0.0f;
+            self.layer.shadowPath = NULL;
+            _panelRail.hidden = NO;
             _panelRail.backgroundColor = [[iOS6Theme secondaryTextColor]
                                           colorWithAlphaComponent:0.22f];
-        }
-        _panelTopLine.hidden = flat;
-        if (!flat) {
+            _panelTopLine.hidden = YES;
+            _panelGloss.hidden = YES;
+            _panelBottomShade.hidden = YES;
+        } else {
+            // iOS5/6 经典拟物纸卡（v261217-SKEUO）
+            self.layer.borderWidth = 1.0f;
+            self.layer.borderColor = _borderColor ? [_borderColor CGColor] : NULL;
+            self.layer.shadowColor = [UIColor blackColor].CGColor;
+            self.layer.shadowOpacity = [iOS6Theme isDarkMode] ? 0.40f : 0.15f;
+            self.layer.shadowRadius = 3.0f;
+            self.layer.shadowOffset = CGSizeMake(0.0f, 1.5f);
+            _panelRail.hidden = YES;
+            _panelTopLine.hidden = NO;
             _panelTopLine.backgroundColor = [UIColor colorWithWhite:0.0f
-                alpha:([iOS6Theme isDarkMode] ? 0.28f : 0.10f)];
+                alpha:([iOS6Theme isDarkMode] ? 0.30f : 0.10f)];
+            _panelGloss.hidden = NO;
+            _panelBottomShade.hidden = NO;
+            _panelGloss.cornerRadius = r;
+            _panelBottomShade.cornerRadius = r;
         }
         [self setNeedsLayout];
     } else {
@@ -170,8 +329,12 @@
         self.layer.cornerRadius = 0.0f;
         self.layer.borderWidth = 0.0f;
         self.layer.borderColor = NULL;
+        self.layer.shadowOpacity = 0.0f;
+        self.layer.shadowPath = NULL;
         _panelRail.hidden = YES;
         _panelTopLine.hidden = YES;
+        _panelGloss.hidden = YES;
+        _panelBottomShade.hidden = YES;
         if (wasPanel) {
             _artView.hidden = NO;
             [_artView setNeedsDisplay];
@@ -690,12 +853,18 @@
     art.owner = nil;
     UIView *rail = _panelRail; _panelRail = nil;
     UIView *topLine = _panelTopLine; _panelTopLine = nil;
+    ChatPanelSheenView *gloss = _panelGloss; _panelGloss = nil;
+    ChatPanelSheenView *shade = _panelBottomShade; _panelBottomShade = nil;
+    self.layer.shadowPath = NULL;
+    self.layer.borderColor = NULL;
     [f release];
     [b release];
     [s release];
     [art release];
     [rail release];
     [topLine release];
+    [gloss release];
+    [shade release];
     [super dealloc];
 }
 

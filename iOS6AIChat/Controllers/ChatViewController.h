@@ -12,6 +12,7 @@
 
 extern NSString *const ChatViewControllerDidLoadConversationNotification;
 extern NSString *const ChatViewControllerConversationIDKey;
+extern NSString *const ChatViewControllerCurrentConversationIDKey;
 
 @interface ChatViewController : UIViewController
                               <UITableViewDataSource,

@@ -970,7 +970,8 @@ enum {
 - (void)viewDidLoad
 {
     [super viewDidLoad];
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    self.view.backgroundColor = [iOS6Theme isClassic2011UI]
+        ? [iOS6Theme classicLeatherBackgroundColor] : [iOS6Theme pinstripeBackground];
     CGRect frame = self.view.bounds;
     _tableView = [[UITableView alloc] initWithFrame:frame style:UITableViewStyleGrouped];
     _tableView.dataSource = self;
@@ -992,9 +993,15 @@ enum {
                                                    object:nil];
 }
 
+- (UIColor *)_pageBackgroundColor
+{
+    return [iOS6Theme isClassic2011UI]
+        ? [iOS6Theme classicLeatherBackgroundColor] : [iOS6Theme pinstripeBackground];
+}
+
 - (void)_themeChanged
 {
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    self.view.backgroundColor = [self _pageBackgroundColor];
     _tableView.backgroundColor = [UIColor clearColor];
     _tableView.backgroundView = nil;
     [self _rebuildProviderCache];
@@ -1004,7 +1011,7 @@ enum {
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    self.view.backgroundColor = [self _pageBackgroundColor];
     _tableView.backgroundColor = [UIColor clearColor];
     _tableView.backgroundView = nil;
     [self _rebuildProviderCache];
@@ -1108,8 +1115,9 @@ enum {
         UILabel *l = [[[UILabel alloc] initWithFrame:CGRectMake(12, 0,
                             hFrame.size.width - 12 - 80, 36)] autorelease];
         l.text = title;
-        l.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:13]];
-        l.textColor = [iOS6Theme secondaryTextColor];
+        l.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:13]];
+        l.textColor = [iOS6Theme isClassic2011UI]
+            ? [iOS6Theme classicBrassColor] : [iOS6Theme secondaryTextColor];
         l.backgroundColor = [UIColor clearColor];
         l.opaque = NO;
         l.adjustsFontSizeToFitWidth = YES;
@@ -1133,6 +1141,10 @@ enum {
     }
     // Other sections: use the shared theme header (transparent, dark-mode-safe).
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
+    if ([iOS6Theme isClassic2011UI]) {
+        return [iOS6Theme classicSectionHeaderViewWithTitle:title
+                                                      width:tableView.bounds.size.width];
+    }
     return [iOS6Theme groupedSectionHeaderViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -1182,6 +1194,10 @@ enum {
 - (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section
 {
     NSString *title = [self tableView:tableView titleForFooterInSection:section];
+    if ([iOS6Theme isClassic2011UI]) {
+        return [iOS6Theme classicSectionFooterViewWithTitle:title
+                                                      width:tableView.bounds.size.width];
+    }
     return [iOS6Theme groupedSectionFooterViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -1205,7 +1221,8 @@ enum {
     NSArray *oldSubviews = [cell.contentView.subviews copy];
     for (UIView *v in oldSubviews) [v removeFromSuperview];
     [oldSubviews release];
-    cell.backgroundColor = [iOS6Theme bubbleAssistantColor];
+    cell.backgroundColor = [iOS6Theme classicPageCellColor];
+    cell.contentView.backgroundColor = [UIColor clearColor];
     cell.textLabel.backgroundColor = [UIColor clearColor];
     cell.textLabel.opaque = NO;
     cell.textLabel.text = @"";

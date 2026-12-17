@@ -48,7 +48,6 @@
 - (void)viewDidLoad
 {
     [super viewDidLoad];
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
     CGRect frame = self.view.bounds;
     _tableView = [[UITableView alloc] initWithFrame:frame style:UITableViewStyleGrouped];
     _tableView.dataSource = self;
@@ -59,6 +58,7 @@
     _tableView.backgroundView = nil;
     _tableView.opaque = NO;
     [self.view addSubview:_tableView];
+    [self _applyPageBackground];
 
     // Live-refresh on new log writes.
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -71,22 +71,38 @@
                                                    object:nil];
 }
 
-- (void)_themeChanged
+- (void)_applyPageBackground
 {
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    if ([iOS6Theme isClassic2011UI]) {
+        self.view.backgroundColor = [iOS6Theme classicLeatherBackgroundColor];
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+        _tableView.separatorColor = [UIColor clearColor];
+    } else {
+        self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleSingleLine;
+    }
     _tableView.backgroundColor = [UIColor clearColor];
     _tableView.backgroundView = nil;
-    _logView.backgroundColor = [iOS6Theme codeBackgroundColor];
-    _logView.textColor = [iOS6Theme textColor];
+    _tableView.opaque = NO;
+    if (_logView) {
+        BOOL classic = [iOS6Theme isClassic2011UI];
+        _logView.backgroundColor = classic ? [iOS6Theme codeTerminalBgColor]
+                                           : [iOS6Theme codeBackgroundColor];
+        _logView.textColor = classic ? [iOS6Theme codeTerminalTextColor]
+                                     : [iOS6Theme textColor];
+    }
+}
+
+- (void)_themeChanged
+{
+    [self _applyPageBackground];
     [_tableView reloadData];
 }
 
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
-    _tableView.backgroundColor = [UIColor clearColor];
-    _tableView.backgroundView = nil;
+    [self _applyPageBackground];
     [_tableView reloadData];
 }
 
@@ -150,6 +166,10 @@
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section
 {
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
+    if ([iOS6Theme isClassic2011UI]) {
+        return [iOS6Theme classicSectionHeaderViewWithTitle:title
+                                                      width:tableView.bounds.size.width];
+    }
     return [iOS6Theme groupedSectionHeaderViewWithTitle:title
                                                   width:tableView.bounds.size.width];
 }
@@ -187,13 +207,18 @@
     NSArray *oldSubviews = [cell.contentView.subviews copy];
     for (UIView *v in oldSubviews) [v removeFromSuperview];
     [oldSubviews release];
-    cell.backgroundColor = [iOS6Theme bubbleAssistantColor];
+    BOOL classic = [iOS6Theme isClassic2011UI];
+    UIColor *paperBG = classic ? [iOS6Theme classicPageCellColor]
+                               : [iOS6Theme bubbleAssistantColor];
+    UIColor *inkColor = classic ? [iOS6Theme classicInkColor] : [iOS6Theme textColor];
+    cell.backgroundColor = paperBG;
+    cell.contentView.backgroundColor = [UIColor clearColor];
     // v261025-7: explicit CLEAR label background (dark-mode white-plate fix).
     cell.textLabel.backgroundColor = [UIColor clearColor];
     cell.textLabel.opaque = NO;
     cell.textLabel.text = @"";
     cell.textLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
-    cell.textLabel.textColor = [iOS6Theme textColor];
+    cell.textLabel.textColor = inkColor;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
 
     if (indexPath.section == 0) {
@@ -203,7 +228,7 @@
             l.text = NSLocalizedString(@"启用日志", nil);
             l.backgroundColor = [UIColor clearColor];
             l.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:16]];
-            l.textColor = [iOS6Theme textColor];
+            l.textColor = inkColor;
             [cell.contentView addSubview:l];
             [l release];
             UISwitch *sw = [[[UISwitch alloc] init] autorelease];
@@ -246,7 +271,7 @@
         l.text = NSLocalizedString(label, nil);
         l.backgroundColor = [UIColor clearColor];
         l.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:13]];
-        l.textColor = [iOS6Theme textColor];
+        l.textColor = inkColor;
         l.numberOfLines = 2;
         [cell.contentView addSubview:l];
         [l release];
@@ -265,8 +290,10 @@
             _logView = [[UITextView alloc] initWithFrame:CGRectZero];
             _logView.editable = NO;
             _logView.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:11]];
-            _logView.backgroundColor = [iOS6Theme codeBackgroundColor];
-            _logView.textColor = [iOS6Theme textColor];
+            _logView.backgroundColor = classic ? [iOS6Theme codeTerminalBgColor]
+                                               : [iOS6Theme codeBackgroundColor];
+            _logView.textColor = classic ? [iOS6Theme codeTerminalTextColor]
+                                         : [iOS6Theme textColor];
             _logView.alwaysBounceVertical = YES;
         }
         _logView.frame = cell.contentView.bounds;

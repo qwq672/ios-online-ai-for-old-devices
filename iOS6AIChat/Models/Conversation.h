@@ -18,6 +18,8 @@
 @property (nonatomic, strong) NSMutableArray *messages; // [Message]
 @property (nonatomic, strong) NSDate     *createdAt;
 @property (nonatomic, strong) NSDate     *updatedAt;
+// v261217: 置顶（书架上的红封蜡书签）；置顶会话排在列表最前。
+@property (nonatomic, assign) BOOL        pinned;
 
 + (Conversation *)newConversation;
 - (void)appendMessage:(Message *)message;

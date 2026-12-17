@@ -45,6 +45,8 @@
 
 NSString *const ChatViewControllerDidLoadConversationNotification = @"ChatViewControllerDidLoadConversation";
 NSString *const ChatViewControllerConversationIDKey               = @"conversationID";
+// v261217: 当前对话 ID（抽屉「当前对话」/ 书架蓝边高亮共用）。
+NSString *const ChatViewControllerCurrentConversationIDKey        = @"chat.currentConversationID";
 
 static NSString *const kCellReuseID = @"ChatMessageCell";
 
@@ -168,6 +170,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 @property (nonatomic, assign) BOOL pendingRowHeightFlush;
 // v261216-B98: 上翻历史时显示的「回到底部」悬浮按钮。
 @property (nonatomic, retain) UIButton *scrollToBottomButton;
+- (void)_rememberCurrentConversation;
 @end
 
 @implementation ChatViewController
@@ -553,6 +556,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         [self _teardownActiveStream];
     }
     self.conversation = conversation;
+    [self _rememberCurrentConversation];
     [self _reload];
     // v261208-b85: 切换会话 → 恢复自动跟随（新会话从底部看起）。
     self.autoFollowStream = YES;
@@ -591,6 +595,17 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     [self _hideSearchStatus];
 }
 
+- (void)_rememberCurrentConversation
+{
+    NSString *cid = _conversation.conversationID;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (cid.length > 0) {
+        [d setObject:cid forKey:ChatViewControllerCurrentConversationIDKey];
+    } else {
+        [d removeObjectForKey:ChatViewControllerCurrentConversationIDKey];
+    }
+}
+
 - (void)startNewConversation
 {
     // Plan 1 (v261024-18): ChatVC IS the nav root — a "new chat" simply
@@ -604,6 +619,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         self.conversation = [[ConversationStore sharedStore] createNewConversation];
         [self _reload];
     }
+    [self _rememberCurrentConversation];
 }
 
 - (void)_onLoadConversation:(NSNotification *)note
@@ -1356,6 +1372,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         Conversation *c = [[ConversationStore sharedStore] createNewConversation];
         self.conversation = c;
     }
+    [self _rememberCurrentConversation];
 
     Message *userMsg = [Message messageWithRole:MessageRoleUser content:prompt];
     [_conversation appendMessage:userMsg];
@@ -1701,6 +1718,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         Conversation *c = [[ConversationStore sharedStore] createNewConversation];
         self.conversation = c;
     }
+    [self _rememberCurrentConversation];
 
     Message *userMsg = [Message messageWithRole:MessageRoleUser content:text];
     if (images && [images count] > 0) {

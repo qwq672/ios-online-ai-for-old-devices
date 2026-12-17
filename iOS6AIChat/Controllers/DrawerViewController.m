@@ -176,8 +176,9 @@ enum {
 
 enum {
     kMenuRowNewChat = 0,
-    kMenuRowHistory = 1,     // v261217: 历史记录（木架索引卡页）
-    kMenuRowChatCount = 2,
+    kMenuRowCurrentChat = 1, // v261217: 当前对话（与「新对话」独立的返回动作）
+    kMenuRowHistory = 2,     // v261217: 历史记录（木架索引卡页）
+    kMenuRowChatCount = 3,
 
     kMenuRowModels = 0,
     kMenuRowCharacters = 1,
@@ -250,6 +251,9 @@ static NSInteger const kMaxRecent = 6;
 - (void)_functionalPageMenuTapped;
 - (void)_hideChatMenuButtonForOpen;
 - (void)_restoreChatMenuButtonForClose;
+- (NSInteger)_pageForFlatIndex:(NSInteger)flat;
+- (void)_currentChatTapped;
+- (void)_currentChatAfterClose;
 @end
 
 @implementation DrawerViewController
@@ -556,6 +560,11 @@ static NSInteger const kMaxRecent = 6;
                                              selector:@selector(_themeChanged)
                                                  name:@"iOS6ThemeDidChangeNotification"
                                                object:nil];
+    // v261217: 切换对话后刷新「当前对话」行标题。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(_conversationDidChange)
+                                                 name:ChatViewControllerDidLoadConversationNotification
+                                               object:nil];
 
     // --- Main interface -------------------------------------------------
     // 2011 概念稿：iPhone 上主界面保持静止，只有菜单层滑出/滑回；
@@ -721,6 +730,15 @@ static NSInteger const kMaxRecent = 6;
             : [iOS6Theme colorWithHex:@"#E9E9EB"];
         _searchSlot.layer.cornerRadius = 10.0f;
         _searchSlot.layer.masksToBounds = YES;
+    } else if (classic) {
+        // 2011：纸面索引槽（象牙纸 + 细边），与下方纸卡/木架同一套材质，
+        // 不再用深色塑料凹槽（截图里和皮革/纸卡割裂）。
+        _searchSlot.image = nil;
+        _searchSlot.backgroundColor = DrawerPaperColorB();
+        _searchSlot.layer.cornerRadius = 7.0f;
+        _searchSlot.layer.masksToBounds = YES;
+        _searchSlot.layer.borderWidth = 1.0f;
+        _searchSlot.layer.borderColor = [DrawerCardBorderColor() CGColor];
     } else {
         _searchSlot.backgroundColor = [UIColor clearColor];
         _searchSlot.layer.cornerRadius = 0.0f;
@@ -728,9 +746,18 @@ static NSInteger const kMaxRecent = 6;
     }
     // v261025-5: _stripSlot removed (chips strip gone).
 
-    _searchField.textColor = classic ? [UIColor colorWithRed:0.96f green:0.92f blue:0.85f alpha:1.0f]
-                                     : [iOS6Theme textColor];
-    _searchField.placeholder = NSLocalizedString(@"搜索对话…", nil);
+    _searchField.textColor = classic ? DrawerInkColor() : [iOS6Theme textColor];
+    if (classic) {
+        NSDictionary *phAttrs = [NSDictionary dictionaryWithObjectsAndKeys:
+            [UIFont systemFontOfSize:15], NSFontAttributeName,
+            DrawerSubInkColor(), NSForegroundColorAttributeName, nil];
+        _searchField.attributedPlaceholder =
+            [[[NSAttributedString alloc] initWithString:NSLocalizedString(@"搜索对话…", nil)
+                                             attributes:phAttrs] autorelease];
+    } else {
+        _searchField.attributedPlaceholder = nil;
+        _searchField.placeholder = NSLocalizedString(@"搜索对话…", nil);
+    }
     if (classic && [_searchField respondsToSelector:@selector(setKeyboardAppearance:)]) {
         [_searchField setKeyboardAppearance:UIKeyboardAppearanceAlert];
     }
@@ -740,13 +767,14 @@ static NSInteger const kMaxRecent = 6;
     // Flat icon order matches the new flat title index (see
     // _titleForFlatIndex: 0=新对话, 1=模型管理, 2=角色管理, 3=日志, 4=设置, 5=导出).
     NSArray *types = [NSArray arrayWithObjects:
-                      [NSNumber numberWithInt:IconTypeChatBubble],   // 0 新对话
-                      [NSNumber numberWithInt:IconTypeClock],        // 1 历史记录
-                      [NSNumber numberWithInt:IconTypeLayers],       // 2 模型管理
-                      [NSNumber numberWithInt:IconTypePerson],       // 3 角色管理
-                      [NSNumber numberWithInt:IconTypeDoc],          // 4 日志
-                      [NSNumber numberWithInt:IconTypeGear],         // 5 设置
-                      [NSNumber numberWithInt:IconTypeExport],       // 6 导出
+                      [NSNumber numberWithInt:IconTypeSparkle],      // 0 新对话
+                      [NSNumber numberWithInt:IconTypeChatBubble],   // 1 当前对话
+                      [NSNumber numberWithInt:IconTypeClock],        // 2 历史记录
+                      [NSNumber numberWithInt:IconTypeLayers],       // 3 模型管理
+                      [NSNumber numberWithInt:IconTypePerson],       // 4 角色管理
+                      [NSNumber numberWithInt:IconTypeDoc],          // 5 日志
+                      [NSNumber numberWithInt:IconTypeGear],         // 6 设置
+                      [NSNumber numberWithInt:IconTypeExport],       // 7 导出
                       nil];
     NSMutableArray *imgs = [NSMutableArray arrayWithCapacity:[types count]];
     for (NSNumber *tn in types) {
@@ -766,6 +794,11 @@ static NSInteger const kMaxRecent = 6;
 }
 
 #pragma mark - Theme / toggle notifications
+
+- (void)_conversationDidChange
+{
+    if (_menuTable) [_menuTable reloadData];
+}
 
 - (void)_themeChanged
 {
@@ -1003,6 +1036,32 @@ static NSInteger const kMaxRecent = 6;
     }
     [chat startNewConversation];
     [[self class] setCurrentPage:kCurrentPageChat];
+}
+
+- (void)_currentChatTapped
+{
+    [[self class] setCurrentPage:kCurrentPageChat];
+    [self closeSidebarAnimated:YES];
+    [self performSelector:@selector(_currentChatAfterClose)
+               withObject:nil
+               afterDelay:kSheetAnimDuration + 0.05];
+}
+
+// 「当前对话」：回到栈底聊天页并定位到当前会话（不新建）。
+- (void)_currentChatAfterClose
+{
+    NSString *cid = [[NSUserDefaults standardUserDefaults]
+                     objectForKey:ChatViewControllerCurrentConversationIDKey];
+    [[self class] setCurrentPage:kCurrentPageChat];
+    if ([_mainNav.viewControllers count] > 1) {
+        [_mainNav popToRootViewControllerAnimated:NO];
+    }
+    if (cid.length > 0) {
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:ChatViewControllerDidLoadConversationNotification
+                          object:nil
+                        userInfo:@{ChatViewControllerConversationIDKey: cid}];
+    }
 }
 
 // v261025-8: attach the long-press delete gesture to a conversation-row
@@ -1384,9 +1443,9 @@ replacementString:(NSString *)string
                 CGRectMake(16.0f, 0.0f, MAX(40.0f, tableView.bounds.size.width - 32.0f), 22.0f)] autorelease];
             lbl.backgroundColor = [UIColor clearColor];
             lbl.text = title;
-            lbl.font = [UIFont boldSystemFontOfSize:10.0f];
+            lbl.font = [UIFont boldSystemFontOfSize:11.5f];
             lbl.textColor = DrawerBrassColor();
-            lbl.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.5f];
+            lbl.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.55f];
             lbl.shadowOffset = CGSizeMake(0, -1);
             [hv addSubview:lbl];
             return hv;
@@ -1538,18 +1597,29 @@ replacementString:(NSString *)string
     // row now, no historical "历史记录" row).
     NSInteger flat;
     if (indexPath.section == kMenuSectionChat) {
-        flat = indexPath.row;            // 0 新对话, 1 历史记录
+        flat = indexPath.row;            // 0 新对话, 1 当前对话, 2 历史记录
     } else {
-        flat = indexPath.row + 2;        // 2 模型管理, 3 角色管理, 4 日志, 5 设置, 6 导出
+        flat = indexPath.row + 3;        // 3 模型管理, 4 角色管理, 5 日志, 6 设置, 7 导出
     }
     cell.textLabel.text = [self _titleForFlatIndex:flat];
+    if (flat == 1) {
+        // 当前对话：标题后附当前会话名，和「新对话」一眼区分
+        NSString *cid = [[NSUserDefaults standardUserDefaults]
+                         objectForKey:ChatViewControllerCurrentConversationIDKey];
+        Conversation *cur = cid.length > 0
+            ? [[ConversationStore sharedStore] conversationWithID:cid] : nil;
+        if (cur) {
+            cell.textLabel.text = [NSString stringWithFormat:@"%@ · %@",
+                                   NSLocalizedString(@"当前对话", nil), [cur displayTitle]];
+        }
+    }
     cell.textLabel.font = [UIFont boldSystemFontOfSize:16];
 
     // v261206-BIG(笔记13.22(2)(3)): 当前页高亮 + 图标反白。
     // 高亮=当前在哪一页（不是"刚点了什么"），与全局 currentPage 共用来源。
-    // flat 6=导出是动作不是页，不高亮。
+    // flat 0/7 是动作不是页，不高亮；其它按 flat → 页 映射判断。
     NSInteger curPage = [[self class] currentPage];
-    BOOL isCurrent = (flat >= 0 && flat <= 5 && flat == curPage);
+    BOOL isCurrent = ([self _pageForFlatIndex:flat] == curPage && flat >= 1 && flat <= 6);
     if (classic) {
         // Classic 2011：整卡蓝色高亮改为「纸卡提亮 + 左侧蓝玻璃竖边」，
         // 不整块涂蓝，避免和图标文字冲突。
@@ -1594,10 +1664,10 @@ replacementString:(NSString *)string
     // 普通行图标=蓝色；当前页行图标=反白（用户指出"图标融进背景"）。
     if (flat >= 0 && flat < (NSInteger)[_menuIcons count]) {
         if (isCurrent) {
-            // 与 _styleSheet types 数组同序：0=ChatBubble,1=Clock,2=Layers,3=Person,4=Doc,5=Gear,6=Export
-            static const IconType kFlatIconTypes[7] = {
-                IconTypeChatBubble, IconTypeClock, IconTypeLayers, IconTypePerson,
-                IconTypeDoc, IconTypeGear, IconTypeExport
+            // 与 _styleSheet types 数组同序：0=Sparkle,1=ChatBubble,2=Clock,3=Layers,4=Person,5=Doc,6=Gear,7=Export
+            static const IconType kFlatIconTypes[8] = {
+                IconTypeSparkle, IconTypeChatBubble, IconTypeClock, IconTypeLayers,
+                IconTypePerson, IconTypeDoc, IconTypeGear, IconTypeExport
             };
             cell.imageView.image = [IconDrawing imageForType:kFlatIconTypes[flat]
                                                         size:CGSizeMake(26, 26)
@@ -1622,13 +1692,29 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath
     // 0=新对话, 1=模型管理, 2=角色管理, 3=日志, 4=设置, 5=导出对话
     switch (flat) {
         case 0:  return NSLocalizedString(@"新对话", nil);
-        case 1:  return NSLocalizedString(@"历史记录", nil);
-        case 2:  return NSLocalizedString(@"模型管理", nil);
-        case 3:  return NSLocalizedString(@"角色管理", nil);
-        case 4:  return NSLocalizedString(@"日志", nil);
-        case 5:  return NSLocalizedString(@"设置", nil);
-        case 6:  return NSLocalizedString(@"导出对话", nil);
+        case 1:  return NSLocalizedString(@"当前对话", nil);
+        case 2:  return NSLocalizedString(@"历史记录", nil);
+        case 3:  return NSLocalizedString(@"模型管理", nil);
+        case 4:  return NSLocalizedString(@"角色管理", nil);
+        case 5:  return NSLocalizedString(@"日志", nil);
+        case 6:  return NSLocalizedString(@"设置", nil);
+        case 7:  return NSLocalizedString(@"导出对话", nil);
         default: return @"";
+    }
+}
+
+// flat 索引 → 全局当前页（0 聊天 / 1 历史 / 2 模型 / 3 角色 / 4 日志 / 5 设置）。
+// flat 0（新对话）和 flat 7（导出）是动作，返回 -1 不高亮。
+- (NSInteger)_pageForFlatIndex:(NSInteger)flat
+{
+    switch (flat) {
+        case 1: return 0;
+        case 2: return 1;
+        case 3: return 2;
+        case 4: return 3;
+        case 5: return 4;
+        case 6: return 5;
+        default: return -1;
     }
 }
 
@@ -1747,13 +1833,15 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath
     if (indexPath.section == kMenuSectionChat) {
         flat = indexPath.row;
     } else {
-        flat = indexPath.row + 2;   // manage rows start at flat 2 now
+        flat = indexPath.row + 3;   // manage rows start at flat 3 now
     }
     [[Logger sharedLogger] info:[NSString stringWithFormat:@"MenuSheet → %@",
                                   [self _titleForFlatIndex:flat]]];
     if (indexPath.section == kMenuSectionChat) {
         if (indexPath.row == kMenuRowNewChat) {
             [self _newChatTapped];
+        } else if (indexPath.row == kMenuRowCurrentChat) {
+            [self _currentChatTapped];
         } else if (indexPath.row == kMenuRowHistory) {
             [[self class] setCurrentPage:1];
             HistoryViewController *hv = [[[HistoryViewController alloc] initWithNibName:nil bundle:nil] autorelease];
