@@ -34,12 +34,49 @@ static UIImage *sCachedPlusDark  = nil;
 // v261129-7: 待发送图片缩略图条高度（layoutSubviews/textViewDidChange 都会用到）
 #define kThumbStripH 52.0f
 
+// v261217-COMPOSER: 输入栏布局常量（测量与排版共用同一份公式）。
+// 之前 textViewDidChange 与 layoutSubviews 各写一套宽度公式/取整基准，
+// 且 frame 高度用四舍五入会小于真实内容高度（UITextView 自动滚动把文字顶高），
+// 造成按钮/输入框错位与奇偶行文字偏高。现在统一由 ComposerLayout 计算。
+static const CGFloat kComposerPadX      = 4.0f;
+static const CGFloat kComposerPadY      = 4.0f;
+static const CGFloat kComposerGap       = 4.0f;
+static const CGFloat kComposerBtnH      = 30.0f;
+static const CGFloat kComposerPlusSide  = 30.0f;
+static const CGFloat kComposerSendW     = 40.0f;
+static const CGFloat kComposerMaxFieldH = 100.0f;
+static const CGFloat kComposerInsetTop  = 5.0f;
+static const CGFloat kComposerInsetLeft = 9.0f;
+
+typedef struct {
+    CGFloat barHeight;
+    CGFloat thumbStripH;
+    CGFloat tvW;
+    CGFloat tvH;
+    CGRect  plusFrame;
+    CGRect  badgeFrame;
+    CGRect  sendFrame;
+    CGRect  fieldFrame;
+    CGRect  textFrame;
+    CGRect  placeholderFrame;
+    BOOL    singleLine;
+    BOOL    textNeedsScroll;
+} ComposerLayout;
+
 @interface ComposerView () {
     NSMutableArray *_pendingImages;
     // v261129-7: 待发送图片缩略图预览条（与 _pendingImages 同 index）
     UIScrollView *_thumbStrip;
     NSMutableArray *_pendingThumbs;
     NSUInteger _imageLoadToken;  // v261129-7: 防止在途压缩回调产生"幽灵图"
+    // v261217-COMPOSER: 视觉输入框（背景/边框/圆角）与 UITextView 分离：
+    // 单行时输入框最小 30pt，而文本自身高度可能只有 26~28pt，UITextView
+    // 可以垂直居中放进输入框，不再依赖各系统不同的内部 padding。
+    UIView *_fieldView;
+    // v261217-COMPOSER: 用于测量"单行高度"的隐藏 UITextView（与真实
+    // 输入框同字体、同 inset），保证 iOS5/6/7+ 上单行判定一致。
+    UITextView *_measureTextView;
+    BOOL _inRelayout;
     UIColor *_fieldBorderUIColor;
     // v261025-10: image-gen-mode background tint (light blue). Retained
     // for the same reason as the border color ivar — bare UIColor* from
@@ -95,22 +132,37 @@ static UIImage *sCachedPlusDark  = nil;
         _thumbStrip.backgroundColor = [UIColor clearColor];
         [self addSubview:_thumbStrip];
 
-        // Text view (main input) — inset glass field, darker than its bar.
+        // v261217-COMPOSER: 视觉输入框单独一层，承载背景/边框/圆角。
+        // UITextView 改为透明并按测量高度垂直居中放在里面，这样单行
+        // （输入框 30pt、文字 26~28pt）在 iOS5/6/7+ 上都能居中，
+        // 不再出现"奇数行/偶数行偏高一点"和按钮错位。
+        _fieldView = [[UIView alloc] initWithFrame:CGRectZero];
+        _fieldView.backgroundColor = [iOS6Theme composerFieldBackgroundColor];
+        _fieldView.userInteractionEnabled = NO;
+        _fieldView.layer.cornerRadius = 8.0f;
+        _fieldView.layer.borderWidth = 1.0f;
+        _fieldBorderUIColor = [[iOS6Theme composerFieldBorderColor] retain];
+        _fieldView.layer.borderColor = [_fieldBorderUIColor CGColor];
+        [self addSubview:_fieldView];
+
+        // Text view (main input) — transparent, drawn on top of _fieldView.
         _textView = [[UITextView alloc] initWithFrame:CGRectZero];
         _textView.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
         _textView.delegate = self;
-        _textView.backgroundColor = [iOS6Theme composerFieldBackgroundColor];
+        _textView.backgroundColor = [UIColor clearColor];
         _textView.editable = YES;
         _textView.userInteractionEnabled = YES;
         _textView.returnKeyType = UIReturnKeyDefault;
         _textView.textColor = [iOS6Theme inputFieldTextColor];
-        _textView.layer.cornerRadius = 8.0f;
-        _textView.layer.borderWidth = 1.0f;
-        _fieldBorderUIColor = [[iOS6Theme composerFieldBorderColor] retain];
-        _textView.layer.borderColor = [_fieldBorderUIColor CGColor];
+        // 不自滚动：高度由 ComposerLayout 统一算好（超过上限时才打开滚动）。
+        _textView.scrollEnabled = NO;
+        _textView.showsVerticalScrollIndicator = NO;
+        _textView.contentInset = UIEdgeInsetsZero;
+        _textView.contentOffset = CGPointZero;
         // v261113: struct-safe inset setter (performSelector:withObject:
         // was passing NSValue bits as a UIEdgeInsets struct on ARM).
-        [iOS6Theme applyTextContainerInset:UIEdgeInsetsMake(5, 9, 5, 9)
+        [iOS6Theme applyTextContainerInset:UIEdgeInsetsMake(kComposerInsetTop, kComposerInsetLeft,
+                                                            kComposerInsetTop, kComposerInsetLeft)
                                toTextView:_textView];
         // v261025-32: removed keyboard "Done" accessory button.
         // ChatVC already has tap-to-dismiss on the table view background.
@@ -249,11 +301,16 @@ static UIImage *sCachedPlusDark  = nil;
 - (void)_themeChanged
 {
     [self setNeedsDisplay];
-    _textView.backgroundColor = [iOS6Theme composerFieldBackgroundColor];
+    // v261217-COMPOSER: 字号缩放也会触发主题通知 —— 字体必须同步更新并重测，
+    // 否则输入框高度仍按旧字号计算。
+    UIFont *font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
+    _textView.font = font;
+    _placeholderLabel.font = font;
+    _fieldView.backgroundColor = [iOS6Theme composerFieldBackgroundColor];
     _textView.textColor = [iOS6Theme inputFieldTextColor];
     [_fieldBorderUIColor release];
     _fieldBorderUIColor = [[iOS6Theme composerFieldBorderColor] retain];
-    _textView.layer.borderColor = [_fieldBorderUIColor CGColor];
+    _fieldView.layer.borderColor = [_fieldBorderUIColor CGColor];
     if ([iOS6Theme isDarkMode] && [_textView respondsToSelector:@selector(setKeyboardAppearance:)]) {
         [_textView setKeyboardAppearance:UIKeyboardAppearanceAlert];
     } else if ([_textView respondsToSelector:@selector(setKeyboardAppearance:)]) {
@@ -263,6 +320,7 @@ static UIImage *sCachedPlusDark  = nil;
     // Rebuild the send button chrome too — its flat fill / glass image is
     // baked per theme and would otherwise keep the previous palette.
     [self setIsStreaming:_isStreaming];
+    [self _relayoutAndSyncHeight:YES];
     [self setNeedsLayout];
 }
 
@@ -360,105 +418,213 @@ static UIImage *sCachedPlusDark  = nil;
     return nil;
 }
 
-#pragma mark - Layout
+#pragma mark - Layout (v261217 单一测量/布局源)
 
-- (void)layoutSubviews
+// 用隐藏的测量视图得到“单行高度”（与真实输入框同字体、同 inset）。
+// iOS6 的 UITextView 自带内部 padding、iOS7 用 textContainerInset，
+// 直接算单行基准可让两套系统走同一套布局判断。
+- (CGFloat)_singleLineHeightForFont:(UIFont *)font width:(CGFloat)width
 {
-    [super layoutSubviews];
-    CGFloat w = self.bounds.size.width;
-    CGFloat h = self.bounds.size.height;
-    // v261025-32: reduced padding from 6→4 — eliminates the empty strip
-    // below the input field that was visible on both iOS 6 and iOS 7.
-    CGFloat pad = 4.0f, gap = 4.0f;
-    // v261206-BIG2(笔记13.25(7)(9)): 三控件统一高度基准 kBtnH。
-    // 原来 btnW=34/btnH=30 两个基准把加号撑成 34 高、比另两个高 4pt，
-    // 且多行时输入框长高、按钮钉死在垂直居中位置——全乱。现在：
-    //  · 单行：加号/输入框/发送三者同高(kBtnH)同 y；
-    //  · 多行：仅输入框增高向上长，两按钮固定 kBtnH、锚在输入框底部。
-    CGFloat kBtnH = 30.0f;
-    CGFloat sendW = 40.0f;
-    // v261129-7: 有图时缩略图条占顶部，原控件在其下方区域居中
-    CGFloat topInset = _thumbStrip.hidden ? 0.0f : kThumbStripH;
-    if (!_thumbStrip.hidden) {
-        _thumbStrip.frame = CGRectMake(0, 0, w, kThumbStripH);
+    if (!font) font = [UIFont systemFontOfSize:15.0f];
+    if (!_measureTextView) {
+        _measureTextView = [[UITextView alloc] initWithFrame:CGRectZero];
+        _measureTextView.scrollEnabled = NO;
+        _measureTextView.editable = NO;
+        _measureTextView.text = @"测";
     }
-    CGFloat contentH = h - topInset;
-    // 输入框高度 = 测量出的文本高（唯一可信源），首帧保险见下。
-    if (_measuredTextH <= 0) {
-        _measuredTextH = kBtnH;  // 保险:init 首帧尚未测量时给个安全值
-    }
-    CGFloat tvH = _measuredTextH;
-    if (tvH < kBtnH) tvH = kBtnH;
-    if (tvH > contentH - 2 * pad) tvH = contentH - 2 * pad;
-    if (tvH < kBtnH) tvH = kBtnH;
-    CGFloat tvY = topInset + pad;
-    // 按钮锚在输入框底部：单行 tvH==kBtnH → btnY==tvY（三者同高同 y）；
-    // 多行 tvH>kBtnH → 按钮沉到底、输入框向上长（iMessage 式）。
-    CGFloat btnY = tvY + tvH - kBtnH;
-    CGFloat x = pad;
+    _measureTextView.font = font;
+    [iOS6Theme applyTextContainerInset:UIEdgeInsetsMake(kComposerInsetTop, kComposerInsetLeft,
+                                                       kComposerInsetTop, kComposerInsetLeft)
+                           toTextView:_measureTextView];
+    CGSize fit = [_measureTextView sizeThatFits:CGSizeMake(MAX(width, 120.0f), CGFLOAT_MAX)];
+    CGFloat h = ceilf(fit.height);
+    CGFloat minH = ceilf(font.lineHeight);
+    if (h < minH) h = minH;
+    return h;
+}
 
-    // Plus button (leftmost).
-    // v261206-BIG2(笔记13.25(7)(9)): 圆形键帽边长 = kBtnH（与输入框/发送
-    // 同高同 y）。去掉原来 plusSide=btnW(34)+上移 2pt 的单独放大，那正是
-    // 三者不平衡的根源。背景图本身是圆，正方形 frame 不拉伸。
-    CGFloat plusSide = kBtnH;
-    CGFloat plusY = btnY;
-    _plusButton.frame = CGRectMake(x, plusY, plusSide, plusSide);
+- (ComposerLayout)_computeLayoutForWidth:(CGFloat)barW
+{
+    ComposerLayout L;
+    memset(&L, 0, sizeof(L));
+    if (barW < 1.0f) barW = 320.0f;
+
+    CGFloat thumbH = _thumbStrip.hidden ? 0.0f : kThumbStripH;
+    CGFloat sendX = barW - kComposerSendW - kComposerPadX;
+    CGFloat plusX = kComposerPadX;
+    CGFloat tvX = plusX + kComposerPlusSide + kComposerGap + kComposerGap;
+    CGFloat tvW = sendX - kComposerGap - tvX;
+    if (tvW < 60.0f) tvW = 60.0f;
+
+    UIFont *font = _textView.font ?: [UIFont systemFontOfSize:15.0f];
+    CGFloat lineH = ceilf(font.lineHeight);
+    if (lineH < 1.0f) lineH = 18.0f;
+
+    // 测量当前文本：sizeThatFits 已包含各系统的内部上下留白。
+    // 向上取整（ceil）而不是四舍五入 —— 保证 frame 高度永远 >= 内容高度，
+    // 否则 UITextView 会自动滚动以露出光标，把整段文字顶高（奇偶行跳变根因）。
+    CGSize fit = [_textView sizeThatFits:CGSizeMake(tvW, CGFLOAT_MAX)];
+    CGFloat measuredH = ceilf(fit.height);
+    CGFloat singleLineH = [self _singleLineHeightForFont:font width:tvW];
+    if (_textView.text.length == 0) {
+        measuredH = singleLineH;
+    }
+    if (measuredH < singleLineH) measuredH = singleLineH;
+
+    BOOL singleLine = (measuredH <= singleLineH + 0.5f);
+    BOOL needsScroll = (measuredH > kComposerMaxFieldH + 0.5f);
+    CGFloat visibleH = needsScroll ? kComposerMaxFieldH : measuredH;
+    CGFloat tvH = MAX(kComposerBtnH, visibleH);
+
+    // 单行内部留白（iOS6 默认 padding / iOS7 textContainerInset）
+    CGFloat innerPad = MAX(0.0f, singleLineH - lineH);
+    CGFloat innerTop = floorf(innerPad * 0.5f);
+
+    CGFloat fieldY = thumbH + kComposerPadY;
+    CGFloat btnY;
+    if (singleLine) {
+        // 单行：加号/输入框/发送共享同一垂直中心线
+        // （tvH == 30 时三者严格同高同 y；字号放大时按钮居中而不是沉底）
+        btnY = fieldY + floorf((tvH - kComposerBtnH) * 0.5f);
+    } else {
+        // 多行：仅输入框向上长，按钮固定高度沉底（iMessage 式）
+        btnY = fieldY + tvH - kComposerBtnH;
+    }
+
+    CGRect fieldFrame = CGRectMake(tvX, fieldY, tvW, tvH);
+    CGRect textFrame;
+    if (needsScroll) {
+        textFrame = fieldFrame;
+    } else {
+        // UITextView 按实测高度放进输入框并垂直居中：不依赖系统内部
+        // padding 在 5/6/7 上各自不同，肉眼看到的文字始终居中。
+        textFrame = CGRectMake(tvX, fieldY + floorf((tvH - measuredH) * 0.5f), tvW, measuredH);
+    }
+
+    CGRect placeholderFrame = CGRectMake(tvX + kComposerInsetLeft,
+                                         textFrame.origin.y + innerTop,
+                                         tvW - 2.0f * kComposerInsetLeft,
+                                         lineH);
+
+    L.barHeight = thumbH + tvH + 2.0f * kComposerPadY;
+    L.thumbStripH = thumbH;
+    L.tvW = tvW;
+    L.tvH = tvH;
+    L.plusFrame = CGRectMake(plusX, btnY, kComposerPlusSide, kComposerPlusSide);
+    // 角标收回按钮内右上角（右缘不越出按钮，避免压到输入栏首字）
+    L.badgeFrame = CGRectMake(plusX + kComposerPlusSide - 14.0f, btnY - 3.0f, 14.0f, 14.0f);
+    L.sendFrame = CGRectMake(sendX, btnY, kComposerSendW, kComposerBtnH);
+    L.fieldFrame = fieldFrame;
+    L.textFrame = textFrame;
+    L.placeholderFrame = placeholderFrame;
+    L.singleLine = singleLine;
+    L.textNeedsScroll = needsScroll;
+    return L;
+}
+
+- (void)_applyLayout:(ComposerLayout)L
+{
+    CGFloat w = self.bounds.size.width;
+    if (!_thumbStrip.hidden && L.thumbStripH > 0.0f) {
+        _thumbStrip.frame = CGRectMake(0, 0, w, L.thumbStripH);
+    }
+    _plusButton.frame = L.plusFrame;
+    _plusBadge.frame = L.badgeFrame;
+    _sendButton.frame = L.sendFrame;
+    _fieldView.frame = L.fieldFrame;
+
     // 形状完全交给背景图（圆/胶囊），绝不设 cornerRadius+masksToBounds——
     // 那会裁掉图的圆角与外阴影（v261129-4 历史 bug）。仅 iOS7 无背景图时给小圆角。
     if (IsIOS7OrLater()) {
         _plusButton.layer.cornerRadius = 5.0f;
         _plusButton.layer.masksToBounds = YES;
-    } else {
-        _plusButton.layer.cornerRadius = 0.0f;
-        _plusButton.layer.masksToBounds = NO;
-    }
-    // v261203-5: 角标收回按钮内右上角 —— 旧 frame(x+btnW-10,w16)右缘到 x+40，
-    // 输入框左缘仅 x+46（gap≈12），加 iOS6 白影外扩 2pt 后压到输入栏首字，
-    // 真机 IMG_0823/0824 显示角标数字与"正在执行搜索…"文字重叠。
-    // 新 frame 右缘 = x+34（不越按钮），y 略上移 2pt 保持"角标"观感。
-    _plusBadge.frame = CGRectMake(x + plusSide - 14, plusY - 3, 14, 14);
-    x += plusSide + gap;
-
-    // Send button (right).
-    CGFloat sendX = w - sendW - pad;
-    _sendButton.frame = CGRectMake(sendX, btnY, sendW, kBtnH);
-    // v261129-4: 同 plus button — iOS6 交给背景图，iOS7 用 R5 裁剪。
-    if (IsIOS7OrLater()) {
         _sendButton.layer.cornerRadius = 5.0f;
         _sendButton.layer.masksToBounds = YES;
     } else {
+        _plusButton.layer.cornerRadius = 0.0f;
+        _plusButton.layer.masksToBounds = NO;
         _sendButton.layer.cornerRadius = 0.0f;
         _sendButton.layer.masksToBounds = NO;
     }
 
-    // Text view (middle, fills remaining space).
-    // v261025-10: with only 2 buttons ([+] and [▶]) the text view now
-    // spans ~230pt on a 320pt screen — over 65% wider than the old 116pt.
-    CGFloat tvX = x + gap;
-    CGFloat tvW = sendX - gap - tvX;
-    if (tvW < 60) tvW = 60;
-    // tvH / tvY 已在方法开头按唯一测量源算出，这里只排版。
-    // 单行 tvH==kBtnH==按钮高、btnY==tvY → 三者严格同高同 y；
-    // 多行仅 tvH 增大向上长，按钮沉底。彻底消除奇偶行跳变与三控件不等高。
-    _textView.frame = CGRectMake(tvX, tvY, tvW, tvH);
-    // v261203-9: placeholder 贴合输入框内边距（textContainerInset top5,left9）。
+    // v261126-2: 单行保持胶囊（两端半圆）；多行固定圆角避免长胶囊。
+    CGFloat fieldRadius = L.tvH / 2.0f;
+    if (L.tvH > 44.0f) fieldRadius = 11.0f;
+    _fieldView.layer.cornerRadius = fieldRadius;
+
+    _textView.frame = L.textFrame;
+    if (_textView.scrollEnabled != L.textNeedsScroll) {
+        _textView.scrollEnabled = L.textNeedsScroll;
+    }
+    _textView.showsVerticalScrollIndicator = L.textNeedsScroll;
+    if (!L.textNeedsScroll) {
+        // 非溢出模式：清零内部滚动偏移，杜绝"删字后文字卡在偏上位置"
+        CGPoint off = _textView.contentOffset;
+        if (off.x != 0.0f || off.y != 0.0f) {
+            _textView.contentOffset = CGPointZero;
+        }
+    }
     if (_placeholderLabel) {
-        _placeholderLabel.frame = CGRectMake(tvX + 9, tvY + 5, tvW - 18, MIN(tvH - 10, 22));
+        _placeholderLabel.frame = L.placeholderFrame;
     }
-    // v261126-2: 单行保持胶囊（两端半圆，经典 iMessage 风格）；
-    // 多行时改为固定圆角的圆角矩形 —— 若继续用 tvH/2，输入框长高后
-    // 两端会被拉成大半圆"长胶囊"，视觉突兀。固定圆角让高度增长时
-    // 四角曲度恒定，成为一个规整的圆角矩形。
-    CGFloat fieldRadius = tvH / 2.0f;
-    if (tvH > 44.0f) {
-        fieldRadius = 11.0f;
+}
+
+// 唯一的高度同步入口：测量 → 应用 frame → 若总高变化则改自身 frame 并通知 delegate
+- (void)_relayoutAndSyncHeight:(BOOL)notify
+{
+    if (_inRelayout) return;
+    _inRelayout = YES;
+    ComposerLayout L = [self _computeLayoutForWidth:self.bounds.size.width];
+    [self _applyLayout:L];
+    _measuredForWidth = L.tvW;
+    _measuredTextH = L.tvH;
+    BOOL heightChanged = (fabsf(self.bounds.size.height - L.barHeight) >= 0.5f);
+    if (heightChanged) {
+        CGRect f = self.frame;
+        f.size.height = L.barHeight;
+        self.frame = f;
     }
-    _textView.layer.cornerRadius = fieldRadius;
-    
-    // v261025-32: the composer background fills the entire view bounds —
-    // no gap below the text view. The background color is set in init
-    // and themeChanged.
+    _inRelayout = NO;
+    if (heightChanged) {
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
+        if (notify && [_delegate respondsToSelector:@selector(composerDidChangeHeight:)]) {
+            [_delegate composerDidChangeHeight:self];
+        }
+    }
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    if (_inRelayout) return;
+    CGFloat w = self.bounds.size.width;
+    if (w <= 0.5f) return;
+
+    // 宽度变化（iPad 旋转）：按新宽度重测文本高度并通知外层
+    if (_measuredForWidth > 0.5f) {
+        ComposerLayout probe = [self _computeLayoutForWidth:w];
+        if (fabsf(probe.tvW - _measuredForWidth) > 0.5f) {
+            [self _relayoutAndSyncHeight:YES];
+            return;
+        }
+    }
+
+    ComposerLayout L = [self _computeLayoutForWidth:w];
+    [self _applyLayout:L];
+    _measuredForWidth = L.tvW;
+    _measuredTextH = L.tvH;
+    if (fabsf(self.bounds.size.height - L.barHeight) >= 0.5f) {
+        // 外部改过 frame 高度（如首次布局）：同步到内容需要的高度
+        _inRelayout = YES;
+        CGRect f = self.frame;
+        f.size.height = L.barHeight;
+        self.frame = f;
+        _inRelayout = NO;
+        if ([_delegate respondsToSelector:@selector(composerDidChangeHeight:)]) {
+            [_delegate composerDidChangeHeight:self];
+        }
+    }
 }
 
 #pragma mark - Toggles (class accessors — same keys as v261025-8)
@@ -553,20 +719,20 @@ static UIImage *sCachedPlusDark  = nil;
             _imageGenBgUIColor = [[UIColor alloc] initWithRed:0.85f green:0.92f
                                                         blue:1.0f alpha:1.0f];
         }
-        _textView.backgroundColor = _imageGenBgUIColor;
+        _fieldView.backgroundColor = _imageGenBgUIColor;
         // v261103-4: 保留 borderColor 宿主 UIColor（防 CGColor 悬空），深色收敛亮度。
         [_imageGenBorderUIColor release];
         _imageGenBorderUIColor = [[UIColor alloc] initWithRed:([iOS6Theme isDarkMode] ? 0.35f : 0.4f)
                                                         green:([iOS6Theme isDarkMode] ? 0.50f : 0.6f)
                                                          blue:([iOS6Theme isDarkMode] ? 0.80f : 0.95f)
                                                         alpha:1.0f];
-        _textView.layer.borderColor = [_imageGenBorderUIColor CGColor];
+        _fieldView.layer.borderColor = [_imageGenBorderUIColor CGColor];
         if (_textView.text.length == 0) {
             _textView.text = @"";
         }
     } else {
-        _textView.backgroundColor = [iOS6Theme composerFieldBackgroundColor];
-        _textView.layer.borderColor = [_fieldBorderUIColor CGColor];
+        _fieldView.backgroundColor = [iOS6Theme composerFieldBackgroundColor];
+        _fieldView.layer.borderColor = [_fieldBorderUIColor CGColor];
     }
     // v261203-9: placeholder 文案随生图模式切换、颜色随主题、显隐随文本。
     if (_placeholderLabel) {
@@ -990,7 +1156,7 @@ static UIImage *sCachedPlusDark  = nil;
 // _measuredTextH，消除首帧矮且偏上。
 - (void)ensureInitialLayout
 {
-    [self textViewDidChange:_textView];
+    [self _relayoutAndSyncHeight:YES];
     [self setNeedsLayout];
 }
 
@@ -1003,51 +1169,9 @@ static UIImage *sCachedPlusDark  = nil;
         BOOL imageGen = [[self class] imageGenEnabled];
         _placeholderLabel.hidden = (textView.text.length > 0) || imageGen;
     }
-    // v261206-BIG: 唯一测量入口。宽度用固定的 tvW 推导（与 layoutSubviews
-    // 同一公式），不再依赖当前 frame 宽度——原来两处宽度来源不同 + 各自取整，
-    // 是奇偶行跳变的根因。sizeThatFits 只在这里调用一次、取整只做一次。
-    CGFloat pad = 4.0f, gap = 4.0f;
-    // v261206-BIG2(笔记13.25): 宽度公式须与 layoutSubviews 一致——
-    // 加号边长现在是 kBtnH(30)，不是旧的 34。否则测量宽度对不上、文字错位。
-    CGFloat plusSide = 30.0f, sendW = 40.0f;
-    CGFloat barW = self.bounds.size.width;
-    CGFloat sendX = barW - sendW - pad;
-    CGFloat tvX = pad + plusSide + gap + gap;
-    CGFloat tvW = sendX - gap - tvX;
-    if (tvW < 60) tvW = 60;
-    _measuredForWidth = tvW;
-    CGSize measured = [_textView sizeThatFits:CGSizeMake(tvW, CGFLOAT_MAX)];
-    // 只此一处取整（四舍五入到整数 point）
-    measured.height = (CGFloat)(NSInteger)(measured.height + 0.5f);
-    if (measured.height < 20) measured.height = 20;
-    if (measured.height > 100) measured.height = 100;
-    // 单一可信源：文本框高度就是这个值，layoutSubviews 直接读，不再重算。
-    _measuredTextH = measured.height;
-    // composer 总高 = 文本高 + 上下 padding(8) + 呼吸空间(4)
-    CGFloat needed = _measuredTextH + 12;
-    if (needed < 38) needed = 38;  // min: single line + padding
-    if (needed > 120) needed = 120; // max: ~5 lines
-    // v261129-7: 有图时给缩略图条额外空间
-    if (!_thumbStrip.hidden) needed += kThumbStripH;
-    if ((NSInteger)needed != (NSInteger)self.bounds.size.height) {
-        CGRect f = self.frame;
-        f.size.height = needed;
-        // v261103-10: FIX input field jumping on newline.
-        // The animation was causing the input field to "jump" because:
-        // 1. The text view's sizeThatFits changes on every character
-        // 2. The animation block sets frame + triggers layout + notifies delegate
-        // 3. The delegate (ChatViewController) adjusts table view insets
-        // 4. All three happen inside an animation block → conflicting animations
-        // Fix: DON'T animate. Set the frame synchronously, then let the
-        // delegate handle the table view inset update without animation.
-        // This eliminates the "上窜下跳" (jumping up and down) on newline.
-        self.frame = f;
-        [self setNeedsLayout];
-        [self layoutIfNeeded];
-        if ([_delegate respondsToSelector:@selector(composerDidChangeHeight:)]) {
-            [_delegate composerDidChangeHeight:self];
-        }
-    }
+    // v261217-COMPOSER: 测量与排版统一交给 ComposerLayout 单一入口
+    // （宽度公式、ceil 取整、输入框/按钮/placeholder 定位全部同源）。
+    [self _relayoutAndSyncHeight:YES];
 }
 
 - (void)dealloc
@@ -1060,6 +1184,8 @@ static UIImage *sCachedPlusDark  = nil;
         _imagePopover = nil;
     }
     [_textView release];
+    [_fieldView release];
+    [_measureTextView release];
     [_placeholderLabel release];  // v261203-9
     [_sendButton release];
     [_plusButton release];
