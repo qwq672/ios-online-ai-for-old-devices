@@ -1469,7 +1469,7 @@ static UIColor *ClassicCardBorderCColor(void)
         UILabel *label = [[[UILabel alloc] initWithFrame:CGRectMake(16, 4, width - 32, h - 8)] autorelease];
         label.text = title;
         label.font = [UIFont systemFontOfSize:[self fontPointSizeForBase:12]];
-        label.textColor = [UIColor colorWithWhite:0.80f green:0.74f blue:0.62f alpha:1.0f];
+        label.textColor = [UIColor colorWithRed:0.80f green:0.74f blue:0.62f alpha:1.0f];
         label.backgroundColor = [UIColor clearColor];
         label.opaque = NO;
         label.numberOfLines = 0;
