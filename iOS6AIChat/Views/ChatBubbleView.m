@@ -590,12 +590,178 @@
     }
 }
 
+// v261217-IOS6MSG: 经典用户气泡重绘 —— 按 iOS 6 自带「信息」气泡的样子
+// 用矢量直接画：圆角气泡 + 右下小尾巴（单行/多行同一形状，不会被模板裁切）
+// + 三段玻璃渐变 + 顶部光泽带 + 顶部内高光 + 细描边 + 柔和投影。
+// 不依赖固定 78pt 高的拉伸模板图（短气泡会被上下 cap 挤坏/裁掉）。
+- (void)_drawClassicUserBubbleInRect:(CGRect)rect
+{
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGRect b = self.bounds;
+    if (b.size.width < 10.0f || b.size.height < 10.0f) return;
+
+    BOOL dark = [iOS6Theme isDarkMode];
+    const CGFloat margin = 2.0f;   // 投影与描边留白
+    CGFloat tailH = (_tailSize.width > 0 && _tailSize.height > 0)
+        ? _tailSize.height : 0.0f;
+    if (tailH > 0.0f && tailH < 6.0f) tailH = 6.0f;
+
+    CGRect body = CGRectMake(margin, margin,
+                             b.size.width - 2 * margin,
+                             b.size.height - 2 * margin - tailH);
+    if (body.size.height < 8.0f) body.size.height = 8.0f;
+    CGFloat r = self.cornerRadius;
+    CGFloat maxR = MIN(body.size.width, body.size.height) / 2.0f;
+    if (r > maxR) r = maxR;
+    if (r < 0.0f) r = 0.0f;
+
+    CGFloat bodyL = body.origin.x, bodyT = body.origin.y;
+    CGFloat bodyR = body.origin.x + body.size.width;
+    CGFloat bodyB = body.origin.y + body.size.height;
+
+    // ---- 单一路径：圆角主体 + 右下尾巴（避免叠路径描边出现接缝）----
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint:CGPointMake(bodyL + r, bodyT)];
+    [path addLineToPoint:CGPointMake(bodyR - r, bodyT)];
+    [path addArcWithCenter:CGPointMake(bodyR - r, bodyT + r) radius:r
+                 startAngle:-M_PI_2 endAngle:0 clockwise:YES];
+    if (tailH > 0.0f) {
+        // 右缘下行到尾巴上方 → 向右下弯出尖角 → 收回底边
+        [path addLineToPoint:CGPointMake(bodyR, bodyB - MIN(r, body.size.height * 0.45f))];
+        [path addQuadCurveToPoint:CGPointMake(bodyR - 1.0f, bodyB + tailH)
+                      controlPoint:CGPointMake(bodyR, bodyB + tailH * 0.45f)];
+        [path addQuadCurveToPoint:CGPointMake(bodyR - 16.0f, bodyB)
+                      controlPoint:CGPointMake(bodyR - 4.0f, bodyB + tailH * 0.20f)];
+    } else {
+        [path addLineToPoint:CGPointMake(bodyR, bodyB - r)];
+        [path addArcWithCenter:CGPointMake(bodyR - r, bodyB - r) radius:r
+                     startAngle:0 endAngle:M_PI_2 clockwise:YES];
+    }
+    [path addLineToPoint:CGPointMake(bodyL + r, bodyB)];
+    [path addArcWithCenter:CGPointMake(bodyL + r, bodyB - r) radius:r
+                 startAngle:M_PI_2 endAngle:M_PI clockwise:YES];
+    [path addLineToPoint:CGPointMake(bodyL, bodyT + r)];
+    [path addArcWithCenter:CGPointMake(bodyL + r, bodyT + r) radius:r
+                 startAngle:M_PI endAngle:-M_PI_2 clockwise:YES];
+    [path closePath];
+
+    // 青瓷绿三段渐变（固定色，不随 accent 主题漂移；暗色降亮度）
+    UIColor *topC = [iOS6Theme colorWithHex:(dark ? @"#3C6258" : @"#A6CFC3")];
+    UIColor *midC = [iOS6Theme colorWithHex:(dark ? @"#315349" : @"#8CBBAC")];
+    UIColor *botC = [iOS6Theme colorWithHex:(dark ? @"#27433B" : @"#70A292")];
+    UIColor *borderC = [iOS6Theme colorWithHex:(dark ? @"#3C5F55" : @"#618E7F")];
+
+    // 1) 投影
+    CGContextSaveGState(ctx);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0.0f, 1.5f), 2.5f,
+        [UIColor colorWithWhite:0.0f alpha:(dark ? 0.40f : 0.22f)].CGColor);
+    CGContextSetFillColorWithColor(ctx, [midC CGColor]);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextFillPath(ctx);
+    CGContextRestoreGState(ctx);
+
+    // 2) 渐变 + 顶光（整体裁切到气泡路径内）
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextClip(ctx);
+    {
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (cs) {
+            CGColorRef c0 = CGColorRetain(topC.CGColor);
+            CGColorRef c1 = CGColorRetain(midC.CGColor);
+            CGColorRef c2 = CGColorRetain(botC.CGColor);
+            if (c0 && c1 && c2) {
+                const void *vals[] = { c0, c1, c2 };
+                CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 3,
+                                                  &kCFTypeArrayCallBacks);
+                if (colors) {
+                    CGFloat locs[] = { 0.0f, 0.45f, 1.0f };
+                    CGGradientRef grad = CGGradientCreateWithColors(cs, colors, locs);
+                    if (grad) {
+                        CGContextDrawLinearGradient(ctx, grad,
+                            CGPointMake(CGRectGetMidX(body), bodyT),
+                            CGPointMake(CGRectGetMidX(body), bodyB), 0);
+                        CGGradientRelease(grad);
+                    }
+                    CFRelease(colors);
+                }
+            }
+            if (c2) CGColorRelease(c2);
+            if (c1) CGColorRelease(c1);
+            if (c0) CGColorRelease(c0);
+            CGColorSpaceRelease(cs);
+        }
+        // 顶部光泽带（iOS6 Messages 风格：短气泡覆盖大半、长气泡固定约一行高）
+        CGFloat glossH = MIN(body.size.height * 0.55f, 22.0f);
+        CGRect gloss = CGRectMake(bodyL + 0.5f, bodyT + 0.5f,
+                                  body.size.width - 1.0f, glossH);
+        if (gloss.size.height > 2.0f) {
+            UIBezierPath *gp = [UIBezierPath bezierPathWithRoundedRect:gloss
+                                                          cornerRadius:MAX(r - 1.0f, 2.0f)];
+            [gp addClip];
+            CGColorSpaceRef gs = CGColorSpaceCreateDeviceRGB();
+            if (gs) {
+                CGColorRef g0 = CGColorRetain([UIColor colorWithWhite:1.0f
+                    alpha:(dark ? 0.16f : 0.58f)].CGColor);
+                CGColorRef g1 = CGColorRetain([UIColor colorWithWhite:1.0f
+                    alpha:(dark ? 0.03f : 0.16f)].CGColor);
+                if (g0 && g1) {
+                    const void *gv[] = { g0, g1 };
+                    CFArrayRef gc = CFArrayCreate(kCFAllocatorDefault, gv, 2,
+                                                  &kCFTypeArrayCallBacks);
+                    if (gc) {
+                        CGFloat gl[] = { 0.0f, 1.0f };
+                        CGGradientRef gg = CGGradientCreateWithColors(gs, gc, gl);
+                        if (gg) {
+                            CGContextDrawLinearGradient(ctx, gg,
+                                CGPointMake(CGRectGetMidX(gloss), CGRectGetMinY(gloss)),
+                                CGPointMake(CGRectGetMidX(gloss), CGRectGetMaxY(gloss)), 0);
+                            CGGradientRelease(gg);
+                        }
+                        CFRelease(gc);
+                    }
+                }
+                if (g1) CGColorRelease(g1);
+                if (g0) CGColorRelease(g0);
+                CGColorSpaceRelease(gs);
+            }
+        }
+        // 顶部 1px 内高光
+        if (body.size.width > 2.0f * r + 2.0f) {
+            [[UIColor colorWithWhite:1.0f alpha:(dark ? 0.14f : 0.75f)] setStroke];
+            UIBezierPath *hl = [UIBezierPath bezierPath];
+            [hl moveToPoint:CGPointMake(bodyL + r, bodyT + 1.0f)];
+            [hl addLineToPoint:CGPointMake(bodyR - r, bodyT + 1.0f)];
+            [hl setLineWidth:1.0f];
+            [hl stroke];
+        }
+    }
+    CGContextRestoreGState(ctx);
+
+    // 3) 细描边
+    CGContextSaveGState(ctx);
+    CGContextSetStrokeColorWithColor(ctx, [borderC CGColor]);
+    CGContextSetLineWidth(ctx, 1.0f);
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
 - (void)_drawArtInRect:(CGRect)rect
 {
     // 面板由 CALayer 绘制；art 视图只画用户/错误气泡与旧矢量兜底。
     if (!_drawBackground || _documentPanel) return;
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
+
+    // v261217-IOS6MSG: 经典用户气泡改为按尺寸矢量绘制（iOS6 信息气泡样式），
+    // 不再用固定 78pt 高的拉伸模板（短气泡会被 cap 挤坏/裁切）。
+    BOOL flatUI = [iOS6Theme isFlatUI];
+    if (!flatUI && self.role == BubbleRoleUser) {
+        [self _drawClassicUserBubbleInRect:rect];
+        return;
+    }
 
     // v261025-4: PRE-RENDERED stretchable bubble. The gradient body,
     // fixed-height gloss band, inner highlight, hairline border, baked
@@ -605,7 +771,6 @@
     // the old code re-ran gradient + live shadow CoreGraphics on EVERY
     // frame of every bubble, which was the biggest scrolling cost on
     // iPhone 3GS.
-    BOOL flatUI = [iOS6Theme isFlatUI];
     // iOS 7+: never build/blit the iOS 6 glossy template (gradient + gloss
     // + baked shadow). Flat design uses the vector path below.
     UIImage *tmpl = nil;
