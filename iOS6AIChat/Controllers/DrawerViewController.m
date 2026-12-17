@@ -41,6 +41,101 @@
 
 NSString *const DrawerViewControllerToggleNotification = @"DrawerViewControllerToggle";
 
+#pragma mark - v261217 Classic 2011 drawer palette / backdrop
+
+// 皮革抽屉配色固定（不随深浅模式反色）：2011 概念稿里菜单始终是深色皮革 +
+// 象牙纸索引卡；返回的 UIColor 需在 CALayer/CGColor 上跨 runloop 存活，
+// 因此 static retain。
+static UIColor *DrawerInkColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.235f green:0.200f blue:0.153f alpha:1.0f]; // #3C3327
+    return c;
+}
+static UIColor *DrawerSubInkColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.478f green:0.420f blue:0.322f alpha:1.0f]; // #7A6B52
+    return c;
+}
+static UIColor *DrawerBrassColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.702f green:0.608f blue:0.463f alpha:1.0f]; // #B39B76
+    return c;
+}
+static UIColor *DrawerCardBorderColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.722f green:0.651f blue:0.510f alpha:1.0f]; // #B8A682
+    return c;
+}
+static UIColor *DrawerPaperColorA(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.984f green:0.965f blue:0.914f alpha:1.0f]; // #FBF6E9
+    return c;
+}
+static UIColor *DrawerPaperColorB(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.965f green:0.933f blue:0.863f alpha:1.0f]; // #F6EEDC
+    return c;
+}
+static UIColor *DrawerPaperCurrentColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:1.0f green:0.996f blue:0.973f alpha:1.0f]; // #FFFFF8
+    return c;
+}
+static UIColor *DrawerBlueEdgeColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.247f green:0.561f blue:0.878f alpha:1.0f]; // #3F8FE0
+    return c;
+}
+
+// 2011 皮革抽屉背景：竖向深棕渐变 + 细纹 + 虚线缝线内框。
+// 只在菜单展开/旋转时绘制一次，不参与滚动，3GS/iPod touch 4 可接受。
+@interface DrawerLeatherBackgroundView : UIView
+@end
+
+@implementation DrawerLeatherBackgroundView
+
+- (BOOL)opaque { return YES; }
+
+- (void)drawRect:(CGRect)rect
+{
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGRect b = self.bounds;
+    [iOS6Theme drawLinearGradientInRect:b
+                                context:ctx
+                               topColor:[iOS6Theme colorWithHex:@"#3D2C20"]
+                            bottomColor:[iOS6Theme colorWithHex:@"#1C120C"]];
+    // 细竖纹（皮革/木纹感，低对比度）
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.0f alpha:0.06f].CGColor);
+    CGContextSetLineWidth(ctx, 1.0f);
+    for (CGFloat x = 6.0f; x < b.size.width; x += 9.0f) {
+        CGContextMoveToPoint(ctx, x, 0.0f);
+        CGContextAddLineToPoint(ctx, x, b.size.height);
+    }
+    CGContextStrokePath(ctx);
+
+    // 虚线缝线内框
+    CGRect sr = CGRectInset(b, 5.0f, 5.0f);
+    if (sr.size.width > 12.0f && sr.size.height > 12.0f) {
+        UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:sr cornerRadius:8.0f];
+        CGFloat dash[2] = { 4.0f, 3.0f };
+        [p setLineDash:dash count:2 phase:0.0f];
+        [[UIColor colorWithWhite:1.0f alpha:0.15f] setStroke];
+        [p setLineWidth:1.0f];
+        [p stroke];
+    }
+}
+
+@end
+
 // v261206-BIG(笔记13.22(3)③): 全局"当前页"标识（菜单高亮与页面共用同一来源）。
 // 0=聊天, 1=模型管理, 2=角色管理, 3=日志, 4=设置；5=导出(动作,不算页)。
 NSString *const DrawerCurrentPageDidChangeNotification = @"DrawerCurrentPageDidChange";
@@ -100,8 +195,9 @@ static NSInteger const kMaxRecent = 6;
                                      UIActionSheetDelegate, UIAlertViewDelegate> {
     UINavigationController *_mainNav;
 
-    // Full-screen sheet (slides from above the screen).
+    // 2011 概念稿：左侧皮革抽屉（iPhone 帘子式覆盖；iPad 常驻侧栏）。
     UIView      *_sheetView;
+    UIView      *_sheetBgView;
     // v261025-11 (#12): the hand-rolled leather bar (UIImageView + custom
     // glass buttons + embossed title label) replaced with a NATIVE iOS 6
     // UINavigationBar — system-drawn gradient/bevel in both themes, native
@@ -208,6 +304,7 @@ static NSInteger const kMaxRecent = 6;
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [_pendingPushVC release];
     [_mainNav release];
+    [_sheetBgView release];
     [_sheetView release];
     [_navBar release];   // v261025-11: replaces sheetBar/doneButton/newChatButton/sheetTitle
     [_searchField release];
@@ -247,25 +344,70 @@ static NSInteger const kMaxRecent = 6;
     }
 }
 
-// v261201-3: iPad 横屏时菜单 sheet 限宽靠左（QQ2010 iPad 风格：左侧列表 +
-// 右侧内容），不再粗暴拉伸到全屏宽。iPhone / iPad 竖屏沿用全宽下拉。
-// 用 bounds 宽高比判断横屏，避免 statusBarOrientation 在旋转回调里的时序问题。
-// v261205-REVEAL（笔记13.1/12.5）：菜单=底层厚板（地基，常驻左侧），
-// 界面=上层薄板（可平移）。打开菜单=把薄板右移露出厚板，不是把厚板下拉盖住内容。
-// iPhone 留 60pt peek 给右侧薄板（可点击返回）；iPad 横屏沿用限宽分栏。
-- (CGFloat)_sheetWidthForBounds:(CGRect)bounds
+// v261217 Classic 2011：iPhone = 帘子式覆盖抽屉（菜单层滑出/滑回，主界面
+// 不动）；iPad = 常驻侧栏（横屏 280pt / 竖屏 244pt）。
+- (BOOL)_isPadPersistentSidebar
 {
-    BOOL landscape = bounds.size.width > bounds.size.height;
-    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad && landscape) {
-        return MIN(bounds.size.width, 420.0f);
-    }
-    return bounds.size.width - 60.0f;
+    return UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad;
 }
 
-// 主内容薄板右移后的 x 原点：菜单宽 - 12pt 重叠（压住厚板，非并排两扇门）。
-- (CGFloat)_revealXForBounds:(CGRect)bounds
+- (BOOL)_usesClassicDrawerStyle
 {
-    return [self _sheetWidthForBounds:bounds] - 12.0f;
+    // 2011 皮革+纸卡样式只用于 iOS5/6 拟物分支；iOS7+ 保持系统扁平。
+    return !IsIOS7OrLater();
+}
+
+- (CGFloat)_sheetWidthForBounds:(CGRect)bounds
+{
+    if ([self _isPadPersistentSidebar]) {
+        BOOL landscape = bounds.size.width > bounds.size.height;
+        CGFloat w = landscape ? 280.0f : 244.0f;
+        CGFloat cap = floorf(bounds.size.width * 0.42f);
+        if (cap > 0.0f && w > cap) w = cap;
+        return w;
+    }
+    CGFloat w = 252.0f;
+    if (w > bounds.size.width - 68.0f) w = bounds.size.width - 68.0f;
+    if (w < 180.0f) w = MAX(180.0f, bounds.size.width - 40.0f);
+    return w;
+}
+
+- (void)_updateSheetShadowPath
+{
+    if (!_sheetView) return;
+    if (!IsIOS7OrLater()) {
+        _sheetView.layer.shadowColor = [UIColor blackColor].CGColor;
+        _sheetView.layer.shadowOpacity = 0.55f;
+        _sheetView.layer.shadowRadius = 8.0f;
+        _sheetView.layer.shadowOffset = CGSizeMake(3.0f, 0.0f);
+        CGPathRef p = CGPathCreateWithRect(_sheetView.bounds, NULL);
+        _sheetView.layer.shadowPath = p;
+        if (p) CGPathRelease(p);
+    } else {
+        _sheetView.layer.shadowOpacity = 0.0f;
+        _sheetView.layer.shadowPath = NULL;
+    }
+}
+
+// 布局主界面与菜单的最终 frame（iPhone 帘子式 / iPad 常驻侧栏统一入口）。
+- (void)_layoutMainAndSheet
+{
+    if (!_sheetView) return;
+    CGRect vb = self.view.bounds;
+    CGFloat W = [self _sheetWidthForBounds:vb];
+    CGFloat H = vb.size.height;
+    BOOL pad = [self _isPadPersistentSidebar];
+    if (pad) {
+        _sheetView.hidden = NO;
+        _sheetView.frame = CGRectMake(0.0f, 0.0f, W, H);
+        _mainNav.view.frame = CGRectMake(W, 0.0f, MAX(1.0f, vb.size.width - W), H);
+    } else {
+        _sheetView.frame = CGRectMake(_open ? 0.0f : -W, 0.0f, W, H);
+        _sheetView.hidden = !_open;
+        _mainNav.view.frame = vb;
+    }
+    [self _updateSheetShadowPath];
+    [self _layoutPeekAndMask];
 }
 
 // v261201-1: iOS 5/6 方向授权（iOS 7+ 由 AppDelegate 的
@@ -281,25 +423,16 @@ static NSInteger const kMaxRecent = 6;
 - (void)didRotateFromInterfaceOrientation:(UIInterfaceOrientation)fromInterfaceOrientation
 {
     [super didRotateFromInterfaceOrientation:fromInterfaceOrientation];
-    // v261201-7: iPad 旋转后完整重排 sheet —— 宽度收回限宽、高度/关闭态原点
-    // 按新 bounds 重算、shadowPath 重建（否则限宽栏的阴影错位/残影）。
-    if (_sheetView) {
-        CGRect vb = self.view.bounds;
-        CGFloat W = [self _sheetWidthForBounds:vb];
-        CGFloat H = vb.size.height;
-        // v261205-REVEAL: 厚板常驻左侧；薄板按开关态决定 x。
-        _sheetView.frame = CGRectMake(0, 0, W, H);
-        CGFloat mx = _open ? [self _revealXForBounds:vb] : 0.0f;
-        _mainNav.view.frame = CGRectMake(mx, 0, vb.size.width, H);
-        if (!IsIOS7OrLater()) {
-            CGPathRef mainShadow = CGPathCreateWithRect(
-                CGRectMake(-2.0f, 0.0f, vb.size.width + 4.0f, H), NULL);
-            _mainNav.view.layer.shadowPath = mainShadow;
-            CGPathRelease(mainShadow);
-        }
-        // v261206-BIG: 旋转后重排把手/遮罩（peek 与点外部关闭跟随新 bounds）。
-        [self _layoutPeekAndMask];
-        [self bringPeekToFront];
+    if (!_sheetView) return;
+    [self _layoutMainAndSheet];
+    if ([self _isPadPersistentSidebar]) {
+        // iPad 常驻侧栏宽度变化（横 280 / 竖 244）→ 主界面可用宽度变了，
+        // 通知 ChatVC 重新计算行高/输入栏（异步等布局稳定后再发）。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:UIApplicationDidChangeStatusBarOrientationNotification
+                              object:nil];
+        });
     }
 }
 
@@ -313,13 +446,23 @@ static NSInteger const kMaxRecent = 6;
     CGFloat H = self.view.bounds.size.height;
     if (H < 200) H = [[UIScreen mainScreen] bounds].size.height;  // bounds-zero guard
 
-    _sheetView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, H)];
-    // v261201-7: 移除 FlexibleWidth —— 它会把 iPad 横屏限宽（420pt）在旋转
-    // layout 时又拉回屏幕全宽。宽度完全由 _sheetWidthForBounds + didRotate 控制；
+    BOOL padPersistent = [self _isPadPersistentSidebar];
+    BOOL classicDrawer = [self _usesClassicDrawerStyle];
+    _sheetView = [[UIView alloc] initWithFrame:CGRectMake(padPersistent ? 0.0f : -W, 0, W, H)];
+    // v261201-7: 移除 FlexibleWidth —— 宽度完全由 _sheetWidthForBounds + didRotate 控制；
     // 高度仍弹性，跟随横竖屏高度变化。
     _sheetView.autoresizingMask = UIViewAutoresizingFlexibleHeight;
-    _sheetView.backgroundColor = [iOS6Theme pinstripeBackground];
-    // v261205-REVEAL: 厚板不投影（投影由上层薄板右缘产生）。厚板常驻可见。
+    _sheetView.backgroundColor = classicDrawer
+        ? [iOS6Theme colorWithHex:@"#2B1D14"]
+        : [iOS6Theme pinstripeBackground];
+    _sheetView.clipsToBounds = NO;
+    if (classicDrawer) {
+        _sheetBgView = [[DrawerLeatherBackgroundView alloc] initWithFrame:_sheetView.bounds];
+        _sheetBgView.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
+                                         UIViewAutoresizingFlexibleHeight);
+        _sheetBgView.userInteractionEnabled = NO;
+        [_sheetView addSubview:_sheetBgView];
+    }
     [self.view addSubview:_sheetView];
 
     // --- v261025-11 (#12): NATIVE iOS 6 UINavigationBar --------------------
@@ -344,12 +487,14 @@ static NSInteger const kMaxRecent = 6;
     // v261206-BIG(笔记13.22): 去掉中间"菜单"标题——聊天页左上已有"菜单"
     // 按钮，两处并存重复。标题留空，保留 Done / +新对话 两个操作按钮。
     UINavigationItem *item = [[[UINavigationItem alloc]
-        initWithTitle:nil] autorelease];
-    // Left: native Done bar button (system-drawn, classic iOS 6 blue).
-    item.leftBarButtonItem = [[[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                             target:self
-                             action:@selector(_doneTapped)] autorelease];
+        initWithTitle:(padPersistent ? NSLocalizedString(@"AI Chat", nil) : nil)] autorelease];
+    // Left: native Done bar button (iPhone 帘子式关闭用；iPad 常驻侧栏不需要)。
+    if (!padPersistent) {
+        item.leftBarButtonItem = [[[UIBarButtonItem alloc]
+            initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                 target:self
+                                 action:@selector(_doneTapped)] autorelease];
+    }
     // Right: bordered bar button (native style, not custom-drawn).
     item.rightBarButtonItem = [[[UIBarButtonItem alloc]
         initWithTitle:NSLocalizedString(@"+ 新对话", nil)
@@ -411,51 +556,48 @@ static NSInteger const kMaxRecent = 6;
                                                  name:@"iOS6ThemeDidChangeNotification"
                                                object:nil];
 
-    // --- Interface thin plate (上层薄板，默认盖满，可右移露出厚板) ------
-    // v261205-REVEAL: 主内容后加=视觉在上层。默认 origin.x=0 盖住菜单；
-    // 打开时右移到 revealX → 露出左侧厚板。菜单内容逻辑完全不动。
+    // --- Main interface -------------------------------------------------
+    // 2011 概念稿：iPhone 上主界面保持静止，只有菜单层滑出/滑回；
+    // iPad 上侧栏常驻，主界面固定在侧栏右侧。
     [self addChildViewController:_mainNav];
-    _mainNav.view.frame = self.view.bounds;
+    CGRect vb = self.view.bounds;
+    if (padPersistent) {
+        _mainNav.view.frame = CGRectMake(W, 0.0f, MAX(1.0f, vb.size.width - W), vb.size.height);
+    } else {
+        _mainNav.view.frame = vb;
+    }
     _mainNav.view.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
                                       UIViewAutoresizingFlexibleHeight);
-    if (!IsIOS7OrLater()) {
-        // 薄板左缘投影到厚板上（"压住感"），静态 shadowPath 只算一次，3GS 安全。
-        _mainNav.view.layer.shadowColor = [UIColor blackColor].CGColor;
-        _mainNav.view.layer.shadowOpacity = 0.45f;
-        _mainNav.view.layer.shadowRadius = 6.0f;
-        _mainNav.view.layer.shadowOffset = CGSizeMake(-3.0f, 0.0f);
-        CGRect mb = self.view.bounds;
-        CGPathRef mainShadow = CGPathCreateWithRect(
-            CGRectMake(-2.0f, 0.0f, mb.size.width + 4.0f, mb.size.height), NULL);
-        _mainNav.view.layer.shadowPath = mainShadow;
-        CGPathRelease(mainShadow);
-    }
     [self.view addSubview:_mainNav.view];
     [_mainNav didMoveToParentViewController:self];
 
-    // v261206-BIG: 展开态透明遮罩 —— 盖在薄板上，点它关闭菜单（点外部关闭）。
-    // 放最上层、默认 hidden。frame 在 open/rotate 时按 revealX 更新。
-    _outsideMask = [[UIControl alloc] initWithFrame:CGRectZero];
-    _outsideMask.backgroundColor = [UIColor clearColor];
+    // 遮罩（iPhone 帘子式）：位于主界面之上、菜单之下，点它关闭菜单。
+    _outsideMask = [[UIControl alloc] initWithFrame:vb];
+    _outsideMask.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.46f];
+    _outsideMask.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
+                                     UIViewAutoresizingFlexibleHeight);
     [_outsideMask addTarget:self
                      action:@selector(_doneTapped)
            forControlEvents:UIControlEventTouchUpInside];
     _outsideMask.hidden = YES;
     [self.view addSubview:_outsideMask];
 
-    // v261206-BIG: 折叠态 peek 把手 —— 仅 iPad。屏幕左缘一条有厚度的金属
-    // 竖条（渐变+高光+凹槽），点它展开菜单。iPhone 不加（空间宝贵）。
-    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
-        _peekHandle = [[UIButton alloc] initWithFrame:CGRectZero];
-        [_peekHandle addTarget:self
-                        action:@selector(_peekTapped)
-              forControlEvents:UIControlEventTouchUpInside];
-        _peekHandle.adjustsImageWhenHighlighted = NO;
-        [self.view addSubview:_peekHandle];
-    }
-    [self bringPeekToFront];
+    // 菜单层必须盖在主界面/遮罩之上（帘子式覆盖）。
+    [self.view bringSubviewToFront:_outsideMask];
+    [self.view bringSubviewToFront:_sheetView];
 
+    _open = padPersistent;   // iPad 常驻侧栏始终处于展开态
     [self _styleSheet];
+    [self _layoutMainAndSheet];
+    if (padPersistent) {
+        // 首帧主界面宽度与 ChatVC 创建时不同（侧栏占位），布局稳定后
+        // 通知 ChatVC 重算行高/空态/输入栏。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:UIApplicationDidChangeStatusBarOrientationNotification
+                              object:nil];
+        });
+    }
 }
 
 // v261206-BIG: 把手始终是屏幕最左缘的可点入口，确保在最上层。
@@ -510,29 +652,14 @@ static NSInteger const kMaxRecent = 6;
     return img;
 }
 
-// v261206-BIG: 按当前 bounds 刷新把手/遮罩 frame。
+// v261217: 帘子式覆盖 / iPad 常驻侧栏 —— 不再使用左缘 peek 把手。
 - (void)_layoutPeekAndMask
 {
     CGRect vb = self.view.bounds;
-    CGFloat H = vb.size.height;
-    if (_peekHandle) {
-        CGFloat handleW = 14.0f;
-        // 折叠态竖条贴屏幕左缘；从导航栏下方(y=64)起，避免盖住左上"菜单"按钮。
-        _peekHandle.frame = CGRectMake(0, 64.0f, handleW, H - 64.0f);
-        UIImage *himg = [self _peekHandleImageOfSize:CGSizeMake(handleW, 220.0f)];
-        if (himg) {
-            // 可拉伸：取中间 1pt 宽做拉伸模板，高度整段拉伸。
-            UIImage *stretch = [himg stretchableImageWithLeftCapWidth:0
-                                                         topCapHeight:100];
-            [_peekHandle setBackgroundImage:stretch forState:UIControlStateNormal];
-        }
-        _peekHandle.hidden = _open;
-    }
+    if (_peekHandle) _peekHandle.hidden = YES;
     if (_outsideMask) {
-        // 遮罩覆盖薄板露出部分（revealX 到屏幕右缘）。
-        CGFloat rx = [self _revealXForBounds:vb];
-        _outsideMask.frame = CGRectMake(rx, 0, vb.size.width - rx, H);
-        _outsideMask.hidden = !_open;
+        _outsideMask.frame = vb;
+        _outsideMask.hidden = [self _isPadPersistentSidebar] ? YES : !_open;
     }
 }
 
@@ -551,30 +678,35 @@ static NSInteger const kMaxRecent = 6;
     // v261025-31: iOS 7 — sheet background is solid white/dark (not the
     // iOS 6 blue-gray). The translucent navbar shows this through → clean
     // flat appearance, no blue status bar.
-    // v261025-31: iOS 7 — sheet background is solid white/dark.
-    if ([iOS6Theme isDarkMode]) {
-        _sheetView.backgroundColor = IsIOS7OrLater()
-            ? [UIColor colorWithRed:0.11f green:0.11f blue:0.11f alpha:1.0f]
-            : [iOS6Theme navbarBottomColor];
+    BOOL classic = [self _usesClassicDrawerStyle];
+    if (_sheetBgView) _sheetBgView.hidden = !classic;
+    if (classic) {
+        // 2011 概念稿：皮革抽屉背景（DrawerLeatherBackgroundView 负责绘制），
+        // 不随 App 深浅模式变化。
+        _sheetView.backgroundColor = [iOS6Theme colorWithHex:@"#2B1D14"];
+        _navBar.barStyle = UIBarStyleBlack;
+        _menuTable.backgroundColor = [UIColor clearColor];
+        _menuTable.backgroundView = nil;
     } else {
-        _sheetView.backgroundColor = IsIOS7OrLater()
-            ? [UIColor whiteColor]
-            : [iOS6Theme navbarBottomColor];
+        if ([iOS6Theme isDarkMode]) {
+            _sheetView.backgroundColor = IsIOS7OrLater()
+                ? [UIColor colorWithRed:0.11f green:0.11f blue:0.11f alpha:1.0f]
+                : [iOS6Theme navbarBottomColor];
+        } else {
+            _sheetView.backgroundColor = IsIOS7OrLater()
+                ? [UIColor whiteColor]
+                : [iOS6Theme navbarBottomColor];
+        }
+        _navBar.barStyle = [iOS6Theme isDarkMode] ? UIBarStyleBlack : UIBarStyleDefault;
+        if (!IsIOS7OrLater()) {
+            UIColor *alu = [iOS6Theme brushedAluminumPatternColor];
+            if (alu) _menuTable.backgroundColor = alu;
+            else _menuTable.backgroundColor = [iOS6Theme pinstripeBackground];
+        } else {
+            _menuTable.backgroundColor = [iOS6Theme pinstripeBackground];
+        }
     }
-    // v261025-32: barStyle on BOTH iOS versions — iOS 6 gets the
-    // skeuomorphic gradient; iOS 7 gets flat translucent (BarStyleBlack
-    // = dark translucent, BarStyleDefault = light translucent).
-    _navBar.barStyle = [iOS6Theme isDarkMode] ? UIBarStyleBlack : UIBarStyleDefault;
-    // v261206-MAT: 菜单板改拉丝铝（笔记13.20 材质三层之金属外壳）。
-    // 只在 iOS 6 拟物分支生效；iOS 7+ 保持系统扁平底色。
-    if (!IsIOS7OrLater()) {
-        UIColor *alu = [iOS6Theme brushedAluminumPatternColor];
-        if (alu) _menuTable.backgroundColor = alu;
-        else _menuTable.backgroundColor = [iOS6Theme pinstripeBackground];
-    } else {
-        _menuTable.backgroundColor = [iOS6Theme pinstripeBackground];
-    }
-    _menuTable.separatorColor = [iOS6Theme hairlineColor];
+    _menuTable.separatorColor = classic ? [UIColor clearColor] : [iOS6Theme hairlineColor];
     _menuTable.separatorStyle = IsIOS7OrLater()
         ? UITableViewCellSeparatorStyleSingleLine
         : UITableViewCellSeparatorStyleNone;
@@ -595,17 +727,15 @@ static NSInteger const kMaxRecent = 6;
     }
     // v261025-5: _stripSlot removed (chips strip gone).
 
-    _searchField.textColor = [iOS6Theme textColor];
+    _searchField.textColor = classic ? [UIColor colorWithRed:0.96f green:0.92f blue:0.85f alpha:1.0f]
+                                     : [iOS6Theme textColor];
     _searchField.placeholder = NSLocalizedString(@"搜索对话…", nil);
+    if (classic && [_searchField respondsToSelector:@selector(setKeyboardAppearance:)]) {
+        [_searchField setKeyboardAppearance:UIKeyboardAppearanceAlert];
+    }
 
     // Menu icons tinted with the saturated selected-blue.
-    // v261025-5: removed the clock icon (历史记录 menu row is gone —
-    // search + recent-conv list covers that use case). Re-added a
-    // dedicated "recent" icon (clock — now used as the section header
-    // icon for kMenuSectionRecent, NOT as a row icon) so the icon array
-    // stays 1-indexed with the manage-section rows.
-    // v261025-6: added IconTypeExport at flat 5 (导出对话).
-    UIColor *iconColor = [iOS6Theme tabBarSelectedTintColor];
+    UIColor *iconColor = classic ? DrawerInkColor() : [iOS6Theme tabBarSelectedTintColor];
     // Flat icon order matches the new flat title index (see
     // _titleForFlatIndex: 0=新对话, 1=模型管理, 2=角色管理, 3=日志, 4=设置, 5=导出).
     NSArray *types = [NSArray arrayWithObjects:
@@ -638,9 +768,12 @@ static NSInteger const kMaxRecent = 6;
 - (void)_themeChanged
 {
     [self _styleSheet];
-    if (_open) {
-        [[UIApplication sharedApplication] setStatusBarStyle:[iOS6Theme statusBarStyleForTheme]
-                                                    animated:NO];
+    [self _layoutMainAndSheet];
+    if (_open && ![self _isPadPersistentSidebar]) {
+        UIStatusBarStyle menuStyle = [self _usesClassicDrawerStyle]
+            ? (IsIOS7OrLater() ? (UIStatusBarStyle)1 : UIStatusBarStyleBlackOpaque)
+            : [iOS6Theme statusBarStyleForTheme];
+        [[UIApplication sharedApplication] setStatusBarStyle:menuStyle animated:NO];
     }
 }
 
@@ -653,6 +786,7 @@ static NSInteger const kMaxRecent = 6;
 
 - (void)toggleSidebar
 {
+    if ([self _isPadPersistentSidebar]) return;   // 常驻侧栏无需开关
     if (_open) {
         [self closeSidebarAnimated:YES];
     } else {
@@ -664,6 +798,7 @@ static NSInteger const kMaxRecent = 6;
 // 呼出菜单切页。当前页已在 didSelect 标记，这里只负责展开抽屉。
 - (void)_functionalPageMenuTapped
 {
+    if ([self _isPadPersistentSidebar]) return;
     if (_open) {
         [self closeSidebarAnimated:YES];
     } else {
@@ -706,72 +841,64 @@ static NSInteger const kMaxRecent = 6;
 
 - (void)openSidebar
 {
+    if ([self _isPadPersistentSidebar]) return;   // 常驻侧栏一直展开
     if (_open) return;
     _open = YES;
-    // v261206-BIG2(笔记13.25(5)b): 展开时藏掉聊天页左上"菜单"按钮（右移后
-    // 露到右上、与抽屉按钮重复），关闭时还原。
-    [self _hideChatMenuButtonForOpen];
-    // v261205-REVEAL: 厚板常驻可见，不再切 hidden；改为右移上层薄板。
-    // v261025-5: refresh the recent-conv snapshot every open + reload the
-    // table so the new snapshot shows up in section kMenuSectionRecent.
     [self _rebuildRecentList];
     [_menuTable reloadData];
     _savedStatusBarStyle = [UIApplication sharedApplication].statusBarStyle;
-    [[UIApplication sharedApplication] setStatusBarStyle:[iOS6Theme statusBarStyleForTheme]
-                                                animated:NO];
-    // (CI fix: the 4-arg animateWithDuration:delay:options:animations:
-    // variant does NOT exist — completion: is mandatory.)
-    // v261206-BIG: 展开态——把手隐藏、遮罩显示可点关闭。
-    [self _layoutPeekAndMask];
-    [self bringPeekToFront];
+    UIStatusBarStyle menuStyle = [self _usesClassicDrawerStyle]
+        ? (IsIOS7OrLater() ? (UIStatusBarStyle)1 : UIStatusBarStyleBlackOpaque)
+        : [iOS6Theme statusBarStyleForTheme];
+    [[UIApplication sharedApplication] setStatusBarStyle:menuStyle animated:NO];
+    CGRect vb = self.view.bounds;
+    CGFloat W = [self _sheetWidthForBounds:vb];
+    _sheetView.hidden = NO;
+    _sheetView.frame = CGRectMake(-W, 0.0f, W, vb.size.height);
+    if (_outsideMask) _outsideMask.hidden = NO;
     [UIView animateWithDuration:kSheetAnimDuration
                           delay:0.0f
                         options:(UIViewAnimationOptionCurveEaseInOut |
                                  UIViewAnimationOptionBeginFromCurrentState)
                      animations:^{
-        // 薄板右移到 revealX → 露出左侧厚板，右侧留 peek 边。
-        CGFloat rx = [self _revealXForBounds:self.view.bounds];
-        CGRect mb = self.view.bounds;
-        _mainNav.view.frame = CGRectMake(rx, 0, mb.size.width, mb.size.height);
+        // 帘子式：只把菜单层从左侧滑出，主界面原地不动。
+        _sheetView.frame = CGRectMake(0.0f, 0.0f, W, vb.size.height);
     }
                      completion:nil];
 }
 
 - (void)closeSidebarAnimated:(BOOL)animated
 {
+    if ([self _isPadPersistentSidebar]) {
+        // 常驻侧栏不收起（push 等动作的延迟逻辑仍照常生效）。
+        [_searchField resignFirstResponder];
+        return;
+    }
     if (!_open) return;
     _open = NO;
-    // Restore the status bar FIRST so it settles while the sheet slides
-    // up over it.
     [[UIApplication sharedApplication] setStatusBarStyle:_savedStatusBarStyle
                                                 animated:NO];
-    // Drop the keyboard if the search field was focused.
     [_searchField resignFirstResponder];
-    void (^slide)(void) = ^{
-        // v261205-REVEAL: 薄板滑回 x=0 盖住厚板（不是把厚板推上去）。
-        _mainNav.view.frame = self.view.bounds;
-    };
-    void (^finishRestore)(void) = ^{
-        // v261206-BIG: 折叠态恢复——把手显示、遮罩隐藏。
-        [self _layoutPeekAndMask];
-        [self bringPeekToFront];
-        // v261206-BIG2(笔记13.25(5)b): 还原聊天页菜单按钮。
-        [self _restoreChatMenuButtonForClose];
-    };
-    void (^after)(BOOL) = ^(BOOL finished) {
-        // 厚板常驻可见，无需隐藏。
-        finishRestore();
+    CGRect vb = self.view.bounds;
+    CGFloat W = [self _sheetWidthForBounds:vb];
+    void (^finish)(BOOL) = ^(BOOL finished) {
+        (void)finished;
+        _sheetView.hidden = YES;
+        if (_outsideMask) _outsideMask.hidden = YES;
     };
     if (animated) {
         [UIView animateWithDuration:kSheetAnimDuration
                               delay:0.0f
                             options:(UIViewAnimationOptionCurveEaseInOut |
                                      UIViewAnimationOptionBeginFromCurrentState)
-                         animations:slide
-                         completion:after];
+                         animations:^{
+            // 帘子式：菜单层滑回屏幕外，主界面保持原样。
+            _sheetView.frame = CGRectMake(-W, 0.0f, W, vb.size.height);
+        }
+                         completion:finish];
     } else {
-        slide();
-        finishRestore();
+        _sheetView.frame = CGRectMake(-W, 0.0f, W, vb.size.height);
+        finish(YES);
     }
 }
 
@@ -799,6 +926,12 @@ static NSInteger const kMaxRecent = 6;
     // 返回按钮藏了、菜单按钮又没有 → iOS6 无边缘右滑 → 困死在功能页。
     // 用本 Drawer 作 target，发同一个 toggle 通知，与聊天页菜单按钮同源。
     vc.navigationItem.hidesBackButton = YES;
+    if ([self _isPadPersistentSidebar]) {
+        // iPad 常驻侧栏：不需要「菜单」入口，直接 push。
+        vc.navigationItem.leftBarButtonItem = nil;
+        [self _pushNow:vc];
+        return;
+    }
     UIBarButtonItem *menuBtn =
         [[[UIBarButtonItem alloc] initWithTitle:NSLocalizedString(@"菜单", nil)
                                           style:UIBarButtonItemStyleBordered
@@ -1115,6 +1248,45 @@ replacementString:(NSString *)string
         }
         flatIndex += (NSUInteger)indexPath.row;
     }
+
+    // v261217 Classic 2011：纸张索引卡（象牙纸 + 细边 + 圆角；当前页加蓝色
+    // 玻璃左缘，在 cellForRow 中点亮）。
+    if ([self _usesClassicDrawerStyle]) {
+        cell.backgroundView = nil;
+        cell.selectedBackgroundView = nil;
+        cell.backgroundColor = [UIColor clearColor];
+        cell.contentView.backgroundColor = [UIColor clearColor];
+        UIView *oldSep = [cell.contentView viewWithTag:261206];
+        if (oldSep) oldSep.hidden = YES;
+        UIView *card = [cell.contentView viewWithTag:261209];
+        if (!card) {
+            card = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+            card.tag = 261209;
+            card.layer.cornerRadius = 6.0f;
+            card.layer.borderWidth = 1.0f;
+            card.layer.borderColor = [DrawerCardBorderColor() CGColor];
+            card.layer.masksToBounds = YES;
+            card.userInteractionEnabled = NO;
+            [cell.contentView insertSubview:card atIndex:0];
+            UIView *edge = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+            edge.tag = 261210;
+            edge.backgroundColor = DrawerBlueEdgeColor();
+            edge.hidden = YES;
+            [card addSubview:edge];
+        }
+        CGFloat cw = (cell.bounds.size.width > 1.0f) ? cell.bounds.size.width - 12.0f : 240.0f;
+        if (cw < 10.0f) cw = 10.0f;
+        card.frame = CGRectMake(6.0f, 2.0f, cw, kRowH - 4.0f);
+        card.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        card.backgroundColor = (flatIndex % 2 == 0) ? DrawerPaperColorA() : DrawerPaperColorB();
+        UIView *edge = [card viewWithTag:261210];
+        edge.frame = CGRectMake(0.0f, 0.0f, 3.0f, card.bounds.size.height);
+        edge.hidden = YES;
+        UIView *hl = [cell.contentView viewWithTag:261207];
+        if (hl) hl.hidden = YES;
+        return;
+    }
+
     UIColor *rowFill = [iOS6Theme compactRowColorForIndex:flatIndex];
 
     // v261206-BIG: 直接用 cell 底色铺满整行（backgroundView 容器已删除）。
@@ -1195,6 +1367,22 @@ replacementString:(NSString *)string
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
     if (title.length == 0) return nil;
     if (!IsIOS7OrLater()) {
+        if ([self _usesClassicDrawerStyle]) {
+            // Classic 2011：黄铜色小标题直接压在皮革上（没有金属条）。
+            UIView *hv = [[[UIView alloc] initWithFrame:CGRectMake(0, 0,
+                                tableView.bounds.size.width, 22.0f)] autorelease];
+            hv.backgroundColor = [UIColor clearColor];
+            UILabel *lbl = [[[UILabel alloc] initWithFrame:
+                CGRectMake(16.0f, 0.0f, MAX(40.0f, tableView.bounds.size.width - 32.0f), 22.0f)] autorelease];
+            lbl.backgroundColor = [UIColor clearColor];
+            lbl.text = title;
+            lbl.font = [UIFont boldSystemFontOfSize:10.0f];
+            lbl.textColor = DrawerBrassColor();
+            lbl.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.5f];
+            lbl.shadowOffset = CGSizeMake(0, -1);
+            [hv addSubview:lbl];
+            return hv;
+        }
         return [iOS6Theme menuSectionBarViewWithTitle:title
                                                 width:tableView.bounds.size.width];
     }
@@ -1213,6 +1401,7 @@ replacementString:(NSString *)string
 - (UITableViewCell *)tableView:(UITableView *)tableView
           cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
+    BOOL classic = [self _usesClassicDrawerStyle];
     // Search mode → conversation rows (subtitle cell: title + last message).
     if (_searchQuery.length > 0) {
         Conversation *conv = nil;
@@ -1238,10 +1427,11 @@ replacementString:(NSString *)string
         cell.detailTextLabel.opaque = NO;
         cell.textLabel.text = conv.displayTitle ?: @"(无标题)";
         cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
-        cell.textLabel.textColor = [iOS6Theme textColor];
+        cell.textLabel.textColor = classic ? DrawerInkColor() : [iOS6Theme textColor];
+        cell.textLabel.shadowColor = nil;
         cell.detailTextLabel.text = [conv.lastMessage content] ?: @"";
         cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
-        cell.detailTextLabel.textColor = [iOS6Theme secondaryTextColor];
+        cell.detailTextLabel.textColor = classic ? DrawerSubInkColor() : [iOS6Theme secondaryTextColor];
         return cell;
     }
 
@@ -1265,7 +1455,7 @@ replacementString:(NSString *)string
                 NSLocalizedString(@"显示更多…（还有 %d 个对话）", nil),
                 (int)(_recentTotalCount - kMaxRecent)];
             moreCell.textLabel.font = [UIFont boldSystemFontOfSize:15];
-            moreCell.textLabel.textColor = [iOS6Theme tintColor];
+            moreCell.textLabel.textColor = classic ? DrawerInkColor() : [iOS6Theme tintColor];
             moreCell.textLabel.textAlignment = NSTextAlignmentCenter;
             moreCell.imageView.image = nil;
             return moreCell;
@@ -1292,21 +1482,23 @@ replacementString:(NSString *)string
         cell.detailTextLabel.opaque = NO;
         cell.textLabel.text = conv.displayTitle ?: @"(无标题)";
         cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
-        cell.textLabel.textColor = [iOS6Theme textColor];
-        if (!IsIOS7OrLater()) {
+        cell.textLabel.textColor = classic ? DrawerInkColor() : [iOS6Theme textColor];
+        if (!IsIOS7OrLater() && !classic) {
             cell.textLabel.shadowColor = [iOS6Theme isDarkMode]
                 ? [UIColor colorWithWhite:0.0f alpha:0.35f]
                 : [UIColor colorWithWhite:1.0f alpha:0.9f];
             cell.textLabel.shadowOffset = CGSizeMake(0, 1);
+        } else {
+            cell.textLabel.shadowColor = nil;
         }
         cell.detailTextLabel.text = [self _relativeDateString:conv.updatedAt];
         cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
-        cell.detailTextLabel.textColor = [iOS6Theme secondaryTextColor];
+        cell.detailTextLabel.textColor = classic ? DrawerSubInkColor() : [iOS6Theme secondaryTextColor];
         // Clock icon for recent rows — same tinted tone as the menu icons.
-        // Drawn per-call but IconDrawing caches internally so it's cheap.
         cell.imageView.image = [IconDrawing imageForType:IconTypeClock
                                                     size:CGSizeMake(26, 26)
-                                                   color:[iOS6Theme tabBarSelectedTintColor]];
+                                                   color:(classic ? DrawerInkColor()
+                                                                  : [iOS6Theme tabBarSelectedTintColor])];
         return cell;
     }
 
@@ -1323,12 +1515,14 @@ replacementString:(NSString *)string
     // v261025-7: explicit CLEAR label background (dark-mode white plate fix).
     cell.textLabel.backgroundColor = [UIColor clearColor];
     cell.textLabel.opaque = NO;
-    cell.textLabel.textColor = [iOS6Theme textColor];
-    if (!IsIOS7OrLater()) {
+    cell.textLabel.textColor = classic ? DrawerInkColor() : [iOS6Theme textColor];
+    if (!IsIOS7OrLater() && !classic) {
         cell.textLabel.shadowColor = [iOS6Theme isDarkMode]
             ? [UIColor colorWithWhite:0.0f alpha:0.35f]
             : [UIColor colorWithWhite:1.0f alpha:0.9f];
         cell.textLabel.shadowOffset = CGSizeMake(0, 1);
+    } else {
+        cell.textLabel.shadowColor = nil;
     }
 
     // v261025-5: flat index — chat section row 0 → flat 0 (新对话);
@@ -1348,6 +1542,26 @@ replacementString:(NSString *)string
     // flat 5=导出是动作不是页，不高亮。
     NSInteger curPage = [[self class] currentPage];
     BOOL isCurrent = (flat >= 0 && flat <= 4 && flat == curPage);
+    if (classic) {
+        // Classic 2011：整卡蓝色高亮改为「纸卡提亮 + 左侧蓝玻璃竖边」，
+        // 不整块涂蓝，避免和图标文字冲突。
+        UIView *card = [cell.contentView viewWithTag:261209];
+        if (card) {
+            card.backgroundColor = isCurrent ? DrawerPaperCurrentColor()
+                : ((indexPath.row % 2 == 0) ? DrawerPaperColorA() : DrawerPaperColorB());
+            UIView *edge = [card viewWithTag:261210];
+            edge.hidden = !isCurrent;
+        }
+        cell.textLabel.textColor = isCurrent ? [UIColor colorWithRed:0.14f green:0.11f blue:0.07f alpha:1.0f]
+                                             : DrawerInkColor();
+        cell.textLabel.shadowColor = nil;
+        if (flat >= 0 && flat < (NSInteger)[_menuIcons count]) {
+            cell.imageView.image = [_menuIcons objectAtIndex:flat];
+        }
+        UIView *hlOld = [cell.contentView viewWithTag:261207];
+        if (hlOld) hlOld.hidden = YES;
+        return cell;
+    }
     // 高亮底色（持久 view，tag 复用，避免叠加）
     UIView *hl = [cell.contentView viewWithTag:261207];
     if (isCurrent) {

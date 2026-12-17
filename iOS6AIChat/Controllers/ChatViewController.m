@@ -512,6 +512,12 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 
 - (void)_installDrawerButton
 {
+    // v261217: iPad 使用常驻侧栏（横屏 280pt / 竖屏 244pt），菜单始终可见，
+    // 不再需要左上角「菜单」按钮。iPhone 保留帘子式覆盖抽屉入口。
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+        self.navigationItem.leftBarButtonItem = nil;
+        return;
+    }
     // v261025-11 (#12): the hand-drawn hamburger icon looked off (user
     // report "菜单按钮的图标太奇怪"). A plain TEXT bar button is the most
     // native iOS 6 idiom — pre-iOS-7 Apple apps used titled bordered
