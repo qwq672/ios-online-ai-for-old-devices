@@ -247,9 +247,14 @@ static NSDateFormatter *gTimeFormatter = nil;
             return NO;
         }
     }
-    // gestureRecognizerShouldBegin: 是 iOS 6+ 的 UIView 方法，iOS 5 上
-    // super 可能未实现，避免 unrecognized selector。
-    if ([super respondsToSelector:@selector(gestureRecognizerShouldBegin:)]) {
+    // v261217-FIX(iOS5): gestureRecognizerShouldBegin: 是 iOS 6+ 的 UIView 方法。
+    // 注意不能用 [super respondsToSelector:] —— NSObject 的 respondsToSelector:
+    // 查的是 self 实际类，子类自己实现了该方法会返回 YES，接着 [super ...]
+    // 在 iOS5 上找不到父类实现 → unrecognized selector 崩。改为查父类
+    // (UIScrollView) 的实例方法表。
+    SEL sel = @selector(gestureRecognizerShouldBegin:);
+    Class superCls = [self superclass];
+    if (superCls && [superCls instancesRespondToSelector:sel]) {
         return [super gestureRecognizerShouldBegin:gestureRecognizer];
     }
     return YES;
