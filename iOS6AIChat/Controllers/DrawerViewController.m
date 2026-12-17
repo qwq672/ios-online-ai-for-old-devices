@@ -176,7 +176,8 @@ enum {
 
 enum {
     kMenuRowNewChat = 0,
-    kMenuRowChatCount = 1,
+    kMenuRowHistory = 1,     // v261217: 历史记录（木架索引卡页）
+    kMenuRowChatCount = 2,
 
     kMenuRowModels = 0,
     kMenuRowCharacters = 1,
@@ -740,11 +741,12 @@ static NSInteger const kMaxRecent = 6;
     // _titleForFlatIndex: 0=新对话, 1=模型管理, 2=角色管理, 3=日志, 4=设置, 5=导出).
     NSArray *types = [NSArray arrayWithObjects:
                       [NSNumber numberWithInt:IconTypeChatBubble],   // 0 新对话
-                      [NSNumber numberWithInt:IconTypeLayers],       // 1 模型管理
-                      [NSNumber numberWithInt:IconTypePerson],       // 2 角色管理
-                      [NSNumber numberWithInt:IconTypeDoc],          // 3 日志
-                      [NSNumber numberWithInt:IconTypeGear],        // 4 设置
-                      [NSNumber numberWithInt:IconTypeExport],      // 5 导出
+                      [NSNumber numberWithInt:IconTypeClock],        // 1 历史记录
+                      [NSNumber numberWithInt:IconTypeLayers],       // 2 模型管理
+                      [NSNumber numberWithInt:IconTypePerson],       // 3 角色管理
+                      [NSNumber numberWithInt:IconTypeDoc],          // 4 日志
+                      [NSNumber numberWithInt:IconTypeGear],         // 5 设置
+                      [NSNumber numberWithInt:IconTypeExport],       // 6 导出
                       nil];
     NSMutableArray *imgs = [NSMutableArray arrayWithCapacity:[types count]];
     for (NSNumber *tn in types) {
@@ -1530,18 +1532,18 @@ replacementString:(NSString *)string
     // row now, no historical "历史记录" row).
     NSInteger flat;
     if (indexPath.section == kMenuSectionChat) {
-        flat = indexPath.row;            // 0 → 新对话
+        flat = indexPath.row;            // 0 新对话, 1 历史记录
     } else {
-        flat = indexPath.row + 1;        // 0 → 模型管理, 1 → 角色管理, …
+        flat = indexPath.row + 2;        // 2 模型管理, 3 角色管理, 4 日志, 5 设置, 6 导出
     }
     cell.textLabel.text = [self _titleForFlatIndex:flat];
     cell.textLabel.font = [UIFont boldSystemFontOfSize:16];
 
     // v261206-BIG(笔记13.22(2)(3)): 当前页高亮 + 图标反白。
     // 高亮=当前在哪一页（不是"刚点了什么"），与全局 currentPage 共用来源。
-    // flat 5=导出是动作不是页，不高亮。
+    // flat 6=导出是动作不是页，不高亮。
     NSInteger curPage = [[self class] currentPage];
-    BOOL isCurrent = (flat >= 0 && flat <= 4 && flat == curPage);
+    BOOL isCurrent = (flat >= 0 && flat <= 5 && flat == curPage);
     if (classic) {
         // Classic 2011：整卡蓝色高亮改为「纸卡提亮 + 左侧蓝玻璃竖边」，
         // 不整块涂蓝，避免和图标文字冲突。
@@ -1586,9 +1588,9 @@ replacementString:(NSString *)string
     // 普通行图标=蓝色；当前页行图标=反白（用户指出"图标融进背景"）。
     if (flat >= 0 && flat < (NSInteger)[_menuIcons count]) {
         if (isCurrent) {
-            // 与 _styleSheet types 数组同序：0=ChatBubble,1=Layers,2=Person,3=Doc,4=Gear
-            static const IconType kFlatIconTypes[6] = {
-                IconTypeChatBubble, IconTypeLayers, IconTypePerson,
+            // 与 _styleSheet types 数组同序：0=ChatBubble,1=Clock,2=Layers,3=Person,4=Doc,5=Gear,6=Export
+            static const IconType kFlatIconTypes[7] = {
+                IconTypeChatBubble, IconTypeClock, IconTypeLayers, IconTypePerson,
                 IconTypeDoc, IconTypeGear, IconTypeExport
             };
             cell.imageView.image = [IconDrawing imageForType:kFlatIconTypes[flat]
@@ -1614,11 +1616,12 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath
     // 0=新对话, 1=模型管理, 2=角色管理, 3=日志, 4=设置, 5=导出对话
     switch (flat) {
         case 0:  return NSLocalizedString(@"新对话", nil);
-        case 1:  return NSLocalizedString(@"模型管理", nil);
-        case 2:  return NSLocalizedString(@"角色管理", nil);
-        case 3:  return NSLocalizedString(@"日志", nil);
-        case 4:  return NSLocalizedString(@"设置", nil);
-        case 5:  return NSLocalizedString(@"导出对话", nil);
+        case 1:  return NSLocalizedString(@"历史记录", nil);
+        case 2:  return NSLocalizedString(@"模型管理", nil);
+        case 3:  return NSLocalizedString(@"角色管理", nil);
+        case 4:  return NSLocalizedString(@"日志", nil);
+        case 5:  return NSLocalizedString(@"设置", nil);
+        case 6:  return NSLocalizedString(@"导出对话", nil);
         default: return @"";
     }
 }
@@ -1738,37 +1741,42 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath
     if (indexPath.section == kMenuSectionChat) {
         flat = indexPath.row;
     } else {
-        flat = indexPath.row + 1;   // manage rows start at flat 1 now
+        flat = indexPath.row + 2;   // manage rows start at flat 2 now
     }
     [[Logger sharedLogger] info:[NSString stringWithFormat:@"MenuSheet → %@",
                                   [self _titleForFlatIndex:flat]]];
     if (indexPath.section == kMenuSectionChat) {
         if (indexPath.row == kMenuRowNewChat) {
             [self _newChatTapped];
+        } else if (indexPath.row == kMenuRowHistory) {
+            [[self class] setCurrentPage:1];
+            HistoryViewController *hv = [[[HistoryViewController alloc] initWithNibName:nil bundle:nil] autorelease];
+            hv.title = NSLocalizedString(@"历史记录", nil);
+            [self pushViewControllerAfterClose:hv];
         }
     } else {
         // v261206-BIG: 切页时更新全局当前页（菜单高亮同源）。
         switch (indexPath.row) {
             case kMenuRowModels: {
-                [[self class] setCurrentPage:1];
+                [[self class] setCurrentPage:2];
                 ModelManagementViewController *mm = [[[ModelManagementViewController alloc] init] autorelease];
                 [self pushViewControllerAfterClose:mm];
                 break;
             }
             case kMenuRowCharacters: {
-                [[self class] setCurrentPage:2];
+                [[self class] setCurrentPage:3];
                 CharacterManagementViewController *cm = [[[CharacterManagementViewController alloc] init] autorelease];
                 [self pushViewControllerAfterClose:cm];
                 break;
             }
             case kMenuRowLogs: {
-                [[self class] setCurrentPage:3];
+                [[self class] setCurrentPage:4];
                 LogViewController *lv = [[[LogViewController alloc] init] autorelease];
                 [self pushViewControllerAfterClose:lv];
                 break;
             }
             case kMenuRowSettings: {
-                [[self class] setCurrentPage:4];
+                [[self class] setCurrentPage:5];
                 SettingsViewController *settings = [[[SettingsViewController alloc] init] autorelease];
                 settings.title = NSLocalizedString(@"设置", nil);
                 [self pushViewControllerAfterClose:settings];
