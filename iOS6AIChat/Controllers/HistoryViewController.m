@@ -2,15 +2,8 @@
 //  HistoryViewController.m
 //  iOS6AIChat
 //
-//  v261024-15 nav restructure (Plan 2 = iOS "Messages" app style):
-//    This is now the App's HOME. Conversation list with:
-//       - Top-left: Edit (delete-mode toggle)
-//       - Top-right: + (new chat → push ChatViewController)
-//       - Table footer: "⚙️ 管理" button → push ManagementViewController
-//    Tapping a row pushes a fresh ChatViewController and loadConversation.
-//
-//  The old notification-based loadConversation path is no longer used
-//  (Plan 2 rootVC is now the history list, not a fresh chat).
+//  v261217: 2011 概念稿 —— 历史记录 = 木架 + 象牙纸索引卡。
+//  保留原有数据逻辑：搜索过滤、滑动/编辑删除、新建对话、管理入口。
 //
 
 #import "HistoryViewController.h"
@@ -23,8 +16,93 @@
 
 static NSString *const kCellReuseID = @"HistoryCell";
 
+#pragma mark - Classic shelf palette
+
+static UIColor *HistoryInkColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.227f green:0.200f blue:0.157f alpha:1.0f]; // #3A3328
+    return c;
+}
+static UIColor *HistorySubInkColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.420f green:0.384f blue:0.322f alpha:1.0f]; // #6B6252
+    return c;
+}
+static UIColor *HistoryDateColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.580f green:0.533f blue:0.435f alpha:1.0f]; // #94886F
+    return c;
+}
+static UIColor *HistoryCardBorderColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.788f green:0.741f blue:0.627f alpha:1.0f]; // #C9BDA0
+    return c;
+}
+static UIColor *HistoryPaperColorA(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:1.0f green:0.996f blue:0.965f alpha:1.0f]; // #FFFEF6
+    return c;
+}
+static UIColor *HistoryPaperColorB(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.945f green:0.918f blue:0.847f alpha:1.0f]; // #F1EAD8
+    return c;
+}
+static UIColor *HistoryFieldBorderColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.659f green:0.580f blue:0.447f alpha:1.0f]; // #A89472
+    return c;
+}
+static UIColor *HistoryPlankColor(void)
+{
+    static UIColor *c = nil;
+    if (!c) c = [[UIColor alloc] initWithRed:0.353f green:0.235f blue:0.133f alpha:1.0f];
+    return c;
+}
+
+// 木架背景：竖向深木渐变 + 细木纹 + 固定竖板缝。
+@interface HistoryWoodBackgroundView : UIView
+@end
+@implementation HistoryWoodBackgroundView
+- (BOOL)opaque { return YES; }
+- (void)drawRect:(CGRect)rect
+{
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGRect b = self.bounds;
+    [iOS6Theme drawLinearGradientInRect:b
+                                context:ctx
+                               topColor:[iOS6Theme colorWithHex:@"#6B4A2F"]
+                            bottomColor:[iOS6Theme colorWithHex:@"#3C2716"]];
+    // 细木纹
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.0f alpha:0.08f].CGColor);
+    CGContextSetLineWidth(ctx, 1.0f);
+    for (CGFloat x = 4.0f; x < b.size.width; x += 10.0f) {
+        CGContextMoveToPoint(ctx, x, 0.0f);
+        CGContextAddLineToPoint(ctx, x, b.size.height);
+    }
+    CGContextStrokePath(ctx);
+    // 板缝
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.0f alpha:0.22f].CGColor);
+    for (CGFloat x = 42.0f; x < b.size.width; x += 44.0f) {
+        CGContextMoveToPoint(ctx, x, 0.0f);
+        CGContextAddLineToPoint(ctx, x, b.size.height);
+    }
+    CGContextStrokePath(ctx);
+}
+@end
+
 @interface HistoryViewController () {
     NSString *_searchText;
+    UITextField *_searchField;
+    UIView *_woodBg;
 }
 @end
 
@@ -35,71 +113,111 @@ static NSString *const kCellReuseID = @"HistoryCell";
 - (id)initWithNibName:(NSString *)nibNameOrNil bundle:(NSBundle *)nibBundleOrNil
 {
     if (self = [super initWithNibName:nibNameOrNil bundle:nibBundleOrNil]) {
-        self.title = NSLocalizedString(@"AI 聊天", nil);
+        self.title = NSLocalizedString(@"历史记录", nil);
     }
     return self;
+}
+
+- (BOOL)_usesClassicShelfStyle
+{
+    return !IsIOS7OrLater();
 }
 
 - (void)viewDidLoad
 {
     [super viewDidLoad];
-    // v261024-19: STRIPPED @try/@catch — cctools-port armv7 exception
-    // tables are unreliable; nil-guards + early-returns instead.
     [[Logger sharedLogger] info:@"HistoryViewController viewDidLoad"];
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    BOOL classic = [self _usesClassicShelfStyle];
 
-    // Use the full bounds — the nav controller's container view already
-    // sizes the VC's view to fit below the navbar.
     CGRect frame = self.view.bounds;
-    // bounds may be CGRectZero at very first viewDidLoad (the window
-    // hasn't sized the rootVC view yet on iOS 6 in some launch
-    // orderings). Fall back to screen bounds — the table view's
-    // autoresizingMask will re-fit it once the parent sizes us.
     if (frame.size.width < 100 || frame.size.height < 100) {
         frame = [[UIScreen mainScreen] bounds];
     }
-    _tableView = [[UITableView alloc] initWithFrame:frame style:UITableViewStyleGrouped];
+
+    if (classic) {
+        self.view.backgroundColor = [iOS6Theme colorWithHex:@"#3C2716"];
+        _woodBg = [[HistoryWoodBackgroundView alloc] initWithFrame:frame];
+        _woodBg.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
+                                    UIViewAutoresizingFlexibleHeight);
+        _woodBg.userInteractionEnabled = NO;
+        _woodBg.contentMode = UIViewContentModeRedraw;
+        [self.view addSubview:_woodBg];
+    } else {
+        self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    }
+
+    _tableView = [[UITableView alloc] initWithFrame:frame
+                                             style:(classic ? UITableViewStylePlain
+                                                            : UITableViewStyleGrouped)];
     _tableView.dataSource = self;
     _tableView.delegate = self;
     _tableView.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
-                                    UIViewAutoresizingFlexibleHeight);
-    // Make the table view transparent so the parent's pinstripe shows
-    // through between cells (otherwise we get a bright default background
-    // bleeding through and the theme looks broken).
+                                   UIViewAutoresizingFlexibleHeight);
     _tableView.backgroundColor = [UIColor clearColor];
-    _tableView.backgroundView = nil;  // remove iOS 6 default striped pattern
+    _tableView.backgroundView = nil;
     _tableView.opaque = NO;
+    if (classic) {
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+        _tableView.rowHeight = 96.0f;
+    }
     [self.view addSubview:_tableView];
 
-    // Search bar for filtering conversations.
-    UISearchBar *searchBar = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 44)] autorelease];
-    searchBar.placeholder = NSLocalizedString(@"搜索对话", nil);
-    searchBar.delegate = self;
-    // Dark mode search bar styling: on iOS 6 UISearchBar has limited
-    // customization. We set barStyle to UIBarStyleBlack which makes the
-    // search field background dark, and tintColor to the theme accent.
-    if ([iOS6Theme isDarkMode]) {
-        searchBar.barStyle = UIBarStyleBlack;
-        searchBar.tintColor = [iOS6Theme tintColor];
+    if (classic) {
+        // 纸面搜索槽（替代系统 UISearchBar，和木架/索引卡同一套材质）
+        CGFloat w = frame.size.width;
+        if (w < 100.0f) w = 320.0f;
+        UIView *wrap = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 48.0f)] autorelease];
+        wrap.backgroundColor = [UIColor clearColor];
+        _searchField = [[UITextField alloc] initWithFrame:CGRectMake(10, 8, w - 20, 32)];
+        _searchField.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        _searchField.backgroundColor = [UIColor colorWithRed:0.965f green:0.941f blue:0.894f alpha:1.0f];
+        _searchField.borderStyle = UITextBorderStyleNone;
+        _searchField.layer.cornerRadius = 8.0f;
+        _searchField.layer.borderWidth = 1.0f;
+        _searchField.layer.borderColor = [HistoryFieldBorderColor() CGColor];
+        _searchField.layer.masksToBounds = YES;
+        _searchField.font = [UIFont systemFontOfSize:13.0f];
+        _searchField.textColor = HistoryInkColor();
+        _searchField.placeholder = NSLocalizedString(@"搜索索引卡…", nil);
+        _searchField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        _searchField.returnKeyType = UIReturnKeySearch;
+        _searchField.autocorrectionType = UITextAutocorrectionTypeNo;
+        _searchField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        _searchField.leftView = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 32)] autorelease];
+        _searchField.leftViewMode = UITextFieldViewModeAlways;
+        [_searchField addTarget:self
+                         action:@selector(_searchEditingChanged:)
+               forControlEvents:UIControlEventEditingChanged];
+        [_searchField addTarget:self
+                         action:@selector(_searchReturn:)
+               forControlEvents:UIControlEventEditingDidEndOnExit];
+        [wrap addSubview:_searchField];
+        _tableView.tableHeaderView = wrap;
     } else {
-        searchBar.barStyle = UIBarStyleDefault;
-        searchBar.tintColor = [iOS6Theme tintColor];
+        UISearchBar *searchBar = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 44)] autorelease];
+        searchBar.placeholder = NSLocalizedString(@"搜索对话", nil);
+        searchBar.delegate = self;
+        if ([iOS6Theme isDarkMode]) {
+            searchBar.barStyle = UIBarStyleBlack;
+            searchBar.tintColor = [iOS6Theme tintColor];
+        } else {
+            searchBar.barStyle = UIBarStyleDefault;
+            searchBar.tintColor = [iOS6Theme tintColor];
+        }
+        _tableView.tableHeaderView = searchBar;
     }
-    _tableView.tableHeaderView = searchBar;
 
-    // Edit button on the left (iOS Messages home style), + on the right.
-    self.navigationItem.leftBarButtonItem = self.editButtonItem;
+    // 左上角保持 Drawer 注入的「菜单」按钮；只有没注入时才给 Edit。
+    if (!self.navigationItem.leftBarButtonItem && !classic) {
+        self.navigationItem.leftBarButtonItem = self.editButtonItem;
+    }
     self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc]
                                                  initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                                                  target:self
                                                  action:@selector(startNewConversation)] autorelease];
 
-    // Table footer: "⚙️ 管理" button — entry point into ManagementViewController
-    // (设置 / 模型管理 / 角色管理 / 日志). Stays anchored to the bottom of the
-    // table content so it scrolls with the list when the list is long.
     [self _installManagementFooter];
 
-    // Listen for theme changes.
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(_themeChanged)
                                                  name:@"iOS6ThemeDidChangeNotification"
@@ -108,25 +226,33 @@ static NSString *const kCellReuseID = @"HistoryCell";
 
 - (void)_installManagementFooter
 {
-    // v261024-19: NO @try — nil-guards instead.
     if (!_tableView) return;
+    BOOL classic = [self _usesClassicShelfStyle];
     CGFloat footerH = 56.0f;
     UIView *footer = [[[UIView alloc] initWithFrame:CGRectMake(0, 0,
                                                                 self.view.bounds.size.width,
                                                                 footerH)] autorelease];
     footer.backgroundColor = [UIColor clearColor];
 
-    // A sub-button styled like a grouped-table cell, centered in the footer.
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
     btn.frame = CGRectMake(12, 6, self.view.bounds.size.width - 24, footerH - 12);
     btn.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    btn.backgroundColor = [iOS6Theme bubbleAssistantColor];
-    btn.layer.cornerRadius = 8.0f;
-    btn.layer.masksToBounds = YES;
+    if (classic) {
+        btn.backgroundColor = [UIColor colorWithRed:0.965f green:0.941f blue:0.894f alpha:1.0f];
+        btn.layer.cornerRadius = 7.0f;
+        btn.layer.borderWidth = 1.0f;
+        btn.layer.borderColor = [HistoryCardBorderColor() CGColor];
+        btn.layer.masksToBounds = YES;
+        [btn setTitleColor:HistoryInkColor() forState:UIControlStateNormal];
+    } else {
+        btn.backgroundColor = [iOS6Theme bubbleAssistantColor];
+        btn.layer.cornerRadius = 8.0f;
+        btn.layer.masksToBounds = YES;
+        [btn setTitleColor:[iOS6Theme textColor] forState:UIControlStateNormal];
+    }
     [btn setTitle:NSLocalizedString(@"管理", nil)
          forState:UIControlStateNormal];
-    [btn setTitleColor:[iOS6Theme textColor] forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:16]];
+    btn.titleLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
     [btn addTarget:self action:@selector(_openManagement)
       forControlEvents:UIControlEventTouchUpInside];
     [footer addSubview:btn];
@@ -141,12 +267,19 @@ static NSString *const kCellReuseID = @"HistoryCell";
 
 - (void)_themeChanged
 {
+    BOOL classic = [self _usesClassicShelfStyle];
+    if (classic) {
+        _tableView.backgroundColor = [UIColor clearColor];
+        _tableView.backgroundView = nil;
+        [_tableView reloadData];
+        [self _installManagementFooter];
+        return;
+    }
     self.view.backgroundColor = [iOS6Theme pinstripeBackground];
     _tableView.backgroundColor = [UIColor clearColor];
     _tableView.backgroundView = nil;
     [_tableView reloadData];
     [self _installManagementFooter];
-    // Re-style search bar.
     UISearchBar *sb = (UISearchBar *)_tableView.tableHeaderView;
     if ([sb isKindOfClass:[UISearchBar class]]) {
         if ([iOS6Theme isDarkMode]) {
@@ -161,12 +294,10 @@ static NSString *const kCellReuseID = @"HistoryCell";
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
-    // v261025-1: single line — enough to bracket the entry; the heavy
-    // per-step logging of v19 drowned the log and (with the v19 Logger
-    // over-release bug) each line was itself a crash trigger.
     [[Logger sharedLogger] info:@"HistoryVC viewWillAppear"];
-    // Re-apply theme in case it changed in Settings.
-    self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    if (![self _usesClassicShelfStyle]) {
+        self.view.backgroundColor = [iOS6Theme pinstripeBackground];
+    }
     if (_tableView) {
         _tableView.backgroundColor = [UIColor clearColor];
         _tableView.backgroundView = nil;
@@ -178,37 +309,37 @@ static NSString *const kCellReuseID = @"HistoryCell";
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
-    // Drop a quick log so we can trace the launch sequence in the log file.
     NSUInteger n = [[ConversationStore sharedStore].conversations count];
     [[Logger sharedLogger] info:[NSString stringWithFormat:@"HistoryVC viewDidAppear — %lu conversations", (unsigned long)n]];
 }
 
-#pragma mark - New chat (right-bar + button)
+#pragma mark - New chat
 
 - (void)startNewConversation
 {
-    // v261024-18 Plan-1: HistoryVC lives on the chat nav stack (pushed
-    // from the drawer menu). "+" pops back to the chat root and asks it
-    // to start a fresh conversation in place. The deferred call is safe:
-    // ChatVC's startNewConversation does NO navigation (it only swaps the
-    // conversation + reloads), so there's no animation-interval race.
     [[Logger sharedLogger] info:@"HistoryVC startNewConversation → pop to chat root"];
     UINavigationController *nav = self.navigationController;
-    if (!nav || [nav.viewControllers count] == 0) {
-        // Defensive: no stack — shouldn't happen in Plan 1.
-        return;
-    }
+    if (!nav || [nav.viewControllers count] == 0) return;
     UIViewController *root = [nav.viewControllers objectAtIndex:0];
     [nav popToRootViewControllerAnimated:YES];
     if ([root isKindOfClass:[ChatViewController class]]) {
-        // v261207-FIX (P0 野指针)：afterDelay 不 retain target，0.35s 内
-        // nav 容器若被销毁 root 会被释放 → 延迟调用打到野指针。改为直接
-        // 同步调用（startNewConversation 本身不做导航、无动画竞态）。
         [(ChatViewController *)root startNewConversation];
     }
 }
 
-#pragma mark - UISearchBarDelegate
+#pragma mark - Search
+
+- (void)_searchEditingChanged:(UITextField *)tf
+{
+    [_searchText release];
+    _searchText = [tf.text copy];
+    [_tableView reloadData];
+}
+
+- (void)_searchReturn:(UITextField *)tf
+{
+    [tf resignFirstResponder];
+}
 
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText
 {
@@ -243,13 +374,6 @@ static NSString *const kCellReuseID = @"HistoryCell";
 
 - (Conversation *)_conversationAtRow:(NSInteger)row
 {
-    // v261025-1: ONE resolver used by every row-oriented callback
-    // (cellForRow / didSelect / commitEditingStyle). The old code
-    // duplicated the filter logic three times, and commitEditingStyle
-    // resolved the row against the UNFILTERED list while the table was
-    // showing the FILTERED list — deleting the WRONG conversation and
-    // then crashing deleteRows with a count mismatch (NSInternal-
-    // InconsistencyException).
     NSArray *allConvs = [ConversationStore sharedStore].conversations;
     if (_searchText && _searchText.length > 0) {
         NSMutableArray *filtered = [NSMutableArray array];
@@ -268,30 +392,121 @@ static NSString *const kCellReuseID = @"HistoryCell";
 - (UITableViewCell *)tableView:(UITableView *)tableView
               cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
+    BOOL classic = [self _usesClassicShelfStyle];
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kCellReuseID];
     if (!cell) {
-        cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+        cell = [[[UITableViewCell alloc] initWithStyle:(classic ? UITableViewCellStyleDefault
+                                                                 : UITableViewCellStyleSubtitle)
                                        reuseIdentifier:kCellReuseID] autorelease];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        if (!classic) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     }
-    // Reset theme on reuse.
+
+    Conversation *c = [self _conversationAtRow:indexPath.row];
+    NSDateFormatter *df = [[[NSDateFormatter alloc] init] autorelease];
+    [df setDateFormat: @"yyyy-MM-dd HH:mm"];
+    NSString *dateStr = c ? [df stringFromDate:c.updatedAt] : @"";
+
+    if (classic) {
+        cell.backgroundColor = [UIColor clearColor];
+        cell.contentView.backgroundColor = [UIColor clearColor];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.hidden = YES;
+        cell.detailTextLabel.hidden = YES;
+
+        CGFloat cellW = tableView.bounds.size.width;
+        if (cellW < 100.0f) cellW = self.view.bounds.size.width;
+        if (cellW < 100.0f) cellW = 320.0f;
+        CGFloat cardW = cellW - 20.0f;
+        if (cardW < 40.0f) cardW = 40.0f;
+
+        UIView *card = [cell.contentView viewWithTag:9201];
+        if (!card) {
+            card = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+            card.tag = 9201;
+            card.layer.cornerRadius = 5.0f;
+            card.layer.borderWidth = 1.0f;
+            card.layer.borderColor = [HistoryCardBorderColor() CGColor];
+            card.layer.masksToBounds = YES;
+            [cell.contentView addSubview:card];
+
+            UILabel *title = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+            title.tag = 9202;
+            title.backgroundColor = [UIColor clearColor];
+            title.font = [UIFont boldSystemFontOfSize:13.0f];
+            title.textColor = HistoryInkColor();
+            title.lineBreakMode = NSLineBreakByTruncatingTail;
+            [card addSubview:title];
+
+            UILabel *snip = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+            snip.tag = 9203;
+            snip.backgroundColor = [UIColor clearColor];
+            snip.font = [UIFont systemFontOfSize:10.5f];
+            snip.textColor = HistorySubInkColor();
+            snip.numberOfLines = 2;
+            [card addSubview:snip];
+
+            UILabel *date = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+            date.tag = 9204;
+            date.backgroundColor = [UIColor clearColor];
+            date.font = [UIFont systemFontOfSize:9.0f];
+            date.textColor = HistoryDateColor();
+            [card addSubview:date];
+
+            UIView *plank = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+            plank.tag = 9205;
+            plank.backgroundColor = HistoryPlankColor();
+            [cell.contentView addSubview:plank];
+        }
+        card.frame = CGRectMake(10.0f, 4.0f, cardW, 76.0f);
+        card.backgroundColor = (indexPath.row % 2 == 0) ? HistoryPaperColorA() : HistoryPaperColorB();
+        UILabel *title = (UILabel *)[card viewWithTag:9202];
+        UILabel *snip = (UILabel *)[card viewWithTag:9203];
+        UILabel *date = (UILabel *)[card viewWithTag:9204];
+        UIView *plank = [cell.contentView viewWithTag:9205];
+        title.frame = CGRectMake(10.0f, 8.0f, cardW - 20.0f, 18.0f);
+        snip.frame = CGRectMake(10.0f, 29.0f, cardW - 20.0f, 30.0f);
+        date.frame = CGRectMake(10.0f, 60.0f, cardW - 20.0f, 12.0f);
+        plank.frame = CGRectMake(0.0f, 86.0f, cellW, 10.0f);
+
+        title.text = c ? [c displayTitle] : @"";
+        NSString *rawSnip = c.lastMessage ? [c.lastMessage content] : @"";
+        rawSnip = [rawSnip stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        snip.text = rawSnip ?: @"";
+        date.text = dateStr;
+        return cell;
+    }
+
+    // iOS7+ flat list
     cell.backgroundColor = [iOS6Theme bubbleAssistantColor];
+    cell.textLabel.hidden = NO;
+    cell.detailTextLabel.hidden = NO;
     cell.textLabel.textColor = [iOS6Theme textColor];
     cell.textLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:16]];
     cell.detailTextLabel.textColor = [iOS6Theme secondaryTextColor];
     cell.detailTextLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
-
-    Conversation *c = [self _conversationAtRow:indexPath.row];
     if (!c) return cell;
     cell.textLabel.text = [c displayTitle];
-    NSDateFormatter *df = [[[NSDateFormatter alloc] init] autorelease];
-    [df setDateFormat: @"yyyy-MM-dd HH:mm"];
-    cell.detailTextLabel.text = [df stringFromDate:c.updatedAt];
+    cell.detailTextLabel.text = dateStr;
     return cell;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    return [self _usesClassicShelfStyle] ? 96.0f : 44.0f;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section
+{
+    if ([self _usesClassicShelfStyle]) return nil;
+    NSInteger n = [[ConversationStore sharedStore].conversations count];
+    if (n == 0) return NSLocalizedString(@"暂无历史会话", nil);
+    return [NSString stringWithFormat:NSLocalizedString(@"共 %d 个会话", nil), (int)n];
 }
 
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section
 {
+    if ([self _usesClassicShelfStyle]) return nil;
     NSString *title = [self tableView:tableView titleForHeaderInSection:section];
     if (!title || title.length == 0) return nil;
     UIView *header = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, tableView.bounds.size.width, 30)] autorelease];
@@ -301,18 +516,14 @@ static NSString *const kCellReuseID = @"HistoryCell";
     label.font = [UIFont boldSystemFontOfSize:[iOS6Theme fontPointSizeForBase:13]];
     label.textColor = [iOS6Theme secondaryTextColor];
     label.backgroundColor = [UIColor clearColor];
-    label.shadowColor = nil;
-    label.shadowOffset = CGSizeZero;
     [header addSubview:label];
     return header;
 }
 
-- (NSString *)tableView:(UITableView *)tableView
-titleForHeaderInSection:(NSInteger)section
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section
 {
-    NSInteger n = [[ConversationStore sharedStore].conversations count];
-    if (n == 0) return NSLocalizedString(@"暂无历史会话", nil);
-    return [NSString stringWithFormat:NSLocalizedString(@"共 %d 个会话", nil), (int)n];
+    if ([self _usesClassicShelfStyle]) return 0.01f;
+    return 30.0f;
 }
 
 #pragma mark - Table delegate
@@ -325,9 +536,6 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath
         [tableView deselectRowAtIndexPath:indexPath animated:YES];
         return;
     }
-    // v261025-1: lean logging — one line in, one line out. (v19's six
-    // lines per tap drowned the log; logging is crash-safe now, so
-    // two lines are enough to bracket the operation.)
     [[Logger sharedLogger] info:[NSString stringWithFormat:@"HistoryVC didSelect row=%ld conv=%@",
                                   (long)indexPath.row, c.conversationID ?: @"?"]];
     ChatViewController *chat = [[[ChatViewController alloc] initWithNibName:nil bundle:nil] autorelease];
@@ -348,14 +556,9 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 forRowAtIndexPath:(NSIndexPath *)indexPath
 {
     if (editingStyle == UITableViewCellEditingStyleDelete) {
-        // v261025-1: resolve through the SAME filter-aware resolver the
-        // table displays (was: raw unfiltered index — wrong-conversation
-        // delete + deleteRows count-mismatch crash while searching).
         Conversation *c = [self _conversationAtRow:indexPath.row];
         if (!c) return;
         [[ConversationStore sharedStore] deleteConversationWithID:c.conversationID];
-        // reloadData (not deleteRows) — safe against any index drift when
-        // a search filter is active.
         [_tableView reloadData];
         [[Logger sharedLogger] info:[NSString stringWithFormat:@"Deleted conversation %@", c.conversationID]];
     }
@@ -367,6 +570,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath
     [_tableView release];
     [_editButton release];
     [_searchText release];
+    [_searchField release];
+    [_woodBg release];
     [super dealloc];
 }
 

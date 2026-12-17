@@ -994,9 +994,15 @@ static NSInteger const kMaxRecent = 6;
     if ([_mainNav.viewControllers count] > 0) {
         chat = [_mainNav.viewControllers objectAtIndex:0];
     }
-    if ([chat isKindOfClass:[ChatViewController class]]) {
-        [chat startNewConversation];
+    if (![chat isKindOfClass:[ChatViewController class]]) return;
+    // v261217-FIX: 在其他功能页（历史/模型/角色/日志/设置）时按「新对话」
+    // 之前只对栈底 ChatVC 调 startNewConversation，当前页面仍停留在功能页，
+    // 看起来像"点了没反应"。先无动画 pop 回聊天根，再开新会话。
+    if ([_mainNav.viewControllers count] > 1) {
+        [_mainNav popToRootViewControllerAnimated:NO];
     }
+    [chat startNewConversation];
+    [[self class] setCurrentPage:kCurrentPageChat];
 }
 
 // v261025-8: attach the long-press delete gesture to a conversation-row
