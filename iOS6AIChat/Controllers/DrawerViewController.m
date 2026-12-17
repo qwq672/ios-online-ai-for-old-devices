@@ -747,7 +747,10 @@ static NSInteger const kMaxRecent = 6;
     // v261025-5: _stripSlot removed (chips strip gone).
 
     _searchField.textColor = classic ? DrawerInkColor() : [iOS6Theme textColor];
-    if (classic) {
+    // v261217-FIX(iOS5): attributedPlaceholder 是 iOS 6+ API，iOS 5 上调用会
+    // unrecognized selector 启动即崩。先探 respondsToSelector，不支持则回退普通 placeholder。
+    BOOL canAttrPH = [_searchField respondsToSelector:@selector(setAttributedPlaceholder:)];
+    if (classic && canAttrPH) {
         NSDictionary *phAttrs = [NSDictionary dictionaryWithObjectsAndKeys:
             [UIFont systemFontOfSize:15], NSFontAttributeName,
             DrawerSubInkColor(), NSForegroundColorAttributeName, nil];
@@ -755,7 +758,7 @@ static NSInteger const kMaxRecent = 6;
             [[[NSAttributedString alloc] initWithString:NSLocalizedString(@"搜索对话…", nil)
                                              attributes:phAttrs] autorelease];
     } else {
-        _searchField.attributedPlaceholder = nil;
+        if (canAttrPH) _searchField.attributedPlaceholder = nil;
         _searchField.placeholder = NSLocalizedString(@"搜索对话…", nil);
     }
     if (classic && [_searchField respondsToSelector:@selector(setKeyboardAppearance:)]) {

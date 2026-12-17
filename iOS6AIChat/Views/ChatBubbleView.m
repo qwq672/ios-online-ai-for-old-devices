@@ -74,13 +74,19 @@
     if (r > maxR) r = maxR;
     if (r < 0.0f) r = 0.0f;
 
-    UIBezierPath *path = _bottom
-        ? [UIBezierPath bezierPathWithRoundedRect:b
-                                byRoundingCorners:(UIRectCornerBottomLeft | UIRectCornerBottomRight)
-                                      cornerRadii:CGSizeMake(r, r)]
-        : [UIBezierPath bezierPathWithRoundedRect:b
-                                byRoundingCorners:(UIRectCornerTopLeft | UIRectCornerTopRight)
-                                      cornerRadii:CGSizeMake(r, r)];
+    UIBezierPath *path = nil;
+    if ([UIBezierPath respondsToSelector:
+            @selector(bezierPathWithRoundedRect:byRoundingCorners:cornerRadii:)]) {
+        path = _bottom
+            ? [UIBezierPath bezierPathWithRoundedRect:b
+                                    byRoundingCorners:(UIRectCornerBottomLeft | UIRectCornerBottomRight)
+                                          cornerRadii:CGSizeMake(r, r)]
+            : [UIBezierPath bezierPathWithRoundedRect:b
+                                    byRoundingCorners:(UIRectCornerTopLeft | UIRectCornerTopRight)
+                                          cornerRadii:CGSizeMake(r, r)];
+    } else {
+        path = [UIBezierPath bezierPathWithRect:b];
+    }
 
     BOOL dark = [iOS6Theme isDarkMode];
     CGContextSaveGState(ctx);
