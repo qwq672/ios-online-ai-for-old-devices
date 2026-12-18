@@ -2,10 +2,9 @@ apply plugin: 'com.android.application'
 
 android {
     compileSdkVersion 28
-    // v261218: Android 2.3 (API 9) 需要支持 API 9 的 NDK；CI 下载
-    // NDK r14b (14.1.4479499) 到 sdk/ndk/14.1.4479499。不能用 runner 默认
-    // NDK 30（最低 API 21）或 r16b（会钳到 API 14）。
-    ndkVersion "14.1.4479499"
+    // v261218: Android 2.3 (API 9) 需要支持 API 9 的 NDK；runner 已预装
+    // NDK r14b (14.1.3816874)。不能用默认 NDK 30（最低 API 21）或 r16b（会钳到 API 14）。
+    ndkVersion "14.1.3816874"
 
     defaultConfig {
         applicationId "com.awa.aichat"

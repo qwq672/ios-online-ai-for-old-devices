@@ -32,17 +32,12 @@ jobs:
           # Install android-28 platform + build-tools 28.0.3 (matching).
           sdkmanager --install "platforms;android-28" "build-tools;28.0.3" "platform-tools" 2>&1 | tail -5 || true
           # v261218: runner 默认 NDK 30 最低只支持 API 21，构建产物在 Android 2.3
-          # 上无法加载；r16b 也会钳到 API 14，改用 NDK r14b (14.1.4479499，支持 API 9)。
+          # 上无法加载；r16b 也会钳到 API 14，改用 runner 已预装的 NDK r14b
+          # (14.1.3816874，支持 API 9)；旧 clang 需要 libncurses5。
           sudo apt-get update -qq
           sudo apt-get install -y -qq libncurses5 libtinfo5
-          wget -q https://dl.google.com/android/repository/android-ndk-r14b-linux-x86_64.zip -O /tmp/ndk14.zip
-          rm -rf /tmp/ndk14 && mkdir -p /tmp/ndk14
-          unzip -q /tmp/ndk14.zip -d /tmp/ndk14
-          mkdir -p "$ANDROID_HOME/ndk"
-          rm -rf "$ANDROID_HOME/ndk/14.1.4479499"
-          mv /tmp/ndk14/android-ndk-r14b "$ANDROID_HOME/ndk/14.1.4479499"
-          cat "$ANDROID_HOME/ndk/14.1.4479499/source.properties"
-          ls -la "$ANDROID_HOME/ndk/14.1.4479499/build/cmake/android.toolchain.cmake"
+          ls -la "$ANDROID_HOME/ndk/14.1.3816874/build/cmake/android.toolchain.cmake" \
+            || ls -la "$ANDROID_HOME/ndk/"
 
       - name: Install Gradle 6.1.1
         run: |
