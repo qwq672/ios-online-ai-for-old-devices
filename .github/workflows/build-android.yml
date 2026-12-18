@@ -30,10 +30,16 @@ jobs:
           yes | sdkmanager --licenses || true
           # v0.2: android-test uses AGP 4.0.2 + compileSdkVersion 28.
           # Install android-28 platform + build-tools 28.0.3 (matching).
-          # v261218: 安装 NDK r16b (16.1.4479499)——runner 默认 NDK 30 最低只支持
-          # API 21，构建出来在 Android 2.3 上无法加载；r16b 支持 API 9。
-          sdkmanager --install "platforms;android-28" "build-tools;28.0.3" "platform-tools" "ndk;16.1.4479499" 2>&1 | tail -5
-          ls "$ANDROID_HOME/ndk/16.1.4479499/build/cmake/android.toolchain.cmake"
+          sdkmanager --install "platforms;android-28" "build-tools;28.0.3" "platform-tools" 2>&1 | tail -5 || true
+          # v261218: runner 默认 NDK 30 最低只支持 API 21，构建产物在 Android 2.3
+          # 上无法加载；直接下载 NDK r16b (16.1.4479499) 放到 sdk/ndk/<version>。
+          wget -q https://dl.google.com/android/repository/android-ndk-r16b-linux-x86_64.zip -O /tmp/ndk16.zip
+          rm -rf /tmp/ndk16 && mkdir -p /tmp/ndk16
+          unzip -q /tmp/ndk16.zip -d /tmp/ndk16
+          mkdir -p "$ANDROID_HOME/ndk"
+          rm -rf "$ANDROID_HOME/ndk/16.1.4479499"
+          mv /tmp/ndk16/android-ndk-r16b "$ANDROID_HOME/ndk/16.1.4479499"
+          ls -la "$ANDROID_HOME/ndk/16.1.4479499/build/cmake/android.toolchain.cmake"
 
       - name: Install Gradle 6.1.1
         run: |
