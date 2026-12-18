@@ -256,7 +256,7 @@ public class NetworkService {
         if (!isSSE || !stream) {
             // Plain JSON response — parse the whole body.
             String respBody = readStream(connection.getInputStream());
-            parseNonStreamJson(respBody);
+            parseNonStreamJson(respBody, myGen);
             if (cancelled) return;
             notifyFinish(accumulated.toString(), thinkingAccumulated.toString(), myGen);
             return;
@@ -347,7 +347,7 @@ public class NetworkService {
     }
 
     /** Parse a non-streaming JSON chat completion response. */
-    private void parseNonStreamJson(String respBody) {
+    private void parseNonStreamJson(String respBody, int myGen) {
         if (respBody == null || respBody.length() == 0) return;
         try {
             JSONObject obj = new JSONObject(respBody);
