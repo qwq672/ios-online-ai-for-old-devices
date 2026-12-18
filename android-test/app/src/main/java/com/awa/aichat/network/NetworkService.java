@@ -10,6 +10,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -80,6 +82,9 @@ public class NetworkService {
     public boolean enableDeepThinking = false;
     public boolean enableWebSearch = false;
     public String searchKey = "";  // Tavily API key
+    // v261218: mbedTLS 传输开关（HTTPS 请求时生效；native 不可用自动回退系统栈）
+    public boolean useMbedTLS = false;
+    private volatile MbedTLSClient mbedClient;
 
     // Accumulated text + thinking
     private final StringBuilder accumulated = new StringBuilder();
@@ -137,6 +142,10 @@ public class NetworkService {
         generation++;  // v0.6.6: 作废旧线程所有待执行回调 + finally
         if (connection != null) {
             try { connection.disconnect(); } catch (Exception ignored) {}
+        }
+        MbedTLSClient c = mbedClient;
+        if (c != null) {
+            try { c.cancel(); } catch (Exception ignored) {}
         }
     }
 
@@ -215,8 +224,16 @@ public class NetworkService {
         String bodyStr = body.toString();
         byte[] bodyBytes = bodyStr.getBytes("UTF-8");
 
-        // Create connection
         URL url = new URL(endpoint);
+        // v261218: HTTPS 且启用 mbedTLS（Android 2.3 无 TLS 1.2）时走自带 TLS 栈；
+        // HTTP 或开关关闭/native 不可用时继续用系统 HttpURLConnection。
+        if ("https".equalsIgnoreCase(url.getProtocol())
+                && useMbedTLS && MbedTLSClient.hasMbedTLS()) {
+            doStreamViaMbedTls(url, bodyBytes, stream, apiKey, myGen);
+            return;
+        }
+
+        // Create connection
         connection = (HttpURLConnection) url.openConnection();
         connection.setRequestMethod("POST");
         connection.setRequestProperty("Content-Type", "application/json");
@@ -486,6 +503,263 @@ public class NetworkService {
                 if (listener != null) listener.onError(msg);
             }
         });
+    }
+
+    /**
+     * v261218: mbedTLS HTTPS 传输（SSE 流式 / 非流式 JSON 均支持）。
+     * 手写 HTTP/1.1 请求 + 读响应头 + chunked 解码 + 按行读 SSE，
+     * 对应 iOS 的 MbedTLSHTTPClient 思路；仅用 mbedTLS（不依赖系统 TLS）。
+     */
+    private void doStreamViaMbedTls(URL url, byte[] bodyBytes, boolean stream,
+                                    String apiKey, final int myGen) throws Exception {
+        String host = url.getHost();
+        int port = url.getPort() > 0 ? url.getPort()
+            : ("https".equalsIgnoreCase(url.getProtocol()) ? 443 : 80);
+        String path = url.getFile();
+        if (path == null || path.length() == 0) path = "/";
+        String hostHeader = (port == 443) ? host : (host + ":" + port);
+
+        StringBuilder req = new StringBuilder();
+        req.append("POST ").append(path).append(" HTTP/1.1\r\n");
+        req.append("Host: ").append(hostHeader).append("\r\n");
+        req.append("Content-Type: application/json\r\n");
+        req.append("Accept: text/event-stream\r\n");
+        req.append("User-Agent: AIAnyWhere/0.2 Android\r\n");
+        if (apiKey != null && apiKey.length() > 0) {
+            req.append("Authorization: Bearer ").append(apiKey).append("\r\n");
+        }
+        req.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
+        req.append("Connection: close\r\n\r\n");
+        byte[] headBytes = req.toString().getBytes("UTF-8");
+
+        MbedTLSClient client = new MbedTLSClient();
+        mbedClient = client;
+        try {
+            if (!client.connect(host, port)) {
+                if (cancelled || myGen != generation) return;
+                throw new IOException("mbedTLS TLS 连接失败");
+            }
+            if (client.write(headBytes) < 0 || client.write(bodyBytes) < 0) {
+                if (cancelled || myGen != generation) return;
+                throw new IOException("mbedTLS 写入请求失败");
+            }
+
+            MbedTlsHttpReader reader = new MbedTlsHttpReader(client);
+            if (!reader.readHeaders()) {
+                throw new IOException("mbedTLS HTTP 响应头不完整");
+            }
+            if (reader.statusCode < 200 || reader.statusCode >= 300) {
+                String errBody = reader.readAllBody(65536);
+                if (myGen == generation && !cancelled) {
+                    notifyError("HTTP " + reader.statusCode + ": " + truncate(errBody, 500), myGen);
+                }
+                return;
+            }
+
+            boolean isSSE = reader.contentType != null
+                && reader.contentType.toLowerCase().contains("event-stream");
+            if (!isSSE || !stream) {
+                String respBody = reader.readAllBody(512 * 1024);
+                if (cancelled || myGen != generation) return;
+                parseNonStreamJson(respBody, myGen);
+                if (cancelled || myGen != generation) return;
+                notifyFinish(accumulated.toString(), thinkingAccumulated.toString(), myGen);
+                return;
+            }
+
+            // 读 SSE 流（和系统 HttpURLConnection 路径保持同一套解析/回调逻辑）
+            String line;
+            while (!cancelled && myGen == generation
+                    && (line = reader.readLine()) != null) {
+                line = line.trim();
+                if (line.length() == 0) continue;
+                if (!line.startsWith("data:")) continue;
+                String payload = line.substring(5).trim();
+                if (payload.equals("[DONE]")) break;
+                if (payload.length() == 0) continue;
+                try {
+                    JSONObject obj = new JSONObject(payload);
+                    JSONArray choices = obj.optJSONArray("choices");
+                    if (choices == null || choices.length() == 0) continue;
+                    JSONObject choice = choices.getJSONObject(0);
+                    JSONObject delta = choice.optJSONObject("delta");
+                    if (delta == null) delta = choice.optJSONObject("message");
+                    if (delta != null) {
+                        String content = safeStr(delta, "content");
+                        if (content.length() > 0) {
+                            accumulated.append(content);
+                            notifyChunk(accumulated.toString(), myGen);
+                        }
+                        String reasoning = safeStr(delta, "reasoning_content");
+                        if (reasoning.length() == 0) reasoning = safeStr(delta, "reasoning");
+                        if (reasoning.length() == 0) reasoning = safeStr(delta, "thinking");
+                        if (reasoning.length() > 0) {
+                            thinkingAccumulated.append(reasoning);
+                            notifyThinking(thinkingAccumulated.toString(), myGen);
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "mbedTLS SSE parse error: " + e.getMessage());
+                }
+            }
+            if (cancelled || myGen != generation) return;
+            notifyFinish(accumulated.toString(), thinkingAccumulated.toString(), myGen);
+        } finally {
+            if (mbedClient == client) mbedClient = null;
+            try { client.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * v261218: mbedTLS 上的最小 HTTP/1.1 响应读取器：
+     * 读状态行/响应头，按 Content-Length 或 chunked 解码读 body，支持按行读取 SSE。
+     */
+    private static class MbedTlsHttpReader {
+        private final MbedTLSClient client;
+        private final byte[] rx = new byte[4096];
+        private int rxPos = 0;
+        private int rxLen = 0;
+        int statusCode = 0;
+        String contentType = "";
+        private boolean chunked = false;
+        private int contentLength = -1;
+        private int bodyRead = 0;
+        private boolean bodyEof = false;
+        private int chunkRemaining = 0;
+        private int chunkState = 0; // 0=chunk 长度行, 1=数据, 2=CRLF, 3=结束
+
+        MbedTlsHttpReader(MbedTLSClient c) { client = c; }
+
+        private int rawByte() throws IOException {
+            if (rxPos >= rxLen) {
+                int n = client.read(rx);
+                if (n < 0) throw new IOException("mbedTLS 读取失败(" + n + ")");
+                if (n == 0) return -1;
+                rxPos = 0;
+                rxLen = n;
+            }
+            return rx[rxPos++] & 0xFF;
+        }
+
+        private String rawLine() throws IOException {
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            int b = -1;
+            boolean any = false;
+            while ((b = rawByte()) >= 0) {
+                any = true;
+                if (b == '\n') break;
+                if (b != '\r') buf.write(b);
+            }
+            if (!any && b < 0) return null;
+            return buf.toString("UTF-8");
+        }
+
+        boolean readHeaders() throws IOException {
+            String status = rawLine();
+            if (status == null) return false;
+            String[] parts = status.split(" ");
+            if (parts.length < 2) return false;
+            try {
+                statusCode = Integer.parseInt(parts[1]);
+            } catch (Exception e) {
+                return false;
+            }
+            String line;
+            while ((line = rawLine()) != null && line.length() > 0) {
+                int idx = line.indexOf(':');
+                if (idx <= 0) continue;
+                String k = line.substring(0, idx).trim().toLowerCase();
+                String v = line.substring(idx + 1).trim();
+                if ("transfer-encoding".equals(k)
+                        && v.toLowerCase().contains("chunked")) {
+                    chunked = true;
+                } else if ("content-length".equals(k)) {
+                    try { contentLength = Integer.parseInt(v.trim()); }
+                    catch (Exception ignored) {}
+                } else if ("content-type".equals(k)) {
+                    contentType = v;
+                }
+            }
+            return true;
+        }
+
+        private int readBodyByte() throws IOException {
+            if (!chunked) {
+                if (bodyEof) return -1;
+                if (contentLength >= 0 && bodyRead >= contentLength) {
+                    bodyEof = true;
+                    return -1;
+                }
+                int b = rawByte();
+                if (b < 0) {
+                    bodyEof = true;
+                    return -1;
+                }
+                bodyRead++;
+                return b;
+            }
+            while (true) {
+                if (chunkState == 3) return -1;
+                if (chunkState == 0) {
+                    String szLine = rawLine();
+                    if (szLine == null) return -1;
+                    int semi = szLine.indexOf(';');
+                    if (semi >= 0) szLine = szLine.substring(0, semi);
+                    szLine = szLine.trim();
+                    if (szLine.length() == 0) continue;
+                    int size;
+                    try {
+                        size = Integer.parseInt(szLine, 16);
+                    } catch (Exception e) {
+                        throw new IOException("chunk size parse error: " + szLine);
+                    }
+                    if (size <= 0) {
+                        String tr;
+                        while ((tr = rawLine()) != null && tr.length() > 0) {}
+                        chunkState = 3;
+                        return -1;
+                    }
+                    chunkRemaining = size;
+                    chunkState = 1;
+                } else if (chunkState == 1) {
+                    if (chunkRemaining <= 0) {
+                        chunkState = 2;
+                        continue;
+                    }
+                    int b = rawByte();
+                    if (b < 0) return -1;
+                    chunkRemaining--;
+                    return b;
+                } else if (chunkState == 2) {
+                    int b = rawByte();
+                    if (b == '\r') rawByte();
+                    chunkState = 0;
+                }
+            }
+        }
+
+        String readLine() throws IOException {
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            int b = -1;
+            boolean any = false;
+            while ((b = readBodyByte()) >= 0) {
+                any = true;
+                if (b == '\n') break;
+                if (b != '\r') buf.write(b);
+            }
+            if (!any && b < 0) return null;
+            return buf.toString("UTF-8");
+        }
+
+        String readAllBody(int max) throws IOException {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            int b;
+            while ((b = readBodyByte()) >= 0) {
+                if (out.size() >= max) break;
+                out.write(b);
+            }
+            return out.toString("UTF-8");
+        }
     }
 
     /**

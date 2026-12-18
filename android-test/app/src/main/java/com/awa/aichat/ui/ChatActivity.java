@@ -242,6 +242,8 @@ public class ChatActivity extends Activity implements NetworkService.Listener, C
         networkService.enableDeepThinking = prefs.getBoolean("deep_thinking", false);
         networkService.enableWebSearch = prefs.getBoolean("web_search", false);
         networkService.searchKey = prefs.getString("tavily_key", "");
+        // v261218: mbedTLS 传输开关（Android 2.3 默认启用，原生不可用时自动回退系统栈）
+        networkService.useMbedTLS = com.awa.aichat.network.MbedTLSClient.isEnabled(this);
 
         // Build message list (exclude the placeholder "…" AI message)
         List<Message> apiMessages = new ArrayList<Message>();

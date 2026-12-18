@@ -115,8 +115,15 @@ Java_com_awa_aichat_network_MbedTLSClient_nativeConnect(JNIEnv *env, jclass cls,
     mbedtls_handle_t* h = handle_from_jlong(ptr);
     if (!h) return -1;
 
-    const char* host = (*env)->GetStringUTFChars(env, jHost, NULL);
-    if (!host) return -2;
+    const char* jhostPtr = (*env)->GetStringUTFChars(env, jHost, NULL);
+    if (!jhostPtr) return -2;
+    /* v261218 fix: ReleaseStringUTFChars 之后 host 指针失效；先拷到本地
+       buffer，后续 net_connect / set_hostname 都用这份拷贝。 */
+    char host_buf[256];
+    snprintf(host_buf, sizeof(host_buf), "%s", jhostPtr);
+    (*env)->ReleaseStringUTFChars(env, jHost, jhostPtr);
+    const char* host = host_buf;
+
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", (int)port);
 
@@ -130,7 +137,6 @@ Java_com_awa_aichat_network_MbedTLSClient_nativeConnect(JNIEnv *env, jclass cls,
                                        &h->entropy,
                                        (const unsigned char*)pers, strlen(pers))) != 0) {
         LOGE("ctr_drbg_seed failed: %d", ret);
-        (*env)->ReleaseStringUTFChars(env, jHost, host);
         return ret;
     }
 
@@ -138,10 +144,8 @@ Java_com_awa_aichat_network_MbedTLSClient_nativeConnect(JNIEnv *env, jclass cls,
     ret = mbedtls_net_connect(&h->server_fd, host, port_str, MBEDTLS_NET_PROTO_TCP);
     if (ret != 0) {
         LOGE("net_connect failed: %d", ret);
-        (*env)->ReleaseStringUTFChars(env, jHost, host);
         return ret;
     }
-    (*env)->ReleaseStringUTFChars(env, jHost, host);
 
     /* 3. SSL 配置 */
     if ((ret = mbedtls_ssl_config_defaults(&h->conf,
@@ -149,17 +153,17 @@ Java_com_awa_aichat_network_MbedTLSClient_nativeConnect(JNIEnv *env, jclass cls,
                                               MBEDTLS_SSL_TRANSPORT_STREAM,
                                               MBEDTLS_SSL_PRESET_DEFAULT)) != 0) {
         LOGE("ssl_config_defaults failed: %d", ret);
-        mbedtls_net_free(&h->server_fd);
         return ret;
     }
     /* 注: VERIFY_NONE 用于兼容老服务器证书链，生产环境应改为 VERIFY_REQUIRED + 加载根证书 */
     mbedtls_ssl_conf_authmode(&h->conf, MBEDTLS_SSL_VERIFY_NONE);
     mbedtls_ssl_conf_rng(&h->conf, mbedtls_ctr_drbg_random, &h->ctr_drbg);
     mbedtls_ssl_conf_ca_chain(&h->conf, &h->cacert, NULL);
+    /* 读超时 1000ms：阻塞读定期返回以便响应 cancel 标志 */
+    mbedtls_ssl_conf_read_timeout(&h->conf, 1000);
 
     if ((ret = mbedtls_ssl_setup(&h->ssl, &h->conf)) != 0) {
         LOGE("ssl_setup failed: %d", ret);
-        mbedtls_net_free(&h->server_fd);
         return ret;
     }
 
@@ -172,9 +176,10 @@ Java_com_awa_aichat_network_MbedTLSClient_nativeConnect(JNIEnv *env, jclass cls,
     mbedtls_ssl_set_bio(&h->ssl, &h->server_fd,
                           mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
 
-    /* 6. TLS 握手 — 加 usleep 退避（和 iOS 实现一致） */
+    /* 6. TLS 握手 — 加 usleep 退避（和 iOS 实现一致）；读超时也重试以响应取消 */
     while ((ret = mbedtls_ssl_handshake(&h->ssl)) != 0) {
-        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE
+            && ret != MBEDTLS_ERR_SSL_TIMEOUT) {
             LOGE("ssl_handshake failed: %d", ret);
             goto handshake_fail;
         }
@@ -189,9 +194,7 @@ Java_com_awa_aichat_network_MbedTLSClient_nativeConnect(JNIEnv *env, jclass cls,
     return 0;
 
 handshake_fail:
-    mbedtls_ssl_free(&h->ssl);
-    mbedtls_ssl_config_free(&h->conf);
-    mbedtls_net_free(&h->server_fd);
+    /* 统一由 nativeDestroy 释放 ssl/config/net，避免重复 free */
     h->connected = 0;
     return ret;
 }
@@ -269,7 +272,8 @@ Java_com_awa_aichat_network_MbedTLSClient_nativeRead(JNIEnv *env, jclass cls,
             return -3;
         }
         ret = mbedtls_ssl_read(&h->ssl, (unsigned char*)buf, (size_t)len);
-        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE
+            || ret == MBEDTLS_ERR_SSL_TIMEOUT) {
             usleep(1000);
             continue;
         }

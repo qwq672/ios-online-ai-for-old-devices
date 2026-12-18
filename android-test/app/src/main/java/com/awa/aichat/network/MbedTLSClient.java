@@ -1,5 +1,7 @@
 package com.awa.aichat.network;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.util.Log;
 
 /**
@@ -52,6 +54,21 @@ public class MbedTLSClient {
     /** mbedTLS 是否可用（取决于 native 库编译时是否启用） */
     public static boolean hasMbedTLS() {
         return available;
+    }
+
+    /**
+     * v261218: 是否在聊天请求里启用 mbedTLS。
+     * - native 不可用 → 永远 false（自动回退系统 HttpURLConnection）
+     * - 设置项 use_mbedtls 显式保存过 → 跟随设置
+     * - 未设置过：Android 5.0 以下（系统 TLS 可能不支持 TLS 1.2）默认开启，
+     *   Android 5.0+ 默认关闭（系统 TLS 栈足够新）
+     */
+    public static boolean isEnabled(Context ctx) {
+        if (!available) return false;
+        boolean def = android.os.Build.VERSION.SDK_INT < 21;
+        if (ctx == null) return def;
+        SharedPreferences p = ctx.getSharedPreferences("aichat_prefs", Context.MODE_PRIVATE);
+        return p.getBoolean("use_mbedtls", def);
     }
 
     /** 建立 TCP + TLS 连接 */

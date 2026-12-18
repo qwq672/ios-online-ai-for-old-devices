@@ -153,7 +153,8 @@ public class SettingsActivity extends Activity {
         if (com.awa.aichat.network.MbedTLSClient.hasMbedTLS()) {
             CheckBox mbedtlsCheckBox = new CheckBox(this);
             mbedtlsCheckBox.setText("使用 mbedTLS (Android 2.3 TLS 1.2)");
-            mbedtlsCheckBox.setChecked(prefs.getBoolean("use_mbedtls", false));
+            mbedtlsCheckBox.setChecked(
+                com.awa.aichat.network.MbedTLSClient.isEnabled(this));
             mainLayout.addView(mbedtlsCheckBox, insertIdx);
             _mbedtlsCheckBox = mbedtlsCheckBox;
             _useMbedTlsKey = "use_mbedtls";
