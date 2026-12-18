@@ -48,7 +48,7 @@ public final class ThemeManager {
 
     // 亮色主题下的 accent 颜色
     private static final int[] ACCENT_LIGHT = new int[] {
-        0xFF3B82F6,  // blue
+        0xFF1B93BF,  // Holo blue (light)
         0xFF10B981,  // green
         0xFFF97316,  // orange
         0xFFEC4899,  // pink
@@ -57,7 +57,7 @@ public final class ThemeManager {
     };
     // 暗色主题下提亮的 accent 颜色（避免对比度不足）
     private static final int[] ACCENT_DARK = new int[] {
-        0xFF5B9BFF,  // blue
+        0xFF33B5E5,  // Holo blue (dark)
         0xFF34D399,  // green
         0xFFFB923C,  // orange
         0xFFF472B6,  // pink

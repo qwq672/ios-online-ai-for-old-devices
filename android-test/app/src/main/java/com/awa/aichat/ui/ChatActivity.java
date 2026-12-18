@@ -74,23 +74,28 @@ public class ChatActivity extends Activity implements NetworkService.Listener, C
         inputField = (EditText) findViewById(R.id.inputField);
         sendButton = (Button) findViewById(R.id.sendButton);
 
-        // v0.6: 胶囊按钮（和 iOS 一致，两端半圆）
-        // v0.6.5: 使用 ThemeManager 的 accent 颜色（6 预设色）
-        final ChatActivity self = this;
-        sendButton.post(new Runnable() {
-            @Override
-            public void run() {
-                int h = sendButton.getHeight();
-                if (h > 0) {
-                    android.graphics.drawable.GradientDrawable shape = new android.graphics.drawable.GradientDrawable();
-                    shape.setCornerRadius(h / 2.0f);
-                    int accent = ThemeManager.getAccentColor(self);
-                    shape.setColor(accent);
-                    sendButton.setBackgroundDrawable(shape);
-                    sendButton.setTextColor(0xFFFFFFFF);
-                }
-            }
-        });
+        // v261218-HOLO: Holo 风格（4dp 圆角、青蓝渐变），仍兼容 Android 2.3：
+        // 仅使用 API 1 的 GradientDrawable / setBackgroundDrawable。
+        boolean darkTheme = ThemeManager.isDark(this);
+        View composerBar = findViewById(R.id.composerBar);
+        if (composerBar != null) {
+            composerBar.setBackgroundResource(darkTheme
+                ? R.drawable.holo_composer_dark : R.drawable.holo_composer_light);
+        }
+        inputField.setBackgroundResource(darkTheme
+            ? R.drawable.holo_input_dark : R.drawable.holo_input_light);
+        inputField.setTextColor(darkTheme ? 0xFFE4EFF5 : 0xFF142026);
+        inputField.setHintTextColor(darkTheme ? 0xFF6C8492 : 0xFF7D909B);
+
+        float density = getResources().getDisplayMetrics().density;
+        android.graphics.drawable.GradientDrawable sendBg =
+            new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] { 0xFF3CB9E4, 0xFF1C8DB3 });
+        sendBg.setCornerRadius(4 * density + 0.5f);
+        sendBg.setStroke((int) (1 * density + 0.5f), 0xFF5BC8EC);
+        sendButton.setBackgroundDrawable(sendBg);
+        sendButton.setTextColor(0xFFFFFFFF);
 
         adapter = new ChatAdapter(this);
         listView.setAdapter(adapter);

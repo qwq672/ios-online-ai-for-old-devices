@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.view.View;
 import android.widget.AdapterView;
@@ -77,6 +78,30 @@ public class SettingsActivity extends Activity {
         themeSpinner = (Spinner) findViewById(R.id.themeSpinner);
         saveButton = (Button) findViewById(R.id.saveButton);
         resetButton = (Button) findViewById(R.id.clearChatButton);
+
+        // v261218-HOLO: Holo 顶栏返回 + 输入框/文字配色（兼容 Android 2.3）
+        Button backButton = (Button) findViewById(R.id.settingsBackButton);
+        if (backButton != null) {
+            backButton.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    finish();
+                }
+            });
+        }
+        boolean holoDark = ThemeManager.isDark(this);
+        int holoInputBg = holoDark ? R.drawable.holo_input_dark : R.drawable.holo_input_light;
+        int holoText = holoDark ? 0xFFE4EFF5 : 0xFF142026;
+        int holoHint = holoDark ? 0xFF6C8492 : 0xFF7D909B;
+        EditText[] holoFields = new EditText[] {
+            apiKeyField, baseURLField, modelField, promptField, maxTokensField
+        };
+        for (EditText f : holoFields) {
+            f.setBackgroundResource(holoInputBg);
+            f.setTextColor(holoText);
+            f.setHintTextColor(holoHint);
+        }
+        streamCheckBox.setTextColor(holoText);
 
         // v0.6: 新增控件（动态创建，不改 XML）
         // 流式刷新频率
@@ -288,6 +313,37 @@ public class SettingsActivity extends Activity {
                     .show();
             }
         });
+
+        // v261218-HOLO: 按钮/复选框统一 Holo 风格（API 1 GradientDrawable）
+        applyHoloButton(saveButton, true, holoDark);
+        applyHoloButton(resetButton, false, holoDark);
+        applyHoloButton(exportButton, false, holoDark);
+        applyHoloButton(importButton, false, holoDark);
+        applyHoloButton(colorPickerBtn, false, holoDark);
+        deepThinkingCheckBox.setTextColor(holoText);
+        webSearchCheckBox.setTextColor(holoText);
+        if (_mbedtlsCheckBox != null) _mbedtlsCheckBox.setTextColor(holoText);
+    }
+
+    /** v261218-HOLO: 主按钮=青蓝渐变，次按钮=石板底+1dp 细边。 */
+    private void applyHoloButton(Button b, boolean primary, boolean dark) {
+        if (b == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        int stroke = Math.max(1, (int) (density + 0.5f));
+        GradientDrawable d;
+        if (primary) {
+            d = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] { 0xFF3CB9E4, 0xFF1C8DB3 });
+            d.setStroke(stroke, 0xFF5BC8EC);
+            b.setTextColor(0xFFFFFFFF);
+        } else {
+            d = new GradientDrawable();
+            d.setColor(dark ? 0xFF1C2C36 : 0xFFFFFFFF);
+            d.setStroke(stroke, dark ? 0xFF354956 : 0xFFC9D5DC);
+            b.setTextColor(dark ? 0xFFC8D8E2 : 0xFF1A2C35);
+        }
+        d.setCornerRadius(4 * density + 0.5f);
+        b.setBackgroundDrawable(d);
     }
 
     private void updateTemperatureLabel(int progress) {

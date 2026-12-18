@@ -47,9 +47,10 @@ public class ChatAdapter extends BaseAdapter {
     public ChatAdapter(Context ctx) {
         this.context = ctx;
         float density = ctx.getResources().getDisplayMetrics().density;
-        this.padH = (int) (24 * density + 0.5f);
-        this.padV = (int) (14 * density + 0.5f);
-        this.cornerRadius = (int) (14 * density + 0.5f);  // v261116-14: 14dp 配合拟物化气泡
+        // v261218-HOLO: 信息密度更高的 Holo 间距（不再用拟物的大圆角/大留白）
+        this.padH = (int) (11 * density + 0.5f);
+        this.padV = (int) (9 * density + 0.5f);
+        this.cornerRadius = (int) (4 * density + 0.5f);
         // v0.6.5: 注入 accent 颜色到 MarkdownParser
         int idx = ThemeManager.getAccentColorIndex(ctx);
         MarkdownParser.setAccentColors(ThemeManager.getAccentLight(idx), ThemeManager.getAccentDark(idx));
@@ -143,8 +144,8 @@ public class ChatAdapter extends BaseAdapter {
                 0, 0, 0f);
             spacer.setLayoutParams(spacerLp);
 
-            // Inner bubble container: vertical LinearLayout holding the
-            // thinking + content TextViews.
+            // Inner card/bubble container: vertical LinearLayout holding the
+            // AI header + thinking + content TextViews.
             LinearLayout bubble = new LinearLayout(context);
             bubble.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams bubbleLp = new LinearLayout.LayoutParams(
@@ -154,28 +155,37 @@ public class ChatAdapter extends BaseAdapter {
             bubble.setLayoutParams(bubbleLp);
             bubble.setPadding(padH, padV, padH, padV);
 
-            // v0.6: 思考折叠 — toggle 按钮 + 可展开 thinking 文字
-            Button thinkingToggle = new Button(context);
-            thinkingToggle.setTextSize(12);
-            thinkingToggle.setPadding(8, 2, 8, 2);
+            // v261218-HOLO: AI 回复是「内容表面卡片」，带一行小铭牌；
+            // 用户消息/错误不显示铭牌。
+            TextView aiHeader = new TextView(context);
+            aiHeader.setTextSize(10);
+            aiHeader.setText("AI · AIAnyWhere");
+            aiHeader.setVisibility(View.GONE);
+
+            // v261218-HOLO: 思考折叠行改为 TextView（Holo 小字 + 三角），
+            // 不再用笨重的系统 Button。
+            TextView thinkingToggle = new TextView(context);
+            thinkingToggle.setTextSize(10);
+            thinkingToggle.setPadding(0, 3, 0, 4);
             thinkingToggle.setVisibility(View.GONE);
 
             TextView thinking = new TextView(context);
-            thinking.setTextSize(13);
+            thinking.setTextSize(11);
             LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
             thinking.setLayoutParams(tLp);
 
             TextView content = new TextView(context);
-            content.setTextSize(15);
-            content.setLineSpacing(0, 1.1f);
+            content.setTextSize(13);
+            content.setLineSpacing(0, 1.18f);
             content.setMovementMethod(LinkMovementMethod.getInstance());
             LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
             content.setLayoutParams(cLp);
 
+            bubble.addView(aiHeader);
             bubble.addView(thinkingToggle);
             bubble.addView(thinking);
             bubble.addView(content);
@@ -184,6 +194,7 @@ public class ChatAdapter extends BaseAdapter {
             h.root = root;
             h.spacer = spacer;
             h.bubble = bubble;
+            h.aiHeader = aiHeader;
             h.thinkingToggle = thinkingToggle;
             h.thinking = thinking;
             h.content = content;
@@ -194,49 +205,57 @@ public class ChatAdapter extends BaseAdapter {
         }
 
         boolean dark = isDarkCached();
+        float density = context.getResources().getDisplayMetrics().density;
+        int strokeW = Math.max(1, (int) (density + 0.5f)); // 1dp 细边
 
-        // Pick colors.
-        int bgColorRes, fgColorRes, thinkColorRes;
+        // v261218-HOLO: 语义色 —— 蓝=用户/当前/链接，面板=AI 内容表面，
+        // 错误用暗红淡底；全部用 GradientDrawable（API 1），兼容 Android 2.3。
+        int fgColor, thinkColor, accentColor;
         if (msg.error) {
-            bgColorRes = dark ? R.color.bg_bubble_error_dark : R.color.bg_bubble_error_light;
-            fgColorRes = dark ? R.color.text_error_dark : R.color.text_error_light;
-            thinkColorRes = fgColorRes;
-        } else if (msg.isUser()) {
-            bgColorRes = dark ? R.color.bg_bubble_user_dark : R.color.bg_bubble_user_light;
-            fgColorRes = dark ? R.color.text_user_dark : R.color.text_user_light;
-            thinkColorRes = fgColorRes;
-        } else {
-            bgColorRes = dark ? R.color.bg_bubble_ai_dark : R.color.bg_bubble_ai_light;
-            fgColorRes = dark ? R.color.text_ai_dark : R.color.text_ai_light;
-            thinkColorRes = dark ? R.color.text_thinking_dark : R.color.text_thinking_light;
-        }
-
-        int bgColor = context.getResources().getColor(bgColorRes);
-        int fgColor = context.getResources().getColor(fgColorRes);
-        int thinkColor = context.getResources().getColor(thinkColorRes);
-
-        // v261116-14: 拟物化气泡背景 — 用 drawable 资源（iOS 6 风格渐变 + 高光 + 边框）
-        // 按消息类型 + 主题选择对应 drawable
-        if (msg.error) {
-            // 错误：纯色（红色淡背景）
+            fgColor = dark ? 0xFFE58A80 : 0xFFB5463D;
+            thinkColor = fgColor;
+            accentColor = dark ? 0xFF33B5E5 : 0xFF1B93BF;
+            int fill = dark ? 0xFF3A1D1B : 0xFFFDECEA;
+            int stroke = dark ? 0xFF6A3833 : 0xFFE6C0BC;
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(bgColor);
+            bg.setColor(fill);
             bg.setCornerRadius(cornerRadius);
-            bg.setStroke(1, dark ? 0xFF3A1515 : 0xFFE8C0C0);
+            bg.setStroke(strokeW, stroke);
             h.bubble.setBackgroundDrawable(bg);
+            h.bubble.setPadding(padH, padV, padH, padV);
         } else if (msg.isUser()) {
-            // 用户气泡：绿色拟物化
-            int resId = dark ? R.drawable.bubble_user_skeuomorphic_dark : R.drawable.bubble_user_skeuomorphic;
-            h.bubble.setBackgroundDrawable(context.getResources().getDrawable(resId));
+            fgColor = 0xFFF2FBFE;
+            thinkColor = fgColor;
+            accentColor = dark ? 0xFF33B5E5 : 0xFF1B93BF;
+            GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] { 0xFF2B9CC6, 0xFF1A7DA3 });
+            bg.setCornerRadius((int) (4 * density + 0.5f));
+            bg.setStroke(strokeW, 0xFF46B7DE);
+            h.bubble.setBackgroundDrawable(bg);
+            h.bubble.setPadding(padH, (int) (8 * density + 0.5f), padH, (int) (8 * density + 0.5f));
         } else {
-            // AI 气泡：白色拟物化
-            int resId = dark ? R.drawable.bubble_ai_skeuomorphic_dark : R.drawable.bubble_ai_skeuomorphic;
-            h.bubble.setBackgroundDrawable(context.getResources().getDrawable(resId));
+            fgColor = dark ? 0xFFE4EFF5 : 0xFF142026;
+            thinkColor = dark ? 0xFF8FA6B4 : 0xFF5B6E7A;
+            accentColor = dark ? 0xFF33B5E5 : 0xFF1B93BF;
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(dark ? 0xFF162229 : 0xFFFFFFFF);
+            bg.setCornerRadius(cornerRadius);
+            bg.setStroke(strokeW, dark ? 0xFF283A45 : 0xFFD3DEE4);
+            h.bubble.setBackgroundDrawable(bg);
+            h.bubble.setPadding(padH, padV, padH, padV);
         }
         h.content.setTextColor(fgColor);
         h.thinking.setTextColor(thinkColor);
 
-        // Alignment: user right (spacer weight 0.18), AI/error left (spacer weight 0).
+        // AI 铭牌：只给 AI 正常回复显示
+        boolean showAiHeader = (!msg.isUser() && !msg.error);
+        h.aiHeader.setVisibility(showAiHeader ? View.VISIBLE : View.GONE);
+        if (showAiHeader) {
+            h.aiHeader.setTextColor(accentColor);
+        }
+
+        // Alignment: user right (spacer weight 0.18), AI/error full width.
         LinearLayout.LayoutParams spacerLp = (LinearLayout.LayoutParams) h.spacer.getLayoutParams();
         LinearLayout.LayoutParams bubbleLp = (LinearLayout.LayoutParams) h.bubble.getLayoutParams();
         if (msg.isUser()) {
@@ -251,11 +270,17 @@ public class ChatAdapter extends BaseAdapter {
 
         // Thinking text — v0.6.4: 状态存到 Message，避免 ViewHolder 复用陷阱
         String thinking = msg.thinking == null ? "" : msg.thinking;
-        if (thinking.length() > 0) {
+        if (thinking.length() > 0 && !msg.isUser()) {
             h.thinkingToggle.setVisibility(View.VISIBLE);
             h.thinking.setVisibility(msg.thinkingExpanded ? View.VISIBLE : View.GONE);
-            h.thinkingToggle.setText(msg.thinkingExpanded ? "思考 · 点击收起" : "思考 · 点击展开");
-            h.thinking.setText("[思考] " + thinking);
+            int tlen = thinking.length();
+            // 用 ASCII 符号避免 Android 2.3 老字体缺字形变豆腐块
+            String arrow = msg.thinkingExpanded ? "- " : "+ ";
+            h.thinkingToggle.setText(arrow + "思考 #1 · "
+                + (msg.thinkingExpanded ? "点击收起" : "点击展开")
+                + " — " + tlen + " 字");
+            h.thinkingToggle.setTextColor(thinkColor);
+            h.thinking.setText(thinking);
             // v0.6.4: 不再用 final 局部变量捕获，直接操作 Message
             final Message boundMsg = msg;
             h.thinkingToggle.setOnClickListener(new View.OnClickListener() {
@@ -388,7 +413,8 @@ public class ChatAdapter extends BaseAdapter {
         LinearLayout root;
         View spacer;
         LinearLayout bubble;
-        Button thinkingToggle;  // v0.6
+        TextView aiHeader;
+        TextView thinkingToggle;  // v261218-HOLO: 思考折叠行
         TextView thinking;
         TextView content;
     }

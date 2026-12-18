@@ -1,58 +1,63 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v261116-14: 拟物化主聊天布局（iOS 6 风格）
-     - 顶部栏：渐变背景 + 底部金属边框
-     - 列表：纹理背景
-     - 底部输入栏：渐变背景 + 圆角输入框 + 胶囊发送按钮 -->
+<!-- Holo (Android 4.0 / 2011-2012) chat screen, drawn with our own
+     drawables so it also runs on Android 2.3 (API 9). -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:background="?android:attr/windowBackground">
 
-    <!-- Top bar: 渐变背景拟物化 -->
+    <!-- Action bar: dark slate gradient + 2dp Holo blue underline -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="48dp"
+        android:layout_height="42dp"
         android:orientation="horizontal"
-        android:paddingLeft="10dp"
-        android:paddingRight="6dp"
+        android:paddingLeft="12dp"
+        android:paddingRight="4dp"
         android:gravity="center_vertical"
-        android:background="@drawable/navbar_bg">
+        android:background="@drawable/holo_actionbar_bg">
 
         <TextView
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="AIAnyWhere"
-            android:textSize="17sp"
+            android:textSize="15sp"
             android:textStyle="bold"
-            android:textColor="#1A1A1A"
-            android:shadowColor="#40FFFFFF"
-            android:shadowDx="0"
-            android:shadowDy="1"
-            android:shadowRadius="0" />
+            android:textColor="@color/holo_bar_ink"
+            android:singleLine="true" />
 
         <Button
             android:id="@+id/clearButton"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
+            android:layout_height="30dp"
             android:text="清空"
-            android:textSize="13sp"
-            android:textColor="#1A1A1A"
-            android:minWidth="48dp"
-            android:background="@android:drawable/btn_default" />
+            android:textSize="11sp"
+            android:textColor="#DDEBF4"
+            android:minWidth="40dp"
+            android:minHeight="0dp"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
+            android:background="#00000000" />
 
         <Button
             android:id="@+id/settingsButton"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
+            android:layout_height="30dp"
             android:text="设置"
-            android:textSize="13sp"
-            android:textColor="#1A1A1A"
-            android:minWidth="48dp"
-            android:layout_marginLeft="4dp"
-            android:background="@android:drawable/btn_default" />
+            android:textSize="11sp"
+            android:textColor="#DDEBF4"
+            android:minWidth="40dp"
+            android:minHeight="0dp"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
+            android:background="#00000000" />
     </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="2dp"
+        android:background="@color/holo_blue" />
 
     <ListView
         android:id="@+id/listView"
@@ -61,47 +66,58 @@
         android:layout_weight="1"
         android:divider="@null"
         android:dividerHeight="0dp"
-        android:padding="6dp"
+        android:paddingLeft="6dp"
+        android:paddingRight="6dp"
+        android:paddingTop="5dp"
+        android:paddingBottom="5dp"
         android:clipToPadding="false"
         android:transcriptMode="alwaysScroll"
         android:stackFromBottom="false"
         android:cacheColorHint="#00000000" />
 
-    <!-- 底部输入栏：渐变背景拟物化 -->
+    <!-- Composer: panel gradient + Holo input/button -->
     <LinearLayout
+        android:id="@+id/composerBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
-        android:padding="6dp"
-        android:gravity="center_vertical"
-        android:background="@drawable/navbar_bg">
+        android:paddingLeft="8dp"
+        android:paddingRight="8dp"
+        android:paddingTop="7dp"
+        android:paddingBottom="7dp"
+        android:gravity="bottom"
+        android:background="@drawable/holo_composer_dark">
 
         <EditText
             android:id="@+id/inputField"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:hint="输入消息…"
-            android:textColorHint="#808080"
+            android:hint="发消息…"
+            android:textColorHint="#6C8492"
             android:inputType="textMultiLine"
             android:maxLines="4"
-            android:textSize="15sp"
-            android:background="@drawable/input_field_skeuomorphic" />
+            android:minHeight="34dp"
+            android:textSize="13sp"
+            android:paddingLeft="9dp"
+            android:paddingRight="9dp"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
+            android:background="@drawable/holo_input_dark" />
 
         <Button
             android:id="@+id/sendButton"
             android:layout_width="wrap_content"
-            android:layout_height="44dp"
+            android:layout_height="34dp"
             android:text="发送"
             android:textColor="#FFFFFF"
             android:textStyle="bold"
-            android:textSize="15sp"
-            android:minWidth="68dp"
+            android:textSize="12sp"
+            android:minWidth="52dp"
+            android:minHeight="0dp"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
             android:layout_marginLeft="6dp"
-            android:background="@drawable/send_btn_skeuomorphic"
-            android:shadowColor="#40000000"
-            android:shadowDx="0"
-            android:shadowDy="1"
-            android:shadowRadius="0" />
+            android:background="#00000000" />
     </LinearLayout>
 </LinearLayout>
