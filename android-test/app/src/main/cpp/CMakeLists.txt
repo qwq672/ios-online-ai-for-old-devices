@@ -1,5 +1,20 @@
 cmake_minimum_required(VERSION 3.4.1)
 
+# v261218: 原生库必须按 API 9 (Android 2.3) 构建，否则 2.3 上 dlopen 会因
+# 较新 bionic 符号失败。NDK 工具链可能悄悄把低 API 钳高，这里显式拦截。
+if(ANDROID_PLATFORM_LEVEL)
+    message(STATUS "Native ANDROID_PLATFORM_LEVEL=${ANDROID_PLATFORM_LEVEL} (ANDROID_PLATFORM=${ANDROID_PLATFORM})")
+    if(ANDROID_PLATFORM_LEVEL GREATER 9)
+        message(FATAL_ERROR "Native lib must target API 9 for Android 2.3, got API ${ANDROID_PLATFORM_LEVEL}")
+    endif()
+elseif(ANDROID_PLATFORM)
+    message(STATUS "Native ANDROID_PLATFORM=${ANDROID_PLATFORM}")
+    string(REPLACE "android-" "" _ANDROID_API_LEVEL "${ANDROID_PLATFORM}")
+    if(_ANDROID_API_LEVEL GREATER 9)
+        message(FATAL_ERROR "Native lib must target API 9 for Android 2.3, got ${ANDROID_PLATFORM}")
+    endif()
+endif()
+
 # v261113: 共享 C 层（和 iOS 共享同一份源码）
 # v261116-7: 加入 markdown_ast.c + tool_call.c（之前漏了）
 add_library(aianywhere-native SHARED
