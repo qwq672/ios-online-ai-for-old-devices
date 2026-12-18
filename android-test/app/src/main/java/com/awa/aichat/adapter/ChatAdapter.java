@@ -255,16 +255,37 @@ public class ChatAdapter extends BaseAdapter {
             h.aiHeader.setTextColor(accentColor);
         }
 
-        // Alignment: user right (spacer weight 0.18), AI/error full width.
+        // Alignment: v261218 用户气泡改为按内容自适应宽度（最长 78% 屏宽），
+        // 靠右对齐；AI/错误卡片保持整行宽度。
         LinearLayout.LayoutParams spacerLp = (LinearLayout.LayoutParams) h.spacer.getLayoutParams();
         LinearLayout.LayoutParams bubbleLp = (LinearLayout.LayoutParams) h.bubble.getLayoutParams();
+        LinearLayout.LayoutParams contentLp = (LinearLayout.LayoutParams) h.content.getLayoutParams();
+        LinearLayout.LayoutParams thinkLp = (LinearLayout.LayoutParams) h.thinking.getLayoutParams();
         if (msg.isUser()) {
-            spacerLp.weight = 0.18f;
-            bubbleLp.weight = 0.82f;
+            int screenW = context.getResources().getDisplayMetrics().widthPixels;
+            int maxBubbleW = (int) Math.min(screenW * 0.78f,
+                440 * context.getResources().getDisplayMetrics().density);
+            int maxTextW = Math.max(40, maxBubbleW - 2 * padH);
+            spacerLp.width = 0;
+            spacerLp.weight = 1f;
+            bubbleLp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+            bubbleLp.weight = 0f;
+            contentLp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+            thinkLp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+            h.content.setMaxWidth(maxTextW);
+            h.thinking.setMaxWidth(maxTextW);
         } else {
+            spacerLp.width = 0;
             spacerLp.weight = 0f;
+            bubbleLp.width = 0;
             bubbleLp.weight = 1f;
+            contentLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            thinkLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            h.content.setMaxWidth(Integer.MAX_VALUE);
+            h.thinking.setMaxWidth(Integer.MAX_VALUE);
         }
+        h.content.setLayoutParams(contentLp);
+        h.thinking.setLayoutParams(thinkLp);
         h.spacer.setLayoutParams(spacerLp);
         h.bubble.setLayoutParams(bubbleLp);
 

@@ -30,6 +30,18 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  TAG, __VA_ARGS__)
 
 /**
+ * Java: static native boolean nativeAvailable()
+ * 只要本文件参与编译（HAS_MBEDTLS=1）即表示 mbedTLS 可用。
+ * 之前漏了这个符号，Java 静态初始化调它会抛 UnsatisfiedLinkError →
+ * available=false → NetworkService 永远回退系统 TLS（Android 2.3 报
+ * "SSL handshake aborted"）。v261218 补上。
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_awa_aichat_network_MbedTLSClient_nativeAvailable(JNIEnv *env, jclass cls) {
+    return JNI_TRUE;
+}
+
+/**
  * Native handle — 持有 mbedTLS 上下文
  * Java 端用 long 持有指针（Android 32 位上 long 是 64 位足够装指针）
  */

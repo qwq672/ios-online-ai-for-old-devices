@@ -6,6 +6,9 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
@@ -57,6 +60,21 @@ public class ChatActivity extends Activity implements NetworkService.Listener, C
     private boolean isStreaming = false;
 
     private SharedPreferences prefs;
+
+    // v261218: 流式刷新节流（真正使用设置里的 streamingInterval，避免每个 SSE
+    // 事件都 notifyDataSetChanged 整表重绘；完成/取消时强制收尾刷新）。
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private String pendingChunkText;
+    private String pendingThinkingText;
+    private boolean flushScheduled = false;
+    private long lastFlushAt = 0;
+    private final Runnable flushRunnable = new Runnable() {
+        @Override
+        public void run() {
+            flushScheduled = false;
+            flushNow();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -259,18 +277,68 @@ public class ChatActivity extends Activity implements NetworkService.Listener, C
 
     @Override
     public void onChunk(String fullText) {
-        adapter.updateLast(fullText);
-        listView.setSelection(adapter.getCount() - 1);
+        pendingChunkText = fullText;
+        scheduleUiFlush();
     }
 
     @Override
     public void onThinking(String thinkingText) {
-        adapter.updateLastThinking(thinkingText);
-        listView.setSelection(adapter.getCount() - 1);
+        pendingThinkingText = thinkingText;
+        scheduleUiFlush();
+    }
+
+    // v261218: 流式节流相关
+    private void scheduleUiFlush() {
+        int interval = prefs.getInt("streamingInterval", 300);
+        if (interval < 80) interval = 80;
+        long elapsed = SystemClock.uptimeMillis() - lastFlushAt;
+        long delay = interval - elapsed;
+        if (delay <= 0) {
+            flushNow();
+            return;
+        }
+        if (!flushScheduled) {
+            flushScheduled = true;
+            uiHandler.postDelayed(flushRunnable, delay);
+        }
+    }
+
+    private void flushNow() {
+        uiHandler.removeCallbacks(flushRunnable);
+        flushScheduled = false;
+        lastFlushAt = SystemClock.uptimeMillis();
+        boolean updated = false;
+        if (pendingThinkingText != null) {
+            adapter.updateLastThinking(pendingThinkingText);
+            pendingThinkingText = null;
+            updated = true;
+        }
+        if (pendingChunkText != null) {
+            adapter.updateLast(pendingChunkText);
+            pendingChunkText = null;
+            updated = true;
+        }
+        if (updated && adapter.getCount() > 0) {
+            listView.setSelection(adapter.getCount() - 1);
+        }
+    }
+
+    private void cancelPendingFlush() {
+        uiHandler.removeCallbacks(flushRunnable);
+        flushScheduled = false;
+        pendingChunkText = null;
+        pendingThinkingText = null;
     }
 
     @Override
     public void onFinish(String fullText, String thinking) {
+        cancelPendingFlush();
+        if (fullText != null && fullText.length() > 0) {
+            adapter.updateLast(fullText);
+        }
+        if (thinking != null && thinking.length() > 0) {
+            adapter.updateLastThinking(thinking);
+        }
         isStreaming = false;
         sendButton.setText("发送");
         if (fullText == null || fullText.length() == 0) {
@@ -283,6 +351,7 @@ public class ChatActivity extends Activity implements NetworkService.Listener, C
 
     @Override
     public void onError(String message) {
+        cancelPendingFlush();
         isStreaming = false;
         sendButton.setText("发送");
         String shown = message == null ? "未知错误" : message;
@@ -326,6 +395,8 @@ public class ChatActivity extends Activity implements NetworkService.Listener, C
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        cancelPendingFlush();
+        uiHandler.removeCallbacksAndMessages(null);
         networkService.setListener(null);  // v261103-35 fix #12: 释放 Activity 引用
         networkService.cancel();
     }

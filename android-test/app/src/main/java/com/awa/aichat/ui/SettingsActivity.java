@@ -48,6 +48,7 @@ public class SettingsActivity extends Activity {
     private static final String KEY_WEB_SEARCH = "web_search";  // v0.6: 联网搜索
 
     private EditText apiKeyField, baseURLField, modelField, promptField, maxTokensField;
+    private EditText tavilyKeyField;  // v261218: 联网搜索 key（之前只读不写，实际永远为空）
     private SeekBar temperatureSeek, intervalSeek;  // v0.6: intervalSeek
     private TextView temperatureLabel, intervalLabel;  // v0.6: intervalLabel
     private CheckBox streamCheckBox, deepThinkingCheckBox, webSearchCheckBox;  // v0.6
@@ -147,9 +148,23 @@ public class SettingsActivity extends Activity {
         toggleLayout.addView(webSearchCheckBox, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         mainLayout.addView(toggleLayout, saveIdx + 1);
 
+        // v261218: Tavily API Key 输入框 —— 之前设置里没有这个字段，web_search
+        // 打开时 searchKey 永远为空 → tools 永远不会发给模型。
+        tavilyKeyField = new EditText(this);
+        tavilyKeyField.setHint("Tavily API Key（联网搜索）");
+        tavilyKeyField.setSingleLine(true);
+        tavilyKeyField.setBackgroundResource(holoInputBg);
+        tavilyKeyField.setTextColor(holoText);
+        tavilyKeyField.setHintTextColor(holoHint);
+        tavilyKeyField.setPadding(10, 8, 10, 8);
+        LinearLayout.LayoutParams tavilyLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tavilyLp.topMargin = 8;
+        mainLayout.addView(tavilyKeyField, saveIdx + 2, tavilyLp);
+
         // v261116-7: mbedTLS 切换（仅当 native 库支持时显示）
         // v261116-8: 修复 saveIdx 计数 — 用 insertIdx 变量动态计算
-        int insertIdx = saveIdx + 2;
+        int insertIdx = saveIdx + 3;
         if (com.awa.aichat.network.MbedTLSClient.hasMbedTLS()) {
             CheckBox mbedtlsCheckBox = new CheckBox(this);
             mbedtlsCheckBox.setText("使用 mbedTLS (Android 2.3 TLS 1.2)");
@@ -201,6 +216,7 @@ public class SettingsActivity extends Activity {
         promptField.setText(prefs.getString(KEY_SYSTEM_PROMPT, "You are a helpful assistant."));
         int maxTok = prefs.getInt(KEY_MAX_TOKENS, 0);
         maxTokensField.setText(String.valueOf(maxTok));
+        tavilyKeyField.setText(prefs.getString("tavily_key", ""));
         streamCheckBox.setChecked(prefs.getBoolean(KEY_STREAM, true));
 
         // Temperature: stored as float (0.0 - 2.0), seek bar is 0..20 (step 0.1).
@@ -303,6 +319,7 @@ public class SettingsActivity extends Activity {
                             modelField.setText("gpt-3.5-turbo");
                             promptField.setText("You are a helpful assistant.");
                             maxTokensField.setText("0");
+                            tavilyKeyField.setText("");
                             streamCheckBox.setChecked(true);
                             temperatureSeek.setProgress(7);
                             updateTemperatureLabel(7);
@@ -363,15 +380,23 @@ public class SettingsActivity extends Activity {
     private void exportConversations() {
         String savedJson = prefs.getString("saved_messages", "");
         String json = "{\"version\":1,\"conversations\":[{\"id\":\"android\",\"title\":\"\u5bfc\u51fa\u5bf9\u8bdd\",\"messages\":" + (savedJson.length() > 0 ? savedJson : "[]") + "}]}";
-        android.content.ClipboardManager clip = (android.content.ClipboardManager) getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-        clip.setText(json);
-        Toast.makeText(this, "\u5bf9\u8bdd\u5df2\u5bfc\u51fa\u5230\u526a\u8d34\u677f\uff08" + json.length() + " \u5b57\u7b26\uff09", Toast.LENGTH_LONG).show();
+        try {
+            clipboardSetText(json);
+            Toast.makeText(this, "\u5bf9\u8bdd\u5df2\u5bfc\u51fa\u5230\u526a\u8d34\u677f\uff08" + json.length() + " \u5b57\u7b26\uff09", Toast.LENGTH_LONG).show();
+        } catch (Throwable e) {
+            Toast.makeText(this, "\u5bfc\u51fa\u5931\u8d25: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     // v0.6: 导入对话（从剪贴板）
     private void importConversations() {
-        android.content.ClipboardManager clip = (android.content.ClipboardManager) getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-        CharSequence text = clip.getText();
+        CharSequence text;
+        try {
+            text = clipboardGetText();
+        } catch (Throwable e) {
+            Toast.makeText(this, "\u8bfb\u53d6\u526a\u8d34\u677f\u5931\u8d25: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (text == null || text.length() == 0) {
             Toast.makeText(this, "\u526a\u8d34\u677f\u4e3a\u7a7a", Toast.LENGTH_SHORT).show();
             return;
@@ -390,6 +415,40 @@ public class SettingsActivity extends Activity {
         ed.putString("saved_messages", messagesJson);
         ed.apply();
         Toast.makeText(this, "\u5bf9\u8bdd\u5df2\u5bfc\u5165\uff08\u91cd\u542f app \u540e\u751f\u6548\uff09", Toast.LENGTH_LONG).show();
+    }
+
+    // v261218: 剪贴板兼容 Android 2.3（API 9/10 只有旧 android.text.ClipboardManager）
+    private void clipboardSetText(String text) {
+        if (android.os.Build.VERSION.SDK_INT >= 11) {
+            clipboardSetTextNewApi(text);
+        } else {
+            android.text.ClipboardManager oldClip = (android.text.ClipboardManager)
+                getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+            oldClip.setText(text);
+        }
+    }
+
+    private void clipboardSetTextNewApi(String text) {
+        android.content.ClipboardManager clip = (android.content.ClipboardManager)
+            getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+        clip.setPrimaryClip(android.content.ClipData.newPlainText("AIAnyWhere", text));
+    }
+
+    private CharSequence clipboardGetText() {
+        if (android.os.Build.VERSION.SDK_INT >= 11) {
+            return clipboardGetTextNewApi();
+        }
+        android.text.ClipboardManager oldClip = (android.text.ClipboardManager)
+            getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+        return oldClip.getText();
+    }
+
+    private CharSequence clipboardGetTextNewApi() {
+        android.content.ClipboardManager clip = (android.content.ClipboardManager)
+            getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+        if (clip == null || clip.getPrimaryClip() == null) return null;
+        if (clip.getPrimaryClip().getItemCount() <= 0) return null;
+        return clip.getPrimaryClip().getItemAt(0).getText();
     }
 
     // v0.6.4: 从外层 JSON 提取 messages 数组字符串
@@ -429,6 +488,7 @@ public class SettingsActivity extends Activity {
         ed.putInt(KEY_STREAMING_INTERVAL, intervalSeek.getProgress() + 160);
         ed.putBoolean(KEY_DEEP_THINKING, deepThinkingCheckBox.isChecked());
         ed.putBoolean(KEY_WEB_SEARCH, webSearchCheckBox.isChecked());
+        ed.putString("tavily_key", tavilyKeyField.getText().toString().trim());
         if (_mbedtlsCheckBox != null && _useMbedTlsKey != null) {
             ed.putBoolean(_useMbedTlsKey, _mbedtlsCheckBox.isChecked());
         }
