@@ -16,6 +16,62 @@
 
 static NSString *const kCellReuseID = @"HistoryCell";
 
+// v261219-UI: 摘要预处理 —— 去掉 Markdown 语法，只留纯文本。
+// 摘要场景只需要「这聊了什么」的可读预览，不需要格式标记。
+// 手动逐字符处理，避免 NSRegularExpression 在 iOS 5 上的开销与兼容问题。
+static NSString *HistoryStripMarkdown(NSString *raw)
+{
+    if (raw.length == 0) return raw;
+    NSMutableString *s = [NSMutableString stringWithString:raw];
+    // 图片 ![](alt) 整体移除；链接 [text](url) 保留 text
+    NSRange r;
+    while ((r = [s rangeOfString:@"!["]).location != NSNotFound) {
+        NSRange close = [s rangeOfString:@")" options:0
+                                   range:NSMakeRange(r.location, s.length - r.location)];
+        if (close.location == NSNotFound) break;
+        [s replaceCharactersInRange:NSMakeRange(r.location,
+             close.location + 1 - r.location) withString:@""];
+    }
+    while ((r = [s rangeOfString:@"]("]).location != NSNotFound) {
+        // 找到对应 '['，把 [text](url) 换成 text
+        NSRange open = [s rangeOfString:@"[" options:NSBackwardsSearch
+                                  range:NSMakeRange(0, r.location)];
+        NSRange close = [s rangeOfString:@")" options:0
+                                   range:NSMakeRange(r.location, s.length - r.location)];
+        if (open.location == NSNotFound || close.location == NSNotFound) break;
+        NSString *text = [s substringWithRange:
+            NSMakeRange(open.location + 1, r.location - open.location - 1)];
+        [s replaceCharactersInRange:NSMakeRange(open.location,
+             close.location + 1 - open.location) withString:text];
+    }
+    // 行首标记：# 标题、-/* 列表、> 引用
+    NSArray *lines = [s componentsSeparatedByString:@"\n"];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:lines.count];
+    for (NSString *line in lines) {
+        NSString *t = [line stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceCharacterSet]];
+        while (t.length > 0 &&
+               ([t hasPrefix:@"#"] || [t hasPrefix:@">"])) {
+            t = [[t substringFromIndex:1] stringByTrimmingCharactersInSet:
+                 [NSCharacterSet whitespaceCharacterSet]];
+        }
+        if (t.length > 1 &&
+            ([t hasPrefix:@"- "] || [t hasPrefix:@"* "] || [t hasPrefix:@"+ "])) {
+            t = [t substringFromIndex:2];
+        }
+        if (t.length > 0) [out addObject:t];
+    }
+    s = [NSMutableString stringWithString:[out componentsJoinedByString:@" "]];
+    // 行内标记：**粗体** *斜体* `代码` ~~删除线~~ → 直接删符号
+    [s replaceOccurrencesOfString:@"**" withString:@"" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"~~" withString:@"" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"`"  withString:@"" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"*"  withString:@"" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"\n" withString:@" " options:0 range:NSMakeRange(0, s.length)];
+    return [s stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
 #pragma mark - Classic shelf palette
 
 static UIColor *HistoryInkColor(void)
@@ -648,10 +704,10 @@ static CGFloat const kHistoryCardHFull    = 78.0f;   // 有摘要（2 行）
         plankHi.frame = CGRectMake(drawX, plankY, drawW, 1.0f);
 
         title.text = c ? [c displayTitle] : @"";
+        // v261219-UI: 摘要去 Markdown 语法（曾经直接把 **粗体** 等原始
+        // 标记带进列表预览）。HistoryStripMarkdown 内部已做换行归并。
         NSString *rawSnip = c.lastMessage ? [c.lastMessage content] : @"";
-        rawSnip = [rawSnip stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-        rawSnip = [rawSnip stringByTrimmingCharactersInSet:
-                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        rawSnip = HistoryStripMarkdown(rawSnip);
         snip.text = hasSnip ? rawSnip : @"";
         date.text = dateStr;
         return cell;

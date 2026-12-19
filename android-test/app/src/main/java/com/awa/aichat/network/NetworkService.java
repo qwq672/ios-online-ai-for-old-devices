@@ -469,25 +469,67 @@ public class NetworkService {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    private void notifyChunk(final String text, final int gen) {
-        mainHandler.post(new Runnable() {
-            @Override public void run() {
-                if (gen != generation) return;  // v0.6.6: 丢弃过期回调
-                if (listener != null) listener.onChunk(text);
+    // v261219-PERF: chunk/思考通知在源头合并。旧实现每个 SSE delta 都 new
+    // 一个 Runnable post 到主线程——而 ChatActivity 的 flush 本来就节流
+    // （默认 300ms），中间态 Runnable 全部白跑：高频对象分配 + 主线程
+    // 反复唤醒，在单核 2.3 设备上是流式期间的主要能耗来源。
+    // onChunk 语义是「至今全文」，listener 只取最新值，因此主线程只保留
+    // 最近一次待派发内容即可，中间 chunk 安全丢弃。
+    private final Object chunkLock = new Object();
+    private String pendingChunkText = null;
+    private String pendingThinkText = null;
+    private int pendingChunkGen = 0;
+    private boolean chunkFlushPosted = false;
+
+    private final Runnable chunkFlusher = new Runnable() {
+        @Override public void run() {
+            final String c, t; final int g;
+            synchronized (chunkLock) {
+                c = pendingChunkText;
+                t = pendingThinkText;
+                g = pendingChunkGen;
+                pendingChunkText = null;
+                pendingThinkText = null;
+                chunkFlushPosted = false;
             }
-        });
+            if (g != generation) return;  // v0.6.6: 丢弃过期回调
+            if (listener == null) return;
+            if (t != null) listener.onThinking(t);
+            if (c != null) listener.onChunk(c);
+        }
+    };
+
+    private void notifyChunk(final String text, final int gen) {
+        synchronized (chunkLock) {
+            pendingChunkText = text;
+            pendingChunkGen = gen;
+            if (chunkFlushPosted) return;
+            chunkFlushPosted = true;
+        }
+        mainHandler.post(chunkFlusher);
     }
 
     private void notifyThinking(final String text, final int gen) {
-        mainHandler.post(new Runnable() {
-            @Override public void run() {
-                if (gen != generation) return;
-                if (listener != null) listener.onThinking(text);
-            }
-        });
+        synchronized (chunkLock) {
+            pendingThinkText = text;
+            pendingChunkGen = gen;
+            if (chunkFlushPosted) return;
+            chunkFlushPosted = true;
+        }
+        mainHandler.post(chunkFlusher);
+    }
+
+    // 完成/出错前清掉尚未派发的流式中间态，避免旧 chunk 在 onFinish
+    // 之后到达、把最终文本回退成中间快照。
+    private void clearPendingChunks() {
+        synchronized (chunkLock) {
+            pendingChunkText = null;
+            pendingThinkText = null;
+        }
     }
 
     private void notifyFinish(final String text, final String thinking, final int gen) {
+        clearPendingChunks();  // v261219-PERF: 防旧 chunk 覆盖最终文本
         mainHandler.post(new Runnable() {
             @Override public void run() {
                 if (gen != generation) return;
@@ -497,6 +539,7 @@ public class NetworkService {
     }
 
     private void notifyError(final String msg, final int gen) {
+        clearPendingChunks();  // v261219-PERF: 同上
         mainHandler.post(new Runnable() {
             @Override public void run() {
                 if (gen != generation) return;

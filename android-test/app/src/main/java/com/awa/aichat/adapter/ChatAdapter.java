@@ -212,17 +212,23 @@ public class ChatAdapter extends BaseAdapter {
         // 错误用暗红淡底；全部用 GradientDrawable（API 1），兼容 Android 2.3。
         int fgColor, thinkColor, accentColor;
         if (msg.error) {
-            fgColor = dark ? 0xFFE58A80 : 0xFFB5463D;
+            // v261219-HOLO: 错误卡片去掉 Material 式平涂浅粉底，改 GB/Holo
+            // 时代语言——与用户气泡同族的纵向渐变 + 深描边 + 小圆角。
+            // 浅色：暖羊皮纸底 (#F6E4DE→#EECFC6)，砖红描边与文字；
+            // 深色：炭红面板 (#3F211C→#301713)，暗红描边、浅红文字。
+            fgColor = dark ? 0xFFE5978B : 0xFF8C3A30;
             thinkColor = fgColor;
             accentColor = dark ? 0xFF33B5E5 : 0xFF1B93BF;
-            int fill = dark ? 0xFF3A1D1B : 0xFFFDECEA;
-            int stroke = dark ? 0xFF6A3833 : 0xFFE6C0BC;
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(fill);
-            bg.setCornerRadius(cornerRadius);
+            int fillTop = dark ? 0xFF3F211C : 0xFFF6E4DE;
+            int fillBot = dark ? 0xFF301713 : 0xFFEECFC6;
+            int stroke = dark ? 0xFF7A443C : 0xFFC99084;
+            GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] { fillTop, fillBot });
+            bg.setCornerRadius((int) (4 * density + 0.5f));
             bg.setStroke(strokeW, stroke);
             h.bubble.setBackgroundDrawable(bg);
-            h.bubble.setPadding(padH, padV, padH, padV);
+            h.bubble.setPadding(padH, (int) (8 * density + 0.5f), padH, (int) (8 * density + 0.5f));
         } else if (msg.isUser()) {
             fgColor = 0xFFF2FBFE;
             thinkColor = fgColor;
@@ -238,8 +244,12 @@ public class ChatAdapter extends BaseAdapter {
             fgColor = dark ? 0xFFE4EFF5 : 0xFF142026;
             thinkColor = dark ? 0xFF8FA6B4 : 0xFF5B6E7A;
             accentColor = dark ? 0xFF33B5E5 : 0xFF1B93BF;
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(dark ? 0xFF162229 : 0xFFFFFFFF);
+            // v261219-HOLO: AI 面板加微弱纵向渐变（顶亮底暗），
+            // 与用户气泡/错误卡片的 Holo 高光语言统一，不再平涂。
+            GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                dark ? new int[] { 0xFF1A2830, 0xFF141E25 }
+                     : new int[] { 0xFFFFFFFF, 0xFFF2F6F9 });
             bg.setCornerRadius(cornerRadius);
             bg.setStroke(strokeW, dark ? 0xFF283A45 : 0xFFD3DEE4);
             h.bubble.setBackgroundDrawable(bg);

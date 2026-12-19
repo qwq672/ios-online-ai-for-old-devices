@@ -109,12 +109,25 @@ static UIColor *DrawerBlueEdgeColor(void)
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
     CGRect b = self.bounds;
-    [iOS6Theme drawLinearGradientInRect:b
-                                context:ctx
-                               topColor:[iOS6Theme colorWithHex:@"#3D2C20"]
-                            bottomColor:[iOS6Theme colorWithHex:@"#1C120C"]];
+    // v261219-UI: 浅色模式用「受光的浅植鞣革」——暖奶咖渐变 +
+    // 顶部环境光，缝线用深棕而不是白色（浅底上白缝线会隐形）。
+    // 深色保持原有深棕革。
+    BOOL dark = [iOS6Theme isDarkMode];
+    if (dark) {
+        [iOS6Theme drawLinearGradientInRect:b
+                                    context:ctx
+                                   topColor:[iOS6Theme colorWithHex:@"#3D2C20"]
+                                bottomColor:[iOS6Theme colorWithHex:@"#1C120C"]];
+    } else {
+        // 顶部受光 → 底部自然落影（光从上方打在皮面上）
+        [iOS6Theme drawLinearGradientInRect:b
+                                    context:ctx
+                                   topColor:[iOS6Theme colorWithHex:@"#A8845F"]
+                                bottomColor:[iOS6Theme colorWithHex:@"#7A5B3F"]];
+    }
     // 细竖纹（皮革/木纹感，低对比度）
-    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.0f alpha:0.06f].CGColor);
+    CGContextSetStrokeColorWithColor(ctx,
+        [UIColor colorWithWhite:0.0f alpha:(dark ? 0.06f : 0.09f)].CGColor);
     CGContextSetLineWidth(ctx, 1.0f);
     for (CGFloat x = 6.0f; x < b.size.width; x += 9.0f) {
         CGContextMoveToPoint(ctx, x, 0.0f);
@@ -128,9 +141,16 @@ static UIColor *DrawerBlueEdgeColor(void)
         UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:sr cornerRadius:8.0f];
         CGFloat dash[2] = { 4.0f, 3.0f };
         [p setLineDash:dash count:2 phase:0.0f];
-        [[UIColor colorWithWhite:1.0f alpha:0.15f] setStroke];
+        if (dark) {
+            [[UIColor colorWithWhite:1.0f alpha:0.15f] setStroke];
+        } else {
+            // 浅革配深棕缝线（真实皮具的撞色车线）
+            [[iOS6Theme colorWithHex:@"#4A3423"] setStroke];
+            CGContextSetAlpha(ctx, 0.55f);
+        }
         [p setLineWidth:1.0f];
         [p stroke];
+        CGContextSetAlpha(ctx, 1.0f);
     }
 }
 
@@ -696,9 +716,10 @@ static NSInteger const kMaxRecent = 6;
     BOOL classic = [self _usesClassicDrawerStyle];
     if (_sheetBgView) _sheetBgView.hidden = !classic;
     if (classic) {
-        // 2011 概念稿：皮革抽屉背景（DrawerLeatherBackgroundView 负责绘制），
-        // 不随 App 深浅模式变化。
-        _sheetView.backgroundColor = [iOS6Theme colorWithHex:@"#2B1D14"];
+        // 2011 概念稿：皮革抽屉背景（DrawerLeatherBackgroundView 负责绘制）。
+        // v261219-UI: 浅色模式用浅植鞣革兜底色（与 drawRect 的浅革渐变同族）。
+        _sheetView.backgroundColor = [iOS6Theme colorWithHex:
+            ([iOS6Theme isDarkMode] ? @"#2B1D14" : @"#8A6B4F")];
         _navBar.barStyle = UIBarStyleBlack;
         _menuTable.backgroundColor = [UIColor clearColor];
         _menuTable.backgroundView = nil;
@@ -818,6 +839,8 @@ static NSInteger const kMaxRecent = 6;
 - (void)_themeChanged
 {
     [self _styleSheet];
+    // v261219-UI: 皮革背景已分深浅模式，主题切换必须触发重绘。
+    [_sheetBgView setNeedsDisplay];
     [self _layoutMainAndSheet];
     if (_open && ![self _isPadPersistentSidebar]) {
         UIStatusBarStyle menuStyle = [self _usesClassicDrawerStyle]

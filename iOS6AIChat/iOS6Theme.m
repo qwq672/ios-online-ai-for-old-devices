@@ -1382,7 +1382,13 @@ static UIColor *ClassicCardBorderCColor(void)
 + (UIColor *)classicLeatherBackgroundColor
 {
     if (IsIOS7OrLater()) return [self pinstripeBackground];
-    static NSString *key = @"classic_leather_pattern";
+    // v261219-UI: 浅色模式改用「浅色植鞣革」——暖调奶咖底 + 顶部受光 +
+    // 更深的纹理勾线。皮革是本 App 的签名材质，深浅两版都是皮革，
+    // 但浅色版必须是真实浅色皮具的质感（暖、受光、纹理可见），
+    // 而不是深色版的反色。缓存 key 带模式后缀。
+    BOOL dark = [self isDarkMode];
+    NSString *key = dark ? @"classic_leather_pattern_dark"
+                         : @"classic_leather_pattern_light";
     NSMutableDictionary *cache = [self _themeImageCache];
     UIColor *cached = [cache objectForKey:key];
     if (cached) return cached;
@@ -1392,13 +1398,49 @@ static UIColor *ClassicCardBorderCColor(void)
     if (scale < 1) scale = 1;
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(W, H), YES, scale);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (!ctx) { UIGraphicsEndImageContext(); return [self colorWithHex:@"#33241A"]; }
-    CGContextSetFillColorWithColor(ctx, [[self colorWithHex:@"#34241A"] CGColor]);
+    if (!ctx) {
+        UIGraphicsEndImageContext();
+        return [self colorWithHex:(dark ? @"#33241A" : @"#8A6B4F")];
+    }
+    // 底色：深色 #34241A（深棕革）/ 浅色 #8A6B4F（奶咖植鞣革，暖调）
+    CGContextSetFillColorWithColor(ctx,
+        [[self colorWithHex:(dark ? @"#34241A" : @"#8A6B4F")] CGColor]);
     CGContextFillRect(ctx, CGRectMake(0, 0, W, H));
-    // 细竖纹（皮革颗粒感，低对比）
+
+    if (!dark) {
+        // 顶部受光：模拟环境光从上方照在皮面上（自上而下的白色渐隐）
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        if (space) {
+            CGColorRef hi = CGColorRetain([UIColor colorWithWhite:1.0f alpha:0.14f].CGColor);
+            CGColorRef lo = CGColorRetain([UIColor colorWithWhite:1.0f alpha:0.0f].CGColor);
+            if (hi && lo) {
+                const void *vals[] = { hi, lo };
+                CFArrayRef colors = CFArrayCreate(kCFAllocatorDefault, vals, 2,
+                                                  &kCFTypeArrayCallBacks);
+                if (colors) {
+                    CGFloat locs[] = { 0.0f, 1.0f };
+                    CGGradientRef grad = CGGradientCreateWithColors(space, colors, locs);
+                    if (grad) {
+                        // 光只打在 tile 上半，平铺时形成柔和的呼吸感
+                        CGContextDrawLinearGradient(ctx, grad,
+                            CGPointMake(0, 0), CGPointMake(0, H * 0.6f), 0);
+                        CGGradientRelease(grad);
+                    }
+                    CFRelease(colors);
+                }
+            }
+            if (lo) CGColorRelease(lo);
+            if (hi) CGColorRelease(hi);
+            CGColorSpaceRelease(space);
+        }
+    }
+
+    // 细竖纹（皮革颗粒感）：浅色皮革的纹理必须用更深的勾线，
+    // 否则在浅底上会消失成纯色塑料。
     for (CGFloat x = 3.0f; x < W; x += 7.0f) {
         BOOL lighter = (((int)x) % 2 == 0);
-        CGFloat alpha = lighter ? 0.045f : 0.075f;
+        CGFloat alpha = dark ? (lighter ? 0.045f : 0.075f)
+                             : (lighter ? 0.06f : 0.12f);
         CGContextSetStrokeColorWithColor(ctx,
             [UIColor colorWithWhite:(lighter ? 1.0f : 0.0f) alpha:alpha].CGColor);
         CGContextSetLineWidth(ctx, 1.0f);
@@ -1411,7 +1453,8 @@ static UIColor *ClassicCardBorderCColor(void)
         CGFloat y = (CGFloat)((k * 17 + 5) % 61) + 1.0f;
         CGFloat x0 = (CGFloat)((k * 23 + 3) % 40);
         CGFloat len = 10.0f + (CGFloat)((k * 7) % 14);
-        CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.0f alpha:0.06f].CGColor);
+        CGContextSetStrokeColorWithColor(ctx,
+            [UIColor colorWithWhite:0.0f alpha:(dark ? 0.06f : 0.10f)].CGColor);
         CGContextSetLineWidth(ctx, 1.0f);
         CGContextMoveToPoint(ctx, x0, y);
         CGContextAddLineToPoint(ctx, x0 + len, y);
@@ -1419,7 +1462,8 @@ static UIColor *ClassicCardBorderCColor(void)
     }
     UIImage *tile = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
-    UIColor *pat = tile ? [UIColor colorWithPatternImage:tile] : [self colorWithHex:@"#34241A"];
+    UIColor *pat = tile ? [UIColor colorWithPatternImage:tile]
+                        : [self colorWithHex:(dark ? @"#34241A" : @"#8A6B4F")];
     if (pat) [cache setObject:pat forKey:key];
     return pat;
 }
