@@ -1460,6 +1460,35 @@ static UIColor *ClassicCardBorderCColor(void)
         CGContextAddLineToPoint(ctx, x0 + len, y);
         CGContextStrokePath(ctx);
     }
+
+    // v261219-2-UI: 皮革毛孔噪点。等距竖纹单独存在时读作「木板/纸板」
+    // （真机截图反馈），补上不规则细颗粒才是皮革。用 kNoiseCells 确定性
+    // 取点：每 4x4pt 格放一粒 1pt 明点 + 一粒 1pt 暗点，明暗成对、位置
+    // 错开，平铺无接缝感。浅色皮革的颗粒 alpha 略高（浅底上必须可见）。
+    {
+        CGFloat dot = 1.0f;
+        CGFloat cell = 4.0f;
+        CGFloat darkA  = dark ? 0.10f : 0.13f;
+        CGFloat lightA = dark ? 0.035f : 0.10f;
+        for (NSUInteger i = 0; i < 24; i += 2) {
+            CGFloat gx = (CGFloat)kNoiseCells[i];
+            CGFloat gy = (CGFloat)kNoiseCells[i + 1];
+            // 暗点
+            CGContextSetFillColorWithColor(ctx,
+                [UIColor colorWithWhite:0.0f alpha:darkA].CGColor);
+            CGContextFillRect(ctx, CGRectMake(
+                (CGFloat)((int)(gx * 3.7f + i) % (int)(W / cell)) * cell + 0.5f,
+                (CGFloat)((int)(gy * 2.9f + i * 3) % (int)(H / cell)) * cell + 1.5f,
+                dot, dot));
+            // 明点（错半格，模拟皮面受光的毛孔高光）
+            CGContextSetFillColorWithColor(ctx,
+                [UIColor colorWithWhite:1.0f alpha:lightA].CGColor);
+            CGContextFillRect(ctx, CGRectMake(
+                (CGFloat)((int)(gx * 2.3f + i * 5) % (int)(W / cell)) * cell + 2.5f,
+                (CGFloat)((int)(gy * 4.1f + i) % (int)(H / cell)) * cell + 0.5f,
+                dot, dot));
+        }
+    }
     UIImage *tile = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     UIColor *pat = tile ? [UIColor colorWithPatternImage:tile]

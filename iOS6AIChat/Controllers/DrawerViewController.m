@@ -135,6 +135,21 @@ static UIColor *DrawerBlueEdgeColor(void)
     }
     CGContextStrokePath(ctx);
 
+    // v261219-2-UI: 皮革毛孔噪点 —— 等距竖纹单独存在时读作「木板」，
+    // 不规则明暗颗粒才是皮革。算术散点（无表、确定性），明暗成对。
+    {
+        CGFloat darkA  = dark ? 0.10f : 0.12f;
+        CGFloat lightA = dark ? 0.035f : 0.09f;
+        for (NSInteger i = 0; i < 90; i++) {
+            CGFloat px = (CGFloat)((i * 37 + 11) % 251) / 251.0f * b.size.width;
+            CGFloat py = (CGFloat)((i * 53 + 7)  % 241) / 241.0f * b.size.height;
+            CGContextSetFillColorWithColor(ctx,
+                [UIColor colorWithWhite:(i % 2 == 0 ? 0.0f : 1.0f)
+                                  alpha:(i % 2 == 0 ? darkA : lightA)].CGColor);
+            CGContextFillRect(ctx, CGRectMake(px, py, 1.0f, 1.0f));
+        }
+    }
+
     // 虚线缝线内框
     CGRect sr = CGRectInset(b, 5.0f, 5.0f);
     if (sr.size.width > 12.0f && sr.size.height > 12.0f) {
