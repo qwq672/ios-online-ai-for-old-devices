@@ -2,9 +2,14 @@
 //  MbedTLSHTTPClient.m
 //  iOS6AIChat
 //
-//  v261103-25: mbedTLS HTTP 客户端实现
-//  自带 TLS 1.2 栈，绕过 iOS 6 SecureTransport 的所有 bug
-//  支持 SSE 流式响应 + 后台线程 TLS 握手
+//  v261223-1: unified exchange core for async SSE and sync tool/image/HTML IO.
+//  - http:// (plain TCP) and https:// (mbedTLS) supported
+//  - 301/302/303/307/308 redirects followed internally (up to 5 hops)
+//  - IPv6 literals, non-default ports in Host header, fragment stripping,
+//    non-ASCII / space percent-encoding in request path
+//  - no duplicate Host / Content-Length / Accept-Encoding / Connection headers
+//  - chunked decoding + Content-Length early completion + 1xx interim skip
+//  - gzip decompression for sync responses (zlib)
 //
 
 #import "MbedTLSHTTPClient.h"
@@ -12,46 +17,275 @@
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/ctr_drbg.h>
-#include <mbedtls/x509_crt.h>
 #include <mbedtls/error.h>
-#include <sys/socket.h>   // v261103-26: shutdown() for cancel
+#include <sys/socket.h>
+#include <unistd.h>
+#include <string.h>
+#include <zlib.h>
 
-// iOS 系统证书（用于验证服务器证书）
-#include <Security/Security.h>
+typedef int (*AIHTTPSendFn)(void *ctx, const unsigned char *buf, size_t len);
+typedef int (*AIHTTPRecvTimeoutFn)(void *ctx, unsigned char *buf, size_t len, uint32_t timeout);
+
+static int ai_ssl_send_wrap(void *ctx, const unsigned char *buf, size_t len)
+{
+    return mbedtls_ssl_write((mbedtls_ssl_context *)ctx, buf, len);
+}
+
+static int ai_ssl_recv_wrap(void *ctx, unsigned char *buf, size_t len, uint32_t timeoutMs)
+{
+    (void)timeoutMs;
+    return mbedtls_ssl_read((mbedtls_ssl_context *)ctx, buf, len);
+}
+
+static NSData *ai_inflate_data(NSData *data, BOOL gzip)
+{
+    if (!data || [data length] == 0) return data;
+    z_stream strm;
+    memset(&strm, 0, sizeof(strm));
+    if (inflateInit2(&strm, gzip ? (15 + 16) : (15 + 32)) != Z_OK) return nil;
+    NSMutableData *out = [NSMutableData data];
+    strm.next_in = (Bytef *)[data bytes];
+    strm.avail_in = (uInt)[data length];
+    unsigned char outBuf[32768];
+    int ret = Z_OK;
+    while (ret == Z_OK) {
+        strm.next_out = outBuf;
+        strm.avail_out = sizeof(outBuf);
+        ret = inflate(&strm, Z_NO_FLUSH);
+        NSUInteger produced = sizeof(outBuf) - strm.avail_out;
+        if (produced > 0) [out appendBytes:outBuf length:produced];
+        if (ret == Z_STREAM_END) break;
+        if (ret != Z_OK) break;
+        if ([out length] > 64 * 1024 * 1024) break;
+    }
+    inflateEnd(&strm);
+    if (ret != Z_STREAM_END) return nil;
+    return out;
+}
+
+static NSString *ai_percent_encode_path(NSString *path)
+{
+    if (!path) return @"/";
+    NSData *utf8 = [path dataUsingEncoding:NSUTF8StringEncoding];
+    const unsigned char *bytes = (const unsigned char *)[utf8 bytes];
+    NSUInteger len = [utf8 length];
+    NSMutableString *out = [NSMutableString stringWithCapacity:len + 16];
+    const char *hex = "0123456789ABCDEF";
+    const char *allowed = "-._~:/?[]@!$&'()*+,;=";
+    for (NSUInteger i = 0; i < len; i++) {
+        unsigned char c = bytes[i];
+        BOOL keep = NO;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            keep = YES;
+        } else if (c < 128 && strchr(allowed, c) != NULL) {
+            keep = YES;
+        } else if (c == '%' && i + 2 < len) {
+            unsigned char h1 = bytes[i + 1], h2 = bytes[i + 2];
+            BOOL hex1 = (h1 >= '0' && h1 <= '9') || (h1 >= 'a' && h1 <= 'f') || (h1 >= 'A' && h1 <= 'F');
+            BOOL hex2 = (h2 >= '0' && h2 <= '9') || (h2 >= 'a' && h2 <= 'f') || (h2 >= 'A' && h2 <= 'F');
+            keep = hex1 && hex2;
+        }
+        if (keep) [out appendFormat:@"%c", (char)c];
+        else [out appendFormat:@"%%%c%c", hex[(c >> 4) & 0xF], hex[c & 0xF]];
+    }
+    return out;
+}
+
+#pragma mark - AIBodyDecoder
+
+@interface AIBodyDecoder : NSObject {
+@public
+    BOOL _isChunked;
+    BOOL _noBody;
+    BOOL _done;
+    long long _expectedLen;
+    long long _received;
+    NSInteger _state; // 0=size line, 1=chunk data, 2=chunk CRLF, 3=done
+    long long _chunkRemaining;
+    NSMutableData *_buf;
+}
+- (id)initWithHeaders:(NSDictionary *)headers status:(NSInteger)status;
+- (BOOL)feedData:(NSData *)input output:(NSData **)output error:(NSError **)error;
+- (BOOL)isComplete;
+@end
+
+@implementation AIBodyDecoder
+
+- (id)initWithHeaders:(NSDictionary *)headers status:(NSInteger)status
+{
+    self = [super init];
+    if (self) {
+        NSString *te = [headers objectForKey:@"transfer-encoding"];
+        _isChunked = [te rangeOfString:@"chunked" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        _noBody = (status == 204 || status == 304);
+        _expectedLen = -1;
+        if (!_isChunked) {
+            NSString *cl = [headers objectForKey:@"content-length"];
+            if (cl) {
+                long long v = [cl longLongValue];
+                if (v >= 0 && v <= 1024LL * 1024 * 1024) _expectedLen = v;
+            }
+        }
+        _state = 0;
+        _chunkRemaining = -1;
+        _received = 0;
+        _done = (_noBody || (!_isChunked && _expectedLen == 0));
+        _buf = [[NSMutableData alloc] init];
+    }
+    return self;
+}
+
+- (BOOL)isComplete
+{
+    if (_done || _noBody) return YES;
+    if (_isChunked) return NO;
+    if (_expectedLen >= 0) return _received >= _expectedLen;
+    return NO;
+}
+
+- (BOOL)feedData:(NSData *)input output:(NSData **)output error:(NSError **)error
+{
+    if (output) *output = nil;
+    if (_noBody || _done || [input length] == 0) return YES;
+
+    if (!_isChunked) {
+        NSData *emit = input;
+        if (_expectedLen >= 0 && _received + (long long)[input length] > _expectedLen) {
+            NSUInteger keepN = (NSUInteger)(_expectedLen - _received);
+            if (keepN > 0) emit = [input subdataWithRange:NSMakeRange(0, keepN)];
+            else emit = nil;
+        }
+        if (emit && [emit length] > 0) {
+            _received += (long long)[emit length];
+            if (output) *output = emit;
+        }
+        if (_expectedLen >= 0 && _received >= _expectedLen) _done = YES;
+        return YES;
+    }
+
+    [_buf appendData:input];
+    const char *p = (const char *)[_buf bytes];
+    NSUInteger len = [_buf length];
+    NSUInteger consumed = 0;
+    NSMutableData *decoded = [NSMutableData data];
+
+    while (consumed < len && !_done) {
+        if (_state == 0) {
+            NSUInteger lineEnd = consumed;
+            BOOL found = NO;
+            while (lineEnd < len) {
+                if (p[lineEnd] == '\n') { found = YES; break; }
+                lineEnd++;
+            }
+            if (!found) {
+                if (len - consumed > 8192) {
+                    if (error) *error = [NSError errorWithDomain:@"MbedTLSHTTP" code:-10 userInfo:@{NSLocalizedDescriptionKey: @"chunk size line too long"}];
+                    return NO;
+                }
+                break;
+            }
+            NSString *line = [[[NSString alloc] initWithBytes:p + consumed length:lineEnd - consumed encoding:NSUTF8StringEncoding] autorelease];
+            NSRange semi = [line rangeOfString:@";"];
+            NSString *hex = semi.location != NSNotFound ? [line substringToIndex:semi.location] : line;
+            hex = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            unsigned long long csz = 0;
+            NSScanner *scan = [NSScanner scannerWithString:hex];
+            BOOL okScan = [hex length] > 0 && [scan scanHexLongLong:&csz] && [scan isAtEnd];
+            consumed = lineEnd + 1;
+            if (!okScan) {
+                if (error) *error = [NSError errorWithDomain:@"MbedTLSHTTP" code:-11 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"bad chunk size: %@", hex]}];
+                return NO;
+            }
+            if (csz == 0) {
+                _done = YES;
+                _state = 3;
+                break;
+            }
+            if (csz > 64ULL * 1024 * 1024) {
+                if (error) *error = [NSError errorWithDomain:@"MbedTLSHTTP" code:-12 userInfo:@{NSLocalizedDescriptionKey: @"chunk too large"}];
+                return NO;
+            }
+            _chunkRemaining = (long long)csz;
+            _state = 1;
+        } else if (_state == 1) {
+            NSUInteger avail = len - consumed;
+            NSUInteger take = avail < (NSUInteger)_chunkRemaining ? avail : (NSUInteger)_chunkRemaining;
+            [decoded appendBytes:p + consumed length:take];
+            consumed += take;
+            _chunkRemaining -= (long long)take;
+            if (_chunkRemaining == 0) _state = 2;
+        } else if (_state == 2) {
+            unsigned char c0 = (unsigned char)p[consumed];
+            if (c0 == '\n') {
+                consumed += 1;
+                _state = 0;
+            } else if (c0 == '\r') {
+                if (consumed + 1 >= len) break;
+                consumed += 2;
+                _state = 0;
+            } else {
+                consumed += 1;
+                _state = 0;
+            }
+        } else {
+            _done = YES;
+            break;
+        }
+    }
+
+    if (consumed > 0) {
+        [_buf replaceBytesInRange:NSMakeRange(0, consumed) withBytes:NULL length:0];
+    }
+    if ([decoded length] > 0) {
+        _received += (long long)[decoded length];
+        if (output) *output = decoded;
+    }
+    return YES;
+}
+
+- (void)dealloc
+{
+    [_buf release];
+    [super dealloc];
+}
+
+@end
+
+#pragma mark - MbedTLSHTTPClient
 
 @interface MbedTLSHTTPClient ()
 @property (nonatomic, retain) NSThread *networkThread;
 @property (nonatomic, assign) volatile BOOL cancelled;
-@property (nonatomic, assign) volatile int socketFd;  // v261103-26: cancel 时 shutdown
+@property (nonatomic, assign) volatile int socketFd;
 @property (nonatomic, retain) NSURL *requestURL;
 @property (nonatomic, copy) NSString *requestMethod;
 @property (nonatomic, retain) NSDictionary *requestHeaders;
 @property (nonatomic, retain) NSData *requestBody;
-@property (nonatomic, assign) BOOL statusCodeSent;
 @end
 
 @implementation MbedTLSHTTPClient
 
+- (id)init
+{
+    self = [super init];
+    if (self) {
+        _timeoutInterval = 300.0;
+        _socketFd = 0;
+    }
+    return self;
+}
+
 - (void)startRequest:(NSURL *)url method:(NSString *)method headers:(NSDictionary *)headers body:(NSData *)body
 {
-    // v261103-35 fix #1: 去掉外层 retain/copy — property setter 已 retain/copy
     self.requestURL = url;
     self.requestMethod = method;
     self.requestHeaders = headers;
     self.requestBody = body;
     self.cancelled = NO;
-    self.statusCodeSent = NO;
-    // v261122-3: 重置 chunked 解码状态
-    _chunked = NO;
-    _chunkRemaining = -1;
-    if (_chunkBuf) { [_chunkBuf release]; _chunkBuf = nil; }
-    _chunkBuf = [[NSMutableData alloc] init];
-    // v261207-B82: 重置主线程投递合并缓冲。
     if (_pendingOut) { [_pendingOut release]; _pendingOut = nil; }
     _pendingOut = [[NSMutableData alloc] init];
     _flushScheduled = NO;
 
-    // 在后台线程跑 TLS（阻塞操作）
     self.networkThread = [[[NSThread alloc] initWithTarget:self
                                                   selector:@selector(_runRequest)
                                                     object:nil] autorelease];
@@ -61,591 +295,642 @@
 - (void)cancel
 {
     self.cancelled = YES;
-    // v261103-26: shutdown socket 让 mbedtls_ssl_read 立即返回
-    // v261122-3: 加锁并"取出即清零"，避免 cleanup 线程 free/复用 fd 后
-    // shutdown 误伤新请求的 socket（竞态）。
     int fd = -1;
     @synchronized(self) {
         fd = (int)self.socketFd;
         self.socketFd = 0;
     }
-    if (fd > 0) {
-        shutdown(fd, SHUT_RDWR);
+    if (fd > 0) shutdown(fd, SHUT_RDWR);
+}
+
+- (void)_setActiveSocketFd:(int)fd
+{
+    BOOL cancelledNow = NO;
+    @synchronized(self) {
+        self.socketFd = fd;
+        cancelledNow = self.cancelled;
     }
+    if (fd > 0 && cancelledNow) shutdown(fd, SHUT_RDWR);
 }
 
 - (void)_runRequest
 {
-    @autoreleasepool {
-        [self _doTLSRequest];
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    NSString *currentURLStr = [[self.requestURL absoluteString] copy];
+    NSString *method = [self.requestMethod length] > 0 ? [self.requestMethod copy] : [@"POST" copy];
+    NSData *body = [self.requestBody retain];
+    NSDictionary *reqHeaders = [self.requestHeaders retain];
+    NSTimeInterval timeout = self.timeoutInterval > 0 ? self.timeoutInterval : 300.0;
+
+    NSError *lastError = nil;
+    BOOL finishedOK = NO;
+
+    for (int hop = 0; hop <= 5; hop++) {
+        if (self.cancelled) break;
+        NSAutoreleasePool *hopPool = [[NSAutoreleasePool alloc] init];
+        NSMutableDictionary *result = [NSMutableDictionary dictionary];
+
+        NSError *hopErr = nil;
+        BOOL ok = [MbedTLSHTTPClient _executeExchangeWithURLString:currentURLStr
+                                                            method:method
+                                                           headers:reqHeaders
+                                                              body:body
+                                                           timeout:timeout
+                                                         allowGzip:NO
+                                                           maxBytes:0
+                                                             owner:self
+                                                    statusCallback:^(NSInteger code) {
+            [self _deliverStatusCode:[NSNumber numberWithInteger:code]];
+        }
+                                                      dataCallback:^(NSData *chunk) {
+            [self _queueDataForMainThread:chunk];
+        }
+                                                            result:result
+                                                          errorOut:&hopErr];
+
+        if (self.cancelled) {
+            [hopPool drain];
+            break;
+        }
+
+        if (!ok) {
+            lastError = [hopErr retain] ?: [[NSError errorWithDomain:@"MbedTLSHTTP" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"network error"}] retain];
+            [hopPool drain];
+            break;
+        }
+
+        NSString *redirectLoc = [result objectForKey:@"redirectLocation"];
+        if ([redirectLoc isKindOfClass:[NSString class]] && redirectLoc.length > 0 && hop < 5) {
+            NSURL *baseURL = [NSURL URLWithString:currentURLStr];
+            NSURL *nextURL = [NSURL URLWithString:redirectLoc relativeToURL:baseURL];
+            NSString *nextStr = [[nextURL absoluteString] copy];
+            if (!nextStr || nextStr.length == 0) {
+                [nextStr release];
+                lastError = [[NSError errorWithDomain:@"MbedTLSHTTP" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"bad redirect Location"}] retain];
+                [hopPool drain];
+                break;
+            }
+            [currentURLStr release];
+            currentURLStr = nextStr;
+
+            NSInteger code = [[result objectForKey:@"statusCode"] integerValue];
+            if (code == 303 || ((code == 301 || code == 302) && [method caseInsensitiveCompare:@"POST"] == NSOrderedSame)) {
+                [method release];
+                method = [@"GET" copy];
+                [body release];
+                body = nil;
+            }
+            [hopPool drain];
+            continue;
+        }
+
+        finishedOK = YES;
+        [hopPool drain];
+        break;
     }
+
+    [currentURLStr release];
+    [method release];
+    [body release];
+    [reqHeaders release];
+
+    if (finishedOK && !self.cancelled) {
+        [self performSelectorOnMainThread:@selector(_deliverFinish) withObject:nil waitUntilDone:NO];
+    } else if (lastError && !self.cancelled) {
+        [self performSelectorOnMainThread:@selector(_deliverError:) withObject:lastError waitUntilDone:NO];
+    }
+    [lastError release];
+
+    [self performSelectorOnMainThread:@selector(_clearNetworkThread) withObject:nil waitUntilDone:NO];
+    [pool drain];
 }
 
-// 从 iOS 系统钥匙串导出根证书（给 mbedTLS 验证服务器证书用）
-- (NSData *)_systemRootCertificates
+- (void)_clearNetworkThread
 {
-    // iOS 系统根证书在 /System/Library/Library/Keychains/SystemRootCertificates.keychain
-    // 用 SecCertificateCopyData 提取所有根证书的 DER 数据，拼成 PEM
-    CFArrayRef certs = NULL;
-    NSDictionary *query = [NSDictionary dictionaryWithObjectsAndKeys:
-        (__bridge id)kCFBooleanTrue, (__bridge id)kSecReturnData,
-        (__bridge id)kCFBooleanTrue, (__bridge id)kSecMatchLimit,
-        kSecClassCertificate, (__bridge id)kSecClass,
-        nil];
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, (CFTypeRef *)&certs);
-    if (status != errSecSuccess || !certs) {
+    self.networkThread = nil;
+}
+
++ (NSData *)syncDataWithURL:(NSURL *)url
+                    method:(NSString *)method
+                   headers:(NSDictionary *)headers
+                      body:(NSData *)body
+                   timeout:(NSTimeInterval)timeout
+                  maxBytes:(NSUInteger)maxBytes
+           responseHeaders:(NSDictionary **)responseHeaders
+                statusCode:(NSInteger *)statusCode
+                     error:(NSError **)error
+{
+    if (error) *error = nil;
+    if (responseHeaders) *responseHeaders = nil;
+    if (statusCode) *statusCode = 0;
+    if (![url isKindOfClass:[NSURL class]]) {
+        if (error) *error = [NSError errorWithDomain:@"MbedTLSHTTP" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"nil URL"}];
         return nil;
     }
 
-    NSMutableData *allCerts = [NSMutableData data];
-    CFIndex count = CFArrayGetCount(certs);
-    for (CFIndex i = 0; i < count; i++) {
-        CFDataRef certData = (CFDataRef)CFArrayGetValueAtIndex(certs, i);
-        if (certData) {
-            [allCerts appendData:(__bridge NSData *)certData];
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    NSString *currentURLStr = [[url absoluteString] copy];
+    NSString *reqMethod = [method length] > 0 ? [method copy] : (body ? [@"POST" copy] : [@"GET" copy]);
+    NSData *reqBody = [body retain];
+    NSMutableData *finalBody = nil;
+    NSDictionary *finalHeaders = nil;
+    NSInteger finalStatus = 0;
+    NSError *lastErr = nil;
+
+    for (int hop = 0; hop <= 5; hop++) {
+        NSAutoreleasePool *hopPool = [[NSAutoreleasePool alloc] init];
+        NSMutableDictionary *result = [NSMutableDictionary dictionary];
+        NSError *hopErr = nil;
+
+        BOOL ok = [MbedTLSHTTPClient _executeExchangeWithURLString:currentURLStr
+                                                            method:reqMethod
+                                                           headers:headers
+                                                              body:reqBody
+                                                           timeout:timeout
+                                                         allowGzip:YES
+                                                           maxBytes:maxBytes
+                                                             owner:nil
+                                                    statusCallback:nil
+                                                      dataCallback:nil
+                                                            result:result
+                                                          errorOut:&hopErr];
+        if (!ok) {
+            lastErr = [hopErr retain];
+            [hopPool drain];
+            break;
         }
-    }
-    CFRelease(certs);
-    return allCerts;
-}
 
-- (void)_doTLSRequest
-{
-    NSURL *url = self.requestURL;
-    if (!url) {
-        [self _failWithError:@"no URL"];
-        return;
-    }
-
-    // v261103-27: iOS 6 的 [url host] 可能返回 nil（已知 bug）
-    // 手动从 URL 字符串解析 host/port/path
-    NSString *urlStr = [url absoluteString];
-    if (!urlStr || urlStr.length == 0) {
-        [self _failWithError:@"no URL string"];
-        return;
-    }
-
-    // v261103-27: iOS 6 的 NSURL 可能 normalize URL（https:// → https:/）
-    // 不找 "://"，改找第一个 ":" 然后跳过所有 /
-    NSRange colonRange = [urlStr rangeOfString:@":"];
-    if (colonRange.location == NSNotFound) {
-        [self _failWithError:@"no scheme: in URL"];
-        return;
-    }
-    NSUInteger hostStart = colonRange.location + 1;
-    NSUInteger urlLen = [urlStr length];
-    // 跳过 ":" 后的所有 /（兼容 https:// https:/ https: 三种格式）
-    while (hostStart < urlLen && [urlStr characterAtIndex:hostStart] == '/') {
-        hostStart++;
-    }
-    if (hostStart >= urlLen) {
-        [self _failWithError:@"no host after scheme"];
-        return;
-    }
-
-    // v261213-b91: 重写 host/port/path 解析，修两个真 bug：
-    //  (1) 原 host 扫描只认 '/' 和 ':'，漏了 '?' —— query-only URL
-    //      (https://api.com?key=v) 会把 "api.com?key=v" 整个当 host → DNS 失败。
-    //  (2) IPv6 字面量 (https://[::1]:8080/path) 里的 ':' 会被当成 port 分隔符
-    //      → host 截成 "[" → 连接失败。IPv6 的 ':' 必须包在 [...] 内跳过。
-    NSUInteger hostEnd = urlLen;
-    BOOL isIPv6 = (hostStart < urlLen && [urlStr characterAtIndex:hostStart] == '[');
-    if (isIPv6) {
-        // IPv6: host 从 '[' 到 ']'（含括号，mbedtls_net_connect 需要 "[::1]" 形式
-        // 还是裸 "::1"？mbedtls 期望裸地址，这里取括号内内容）。
-        NSRange closeBracket = [urlStr rangeOfString:@"]"
-                                             options:0
-                                               range:NSMakeRange(hostStart + 1, urlLen - hostStart - 1)];
-        if (closeBracket.location == NSNotFound) {
-            [self _failWithError:@"bad IPv6 literal: no ]"];
-            return;
-        }
-        hostEnd = closeBracket.location + 1;  // 指向 ']' 之后
-    } else {
-        // 普通 host 结束于 '/'、':' (port) 或 '?' (query) 或字符串末尾
-        for (NSUInteger i = hostStart; i < urlLen; i++) {
-            unichar c = [urlStr characterAtIndex:i];
-            if (c == '/' || c == ':' || c == '?') {
-                hostEnd = i;
+        NSString *redirectLoc = [result objectForKey:@"redirectLocation"];
+        if ([redirectLoc isKindOfClass:[NSString class]] && redirectLoc.length > 0 && hop < 5) {
+            NSURL *baseURL = [NSURL URLWithString:currentURLStr];
+            NSURL *nextURL = [NSURL URLWithString:redirectLoc relativeToURL:baseURL];
+            NSString *nextStr = [[nextURL absoluteString] copy];
+            if (!nextStr || nextStr.length == 0) {
+                [nextStr release];
+                lastErr = [[NSError errorWithDomain:@"MbedTLSHTTP" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"bad redirect URL"}] retain];
+                [hopPool drain];
                 break;
             }
+            [currentURLStr release];
+            currentURLStr = nextStr;
+            NSInteger code = [[result objectForKey:@"statusCode"] integerValue];
+            if (code == 303 || ((code == 301 || code == 302) && [reqMethod caseInsensitiveCompare:@"POST"] == NSOrderedSame)) {
+                [reqMethod release];
+                reqMethod = [@"GET" copy];
+                [reqBody release];
+                reqBody = nil;
+            }
+            [hopPool drain];
+            continue;
+        }
+
+        finalBody = [[result objectForKey:@"bodyData"] retain];
+        if (!finalBody) finalBody = [[NSMutableData alloc] init];
+        finalHeaders = [[result objectForKey:@"headers"] retain];
+        finalStatus = [[result objectForKey:@"statusCode"] integerValue];
+        [hopPool drain];
+        break;
+    }
+
+    [currentURLStr release];
+    [reqMethod release];
+    [reqBody release];
+
+    if (!finalBody) {
+        if (error) *error = lastErr ?: [NSError errorWithDomain:@"MbedTLSHTTP" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"request failed"}];
+        [lastErr release];
+        [pool drain];
+        return nil;
+    }
+    [lastErr release];
+
+    // Handle gzip content-encoding
+    NSString *encoding = [finalHeaders objectForKey:@"content-encoding"];
+    if ([encoding isKindOfClass:[NSString class]] &&
+        [encoding rangeOfString:@"gzip" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        NSData *inflated = ai_inflate_data(finalBody, YES);
+        [finalBody release];
+        if (!inflated) {
+            if (error) *error = [NSError errorWithDomain:@"MbedTLSHTTP" code:-5 userInfo:@{NSLocalizedDescriptionKey: @"gzip decode failed"}];
+            [pool drain];
+            return nil;
+        }
+        finalBody = [inflated mutableCopy];
+    }
+
+    if (maxBytes > 0 && [finalBody length] > maxBytes) {
+        if (error) *error = [NSError errorWithDomain:@"MbedTLSHTTP" code:-6 userInfo:@{NSLocalizedDescriptionKey: @"response exceeds maxBytes"}];
+        [finalBody release];
+        [finalHeaders release];
+        [pool drain];
+        return nil;
+    }
+
+    if (responseHeaders) *responseHeaders = [finalHeaders autorelease];
+    else [finalHeaders release];
+    if (statusCode) *statusCode = finalStatus;
+
+    NSData *retData = [NSData dataWithData:finalBody];
+    [retData retain];
+    [finalBody release];
+    [pool drain];
+    return [retData autorelease];
+}
+
++ (BOOL)_executeExchangeWithURLString:(NSString *)rawURLString
+                               method:(NSString *)method
+                              headers:(NSDictionary *)headers
+                                 body:(NSData *)body
+                              timeout:(NSTimeInterval)timeout
+                            allowGzip:(BOOL)allowGzip
+                             maxBytes:(NSUInteger)maxBytes
+                                owner:(MbedTLSHTTPClient *)owner
+                       statusCallback:(void (^)(NSInteger statusCode))statusCallback
+                         dataCallback:(void (^)(NSData *chunk))dataCallback
+                               result:(NSMutableDictionary *)result
+                              errorOut:(NSError **)errorOut
+{
+    if (errorOut) *errorOut = nil;
+    if (timeout <= 0) timeout = 60.0;
+    NSTimeInterval deadline = [NSDate timeIntervalSinceReferenceDate] + timeout;
+
+    NSString *urlStr = [rawURLString isKindOfClass:[NSString class]]
+        ? [rawURLString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        : @"";
+    NSRange fragRange = [urlStr rangeOfString:@"#"];
+    if (fragRange.location != NSNotFound) urlStr = [urlStr substringToIndex:fragRange.location];
+
+    NSRange colonRange = [urlStr rangeOfString:@":"];
+    if (urlStr.length == 0 || colonRange.location == NSNotFound) {
+        if (errorOut) *errorOut = [NSError errorWithDomain:@"MbedTLSHTTP" code:-4 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"invalid URL: %@", rawURLString ?: @""]}];
+        return NO;
+    }
+    NSString *scheme = [[urlStr substringToIndex:colonRange.location] lowercaseString];
+    BOOL useTLS = [scheme isEqualToString:@"https"];
+    if (!useTLS && ![scheme isEqualToString:@"http"]) {
+        if (errorOut) *errorOut = [NSError errorWithDomain:@"MbedTLSHTTP" code:-4 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"unsupported URL scheme: %@", scheme]}];
+        return NO;
+    }
+    NSInteger defaultPort = useTLS ? 443 : 80;
+
+    NSUInteger hostStart = colonRange.location + 1;
+    NSUInteger urlLen = [urlStr length];
+    while (hostStart < urlLen && [urlStr characterAtIndex:hostStart] == '/') hostStart++;
+    if (hostStart >= urlLen) {
+        if (errorOut) *errorOut = [NSError errorWithDomain:@"MbedTLSHTTP" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"URL missing host"}];
+        return NO;
+    }
+
+    NSUInteger hostEnd = urlLen;
+    BOOL isIPv6 = ([urlStr characterAtIndex:hostStart] == '[');
+    if (isIPv6) {
+        NSRange closeBracket = [urlStr rangeOfString:@"]" options:0 range:NSMakeRange(hostStart + 1, urlLen - hostStart - 1)];
+        if (closeBracket.location == NSNotFound) {
+            if (errorOut) *errorOut = [NSError errorWithDomain:@"MbedTLSHTTP" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"bad IPv6 literal"}];
+            return NO;
+        }
+        hostEnd = closeBracket.location + 1;
+    } else {
+        for (NSUInteger i = hostStart; i < urlLen; i++) {
+            unichar c = [urlStr characterAtIndex:i];
+            if (c == '/' || c == ':' || c == '?') { hostEnd = i; break; }
         }
     }
     if (hostEnd <= hostStart) {
-        [self _failWithError:@"no host in URL"];
-        return;
+        if (errorOut) *errorOut = [NSError errorWithDomain:@"MbedTLSHTTP" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"empty host"}];
+        return NO;
     }
     NSString *host = [urlStr substringWithRange:NSMakeRange(hostStart, hostEnd - hostStart)];
-    if (isIPv6) {
-        // 去掉两端 '[', ']'，mbedtls 期望裸 IPv6 地址
-        host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
-        if (host.length == 0) {
-            [self _failWithError:@"empty IPv6 literal"];
-            return;
-        }
+    if (isIPv6) host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
+    if (host.length == 0) {
+        if (errorOut) *errorOut = [NSError errorWithDomain:@"MbedTLSHTTP" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"empty host"}];
+        return NO;
     }
 
-    // 解析 port（如果有）—— 紧跟 host 之后的 ':'（IPv6 是 ']' 之后）
-    NSInteger port = 443;
+    NSInteger port = defaultPort;
     if (hostEnd < urlLen && [urlStr characterAtIndex:hostEnd] == ':') {
         NSUInteger portStart = hostEnd + 1;
         NSUInteger portEnd = portStart;
-        for (NSUInteger i = portStart; i < urlLen; i++) {
-            unichar c = [urlStr characterAtIndex:i];
-            if (c == '/' || c == '?') break;
-            portEnd = i + 1;
+        while (portEnd < urlLen) {
+            unichar c = [urlStr characterAtIndex:portEnd];
+            if (c < '0' || c > '9') break;
+            portEnd++;
         }
-        if (portEnd > portStart) {
-            NSString *portStr = [urlStr substringWithRange:NSMakeRange(portStart, portEnd - portStart)];
-            port = [portStr integerValue];
+        if (portEnd == portStart) {
+            if (errorOut) *errorOut = [NSError errorWithDomain:@"MbedTLSHTTP" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"invalid port"}];
+            return NO;
+        }
+        port = [[urlStr substringWithRange:NSMakeRange(portStart, portEnd - portStart)] integerValue];
+        if (port <= 0 || port > 65535) {
+            if (errorOut) *errorOut = [NSError errorWithDomain:@"MbedTLSHTTP" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"port out of range"}];
+            return NO;
         }
         hostEnd = portEnd;
     }
 
-    // path + query（从 hostEnd 到末尾，含 '?' 后的 query）
-    NSString *path = @"/";
+    NSString *rawPath = @"/";
     if (hostEnd < urlLen) {
         NSString *rest = [urlStr substringFromIndex:hostEnd];
-        // query-only URL (以 '?' 开头) 的请求目标应为 "/?key=v"，补前导 '/'
-        path = ([rest hasPrefix:@"?"] || [rest hasPrefix:@"#"])
-            ? [@"/" stringByAppendingString:rest] : rest;
-        if (path.length == 0) path = @"/";
+        if ([rest hasPrefix:@"?"]) rest = [@"/" stringByAppendingString:rest];
+        if (rest.length > 0) rawPath = rest;
     }
+    NSString *path = ai_percent_encode_path(rawPath);
+    NSString *methodStr = [method length] > 0 ? method : (body ? @"POST" : @"GET");
 
-    // 构造 HTTP 请求
     NSMutableString *httpReq = [NSMutableString string];
-    [httpReq appendFormat:@"%@ %@ HTTP/1.1\r\n", self.requestMethod ?: @"POST", path];
-    // v261213-b91: Host 头里 IPv6 字面量必须用方括号包裹（RFC 3986），
-    // 连接用的 host 仍是裸地址。SNI 见 :296，也用裸 host（正确）。
+    [httpReq appendFormat:@"%@ %@ HTTP/1.1\r\n", methodStr, path];
     NSString *hostForHeader = isIPv6 ? [NSString stringWithFormat:@"[%@]", host] : host;
-    // v261103-31: Host header 加 port（非标准端口时）
-    if (port != 443) {
-        [httpReq appendFormat:@"Host: %@:%ld\r\n", hostForHeader, (long)port];
-    } else {
-        [httpReq appendFormat:@"Host: %@\r\n", hostForHeader];
-    }
-    // 添加 headers
-    BOOL hasConnectionHeader = NO;  // v261103-36: 防止 Connection 头重复
-    for (NSString *key in self.requestHeaders) {
-        NSString *val = [self.requestHeaders objectForKey:key];
-        if ([key isKindOfClass:[NSString class]] && [val isKindOfClass:[NSString class]]) {
-            [httpReq appendFormat:@"%@: %@\r\n", key, val];
-            if ([key caseInsensitiveCompare:@"Connection"] == NSOrderedSame) {
-                hasConnectionHeader = YES;
-            }
+    if (port != defaultPort) [httpReq appendFormat:@"Host: %@:%ld\r\n", hostForHeader, (long)port];
+    else [httpReq appendFormat:@"Host: %@\r\n", hostForHeader];
+
+    for (id keyObj in headers) {
+        if (![keyObj isKindOfClass:[NSString class]]) continue;
+        NSString *key = (NSString *)keyObj;
+        id valObj = [headers objectForKey:key];
+        NSString *val = [valObj isKindOfClass:[NSString class]] ? (NSString *)valObj : [valObj description];
+        if (!val) continue;
+        NSString *lk = [key lowercaseString];
+        if ([lk isEqualToString:@"host"] || [lk isEqualToString:@"content-length"] ||
+            [lk isEqualToString:@"accept-encoding"] || [lk isEqualToString:@"connection"]) {
+            continue;
         }
+        if (!body && [lk isEqualToString:@"content-type"]) continue;
+        [httpReq appendFormat:@"%@: %@\r\n", key, val];
     }
-    // Content-Length
-    if (self.requestBody) {
-        [httpReq appendFormat:@"Content-Length: %lu\r\n", (unsigned long)[self.requestBody length]];
-    }
-    // v261103-36: 只在调用方没设 Connection 时加（防止重复头）
-    if (!hasConnectionHeader) {
-        [httpReq appendString:@"Connection: close\r\n"];
-    }
-    [httpReq appendString:@"\r\n"];
+    [httpReq appendFormat:@"Accept-Encoding: %@\r\n", allowGzip ? @"gzip" : @"identity"];
+    if (body) [httpReq appendFormat:@"Content-Length: %lu\r\n", (unsigned long)[body length]];
+    [httpReq appendString:@"Connection: close\r\n\r\n"];
 
-    // 拼接 body
-    NSMutableData *fullRequest = [NSMutableData data];
-    [fullRequest appendData:[httpReq dataUsingEncoding:NSUTF8StringEncoding]];
-    if (self.requestBody) {
-        [fullRequest appendData:self.requestBody];
-    }
+    NSMutableData *fullRequest = [NSMutableData dataWithData:[httpReq dataUsingEncoding:NSUTF8StringEncoding]];
+    if (body) [fullRequest appendData:body];
 
-    // mbedTLS 初始化
     mbedtls_net_context server_fd;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctr_drbg;
-    mbedtls_x509_crt cacert;
 
     mbedtls_net_init(&server_fd);
     mbedtls_ssl_init(&ssl);
     mbedtls_ssl_config_init(&conf);
     mbedtls_entropy_init(&entropy);
     mbedtls_ctr_drbg_init(&ctr_drbg);
-    mbedtls_x509_crt_init(&cacert);
 
-    int ret;
+    AIBodyDecoder *decoder = nil;
+    NSMutableData *collectedBody = dataCallback ? nil : [[NSMutableData alloc] init];
+    NSMutableData *hdrBuf = [[NSMutableData alloc] init];
+    BOOL okResult = NO;
+    BOOL fdRegistered = NO;
+    NSError *failErr = nil;
+    int ret = 0;
 
-    // 1. 随机数种子
-    const char *pers = "iOS6AIChat";
-    ret = mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
-                                 (const unsigned char *)pers, strlen(pers));
+    if (useTLS) {
+        const char *pers = "iOS6AIChat";
+        ret = mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
+                                    (const unsigned char *)pers, strlen(pers));
+        if (ret != 0) { failErr = [self _makeError:[NSString stringWithFormat:@"rng seed failed: %d", ret]]; goto cleanup; }
+        ret = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
+                                          MBEDTLS_SSL_TRANSPORT_STREAM,
+                                          MBEDTLS_SSL_PRESET_DEFAULT);
+        if (ret != 0) { failErr = [self _makeError:[NSString stringWithFormat:@"ssl_config_defaults failed: %d", ret]]; goto cleanup; }
+        mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+        mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &ctr_drbg);
+        mbedtls_ssl_conf_read_timeout(&conf, 10000);
+        ret = mbedtls_ssl_setup(&ssl, &conf);
+        if (ret != 0) { failErr = [self _makeError:[NSString stringWithFormat:@"ssl_setup failed: %d", ret]]; goto cleanup; }
+        ret = mbedtls_ssl_set_hostname(&ssl, [host UTF8String]);
+        if (ret != 0) { failErr = [self _makeError:[NSString stringWithFormat:@"set_hostname failed: %d", ret]]; goto cleanup; }
+    }
+
+    {
+        char portStr[16];
+        snprintf(portStr, sizeof(portStr), "%ld", (long)port);
+        ret = mbedtls_net_connect(&server_fd, [host UTF8String], portStr, MBEDTLS_NET_PROTO_TCP);
+    }
     if (ret != 0) {
-        [self _failWithError:[NSString stringWithFormat:@"ctr_drbg_seed failed: %d", ret]];
+        failErr = [self _makeError:[NSString stringWithFormat:@"connect failed: %d (host=%@ port=%ld)", ret, host, (long)port]];
         goto cleanup;
     }
+    fdRegistered = YES;
+    if (owner) [owner _setActiveSocketFd:server_fd.fd];
 
-    // v261103-34: 跳过系统根证书加载 — VERIFY_NONE 模式不需要证书
-    // 加载系统根证书需要 SecItemCopyMatching（耗时 100-300ms）
-    // 跳过后首次连接快 200ms+
-    // （证书验证已设为 VERIFY_NONE，加载了也不验证）
-
-    // v261103-34: 跳过 hostname SNI — 某些 iOS 6 设备上 mbedtls_ssl_set_hostname
-    // 会触发额外的 DNS 查询（耗 50-100ms）。大部分 API 服务器不需要 SNI。
-
-    // 3. SSL 配置
-    ret = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
-                                       MBEDTLS_SSL_TRANSPORT_STREAM,
-                                       MBEDTLS_SSL_PRESET_DEFAULT);
-    if (ret != 0) {
-        [self _failWithError:[NSString stringWithFormat:@"ssl_config_defaults failed: %d", ret]];
-        goto cleanup;
-    }
-
-    // v261103-25: 跳过证书验证（iOS 6 老设备兼容）
-    // 跟 SSL Kill Switch 类似——接受所有证书
-    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
-    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &ctr_drbg);
-    // v261103-29: 缩短 timeout 到 10s — 更频繁检查 cancelled，"停不了"概率大幅降低
-    // 30s 太长（thinking 模型思考时用户等 30s 才能停）
-    // 10s 内 timeout 后检查 cancelled，如果用户已点停止就退出
-    mbedtls_ssl_conf_read_timeout(&conf, 10000);
-    // 设置 ca cert（即使 VERIFY_NONE 也设上）
-    // v261103-34: 跳过 ca_chain — VERIFY_NONE 不需要
-    // mbedtls_ssl_conf_ca_chain(&conf, &cacert, NULL);
-
-    ret = mbedtls_ssl_setup(&ssl, &conf);
-    if (ret != 0) {
-        [self _failWithError:[NSString stringWithFormat:@"ssl_setup failed: %d", ret]];
-        goto cleanup;
-    }
-
-    // v261103-36: 恢复 SNI（v261103-34 跳过的修复）
-    // v261103-34 为省 50-100ms 跳过了 mbedtls_ssl_set_hostname，但这会
-    // 导致 TLS ClientHello 不发 Server Name extension → Cloudflare / Vercar /
-    // 现代 API 网关（多 vhost 共享 IP）不知道客户端要连哪个 vhost → 返回默认
-    // 证书或直接 handshake_failure alert → ssl_handshake 返回非 0 →
-    // "聊天直接报错"。
-    // mbedtls_ssl_set_hostname 同时做两件事：
-    //   (1) 证书验证的 hostname 检查（VERIFY_NONE 跳过这个）
-    //   (2) TLS ClientHello 的 SNI extension（必须保留）
-    // 跳过 set_hostname 会同时跳过 (2)，这是 v261103-34 的错误判断。
-    // 注释里"大部分 API 服务器不需要 SNI"是错的 — 现代 HTTPS 服务器
-    // （特别是 CDN/网关后面的）几乎都要求 SNI。
-    // 用户的中转 api-ai.awa.lat 在 Cloudflare 后面，要求 SNI → 触发此 bug。
-    ret = mbedtls_ssl_set_hostname(&ssl, [host UTF8String]);
-    if (ret != 0) {
-        [self _failWithError:[NSString stringWithFormat:@"set_hostname failed: %d", ret]];
-        goto cleanup;
-    }
-
-    // 4. TCP 连接
-    char portStr[16];
-    snprintf(portStr, sizeof(portStr), "%ld", (long)port);
-    ret = mbedtls_net_connect(&server_fd, [host UTF8String], portStr, MBEDTLS_NET_PROTO_TCP);
-    if (ret != 0) {
-        [self _failWithError:[NSString stringWithFormat:@"net_connect failed: %d (host=%@ port=%ld)", ret, host, (long)port]];
-        goto cleanup;
-    }
-    // v261103-26: 保存 socket fd 用于 cancel 时 shutdown
-    // v261122-3: 若请求已被取消（cancel 先于连接建立），立即关闭 fd 退出
-    if (self.cancelled) { goto cleanup; }
-    @synchronized(self) {
-        self.socketFd = server_fd.fd;
-    }
-
-    // 5. 设置 bio
-    mbedtls_ssl_set_bio(&ssl, &server_fd, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
-
-    // 6. TLS 握手
-    // v261116-3: 加 usleep 退避 — 旧实现 WANT_READ/WANT_WRITE 直接重试握手无 sleep
-    // 老 iOS CPU 拉满，3GS/4S 发热降频
-    while ((ret = mbedtls_ssl_handshake(&ssl)) != 0) {
-        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
-            [self _failWithError:[NSString stringWithFormat:@"ssl_handshake failed: %d", ret]];
-            goto cleanup;
-        }
-        if (self.cancelled) goto cleanup;
-        usleep(1000);  // v261116-3: WANT_READ/WANT_WRITE 退避
-    }
-
-    if (self.cancelled) goto cleanup;
-
-    // 7. 发送 HTTP 请求
-    size_t written = 0;
-    int wantWriteCount = 0;  // v261116-3: 连续 WANT_WRITE 计数
-    while (written < [fullRequest length]) {
-        if (self.cancelled) goto cleanup;  // v261103-31: cancel 检查
-        ret = mbedtls_ssl_write(&ssl, (const unsigned char *)[fullRequest bytes] + written,
-                                 [fullRequest length] - written);
-        if (ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_WANT_READ) {
-            // v261116-3: 连续 N 次 WANT_WRITE 后用更长 sleep 替代 1ms 轮询
-            // 避免服务器持续拥塞时 CPU 100%
-            wantWriteCount++;
-            if (wantWriteCount > 50) {
-                usleep(10000);  // 10ms — 服务器拥塞时退避
-            } else {
-                usleep(1000);
-            }
-            if (wantWriteCount > 1000) {
-                // 30 秒（1000 × 10ms + 50 × 1ms ≈ 10s）仍卡 WANT_WRITE → 放弃
-                [self _failWithError:@"ssl_write 超时（连续 WANT_WRITE）"];
+    if (useTLS) {
+        mbedtls_ssl_set_bio(&ssl, &server_fd, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
+        while ((ret = mbedtls_ssl_handshake(&ssl)) != 0) {
+            if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+                failErr = [self _makeError:[NSString stringWithFormat:@"TLS handshake failed: %d", ret]];
                 goto cleanup;
             }
-            continue;
-        }
-        if (ret <= 0) {
-            [self _failWithError:[NSString stringWithFormat:@"ssl_write failed: %d", ret]];
-            goto cleanup;
-        }
-        written += ret;
-        wantWriteCount = 0;  // 成功写入重置计数
-    }
-
-    // 8. 循环读取响应（SSE 流式）
-    unsigned char buf[8192];
-    int totalRead = 0;
-    BOOL headersParsed = NO;
-    NSMutableData *headerBuffer = [NSMutableData data];
-    // v261122-3: 整体超时兜底 —— read timeout 只 continue，服务端挂起会
-    // 永久占住后台线程。用 wall-clock 限制总时长（300s，与 NSURLSession
-    // timeoutIntervalForResource 一致）。思考模型长静默由 read timeout 的
-    // 10s 轮询 + cancelled 检查处理，这里只防"永远不结束"的死连接。
-    NSTimeInterval readDeadline = [NSDate timeIntervalSinceReferenceDate] + 300.0;
-
-    while (!self.cancelled) {
-        if ([NSDate timeIntervalSinceReferenceDate] > readDeadline) {
-            [self _failWithError:@"响应整体超时（300s）"];
-            goto cleanup;
-        }
-        memset(buf, 0, sizeof(buf));
-        ret = mbedtls_ssl_read(&ssl, buf, sizeof(buf) - 1);
-
-        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
-            // v261103-29: 从 10ms 减到 1ms — 提高响应速度，仍防 CPU 100%
-            usleep(1000);
-            continue;
-        }
-        if (ret == MBEDTLS_ERR_SSL_TIMEOUT) {
-            // v261103-28: read timeout (30s) — thinking 模型可能长时间不输出
-            // 不算错误，继续等
-            continue;
-        }
-        if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || ret == 0) {
-            // 连接关闭 — 正常结束
-            break;
-        }
-        if (ret < 0) {
-            // v261213-b91: 区分「服务端发完后直接断开」与「真实读错误」。
-            // 原逻辑 totalRead>0 就 break 当正常完成 —— 但 SSE 流到一半网络中断、
-            // 连接 reset 也走这里，用户看到回复停在半截却不报错。
-            // mbedtls: PEER_CLOSE_NOTIFY / CONN_EOF 是对端正常关闭；其余是错误。
-            if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY ||
-                ret == MBEDTLS_ERR_SSL_CONN_EOF) {
-                break;  // 正常断连（含服务端发完直接关连接）
+            if (owner && owner.cancelled) goto cleanup;
+            if ([NSDate timeIntervalSinceReferenceDate] > deadline) {
+                failErr = [self _makeError:@"TLS handshake timeout"];
+                goto cleanup;
             }
-            // 真实读错误：无论是否收到过数据都报错，不静默当完成。
-            [self _failWithError:[NSString stringWithFormat:@"ssl_read failed: %d (read=%d)", ret, totalRead]];
-            goto cleanup;
-        }
-
-        // 收到数据
-        NSData *chunkData = [NSData dataWithBytes:buf length:ret];
-        totalRead += ret;
-
-        if (!headersParsed) {
-            // v261103-30: 兼容 \r\n\r\n 和 \n\n 两种分隔符
-            [headerBuffer appendData:chunkData];
-            // 某些服务器/代理用 \n\n（不带 \r），只找 \r\n\r\n 会找不到
-            const char *hdr = [headerBuffer bytes];
-            NSUInteger hdrLen = [headerBuffer length];
-            NSUInteger bodyStart = 0;
-            NSUInteger sepLen = 0;  // v261103-30: 分隔符长度（4 或 2）
-            for (NSUInteger i = 0; i + 1 < hdrLen; i++) {
-                if (i + 3 < hdrLen && hdr[i] == '\r' && hdr[i+1] == '\n' && hdr[i+2] == '\r' && hdr[i+3] == '\n') {
-                    bodyStart = i + 4;
-                    sepLen = 4;
-                    headersParsed = YES;
-                    break;
-                }
-                if (hdr[i] == '\n' && hdr[i+1] == '\n') {
-                    bodyStart = i + 2;
-                    sepLen = 2;
-                    headersParsed = YES;
-                    break;
-                }
-            }
-            if (headersParsed) {
-                NSString *headerStr = [[[NSString alloc] initWithBytes:[headerBuffer bytes]
-                                                                 length:bodyStart - sepLen
-                                                               encoding:NSUTF8StringEncoding] autorelease];
-                NSInteger statusCode = 0;
-                NSScanner *scanner = [NSScanner scannerWithString:headerStr];
-                [scanner scanString:@"HTTP/" intoString:nil];
-                // 跳过版本号
-                while (![scanner isAtEnd] && [[scanner string] characterAtIndex:[scanner scanLocation]] != ' ') {
-                    [scanner setScanLocation:[scanner scanLocation] + 1];
-                }
-                [scanner scanString:@" " intoString:nil];
-                [scanner scanInteger:&statusCode];
-
-                // v261122-3: 检测 Transfer-Encoding: chunked —— mbedTLS 拿到的是
-                // 原始字节，必须自己解块，否则 chunk 大小行(如 "1a3")混进 SSE，
-                // 边界落在 data JSON 行中间时该行解析失败 → 丢 token。
-                if ([headerStr rangeOfString:@"chunked" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                    _chunked = YES;
-                    _chunkRemaining = -1;
-                }
-
-                // 发送状态码到主线程
-                [self performSelectorOnMainThread:@selector(_deliverStatusCode:)
-                                       withObject:[NSNumber numberWithInteger:statusCode]
-                                    waitUntilDone:NO];
-
-                // 发送 body 部分（headerEnd 之后的数据）
-                if (bodyStart < hdrLen) {
-                    NSData *bodyData = [headerBuffer subdataWithRange:NSMakeRange(bodyStart, hdrLen - bodyStart)];
-                    [self _processBodyBytes:bodyData];
-                }
-            }
-        } else {
-            // 直接发送 body chunk
-            [self _processBodyBytes:chunkData];
+            usleep(2000);
         }
     }
 
-    // 9. 完成
-    if (!self.cancelled) {
-        [self performSelectorOnMainThread:@selector(_deliverFinish)
-                               withObject:nil
-                            waitUntilDone:NO];
+    {
+        AIHTTPSendFn sendFn = useTLS ? ai_ssl_send_wrap : (AIHTTPSendFn)mbedtls_net_send;
+        AIHTTPRecvTimeoutFn recvFn = useTLS ? ai_ssl_recv_wrap : (AIHTTPRecvTimeoutFn)mbedtls_net_recv_timeout;
+        void *ioCtx = useTLS ? (void *)&ssl : (void *)&server_fd;
+
+        size_t written = 0;
+        int stallCount = 0;
+        while (written < [fullRequest length]) {
+            if (owner && owner.cancelled) goto cleanup;
+            if ([NSDate timeIntervalSinceReferenceDate] > deadline) {
+                failErr = [self _makeError:@"request write timeout"];
+                goto cleanup;
+            }
+            ret = sendFn(ioCtx, (const unsigned char *)[fullRequest bytes] + written, [fullRequest length] - written);
+            if (ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_TIMEOUT) {
+                if (++stallCount > 600) { failErr = [self _makeError:@"request write stalled"]; goto cleanup; }
+                usleep(10000);
+                continue;
+            }
+            if (ret <= 0) { failErr = [self _makeError:[NSString stringWithFormat:@"write failed: %d", ret]]; goto cleanup; }
+            written += ret;
+            stallCount = 0;
+        }
+
+        unsigned char readBuf[16384];
+        BOOL headersParsed = NO;
+
+        while (1) {
+            if (owner && owner.cancelled) goto cleanup;
+            if ([NSDate timeIntervalSinceReferenceDate] > deadline) {
+                failErr = [self _makeError:[NSString stringWithFormat:@"response timeout (%.0fs)", timeout]];
+                goto cleanup;
+            }
+
+            if (headersParsed && [decoder isComplete]) {
+                if (collectedBody) [result setObject:collectedBody forKey:@"bodyData"];
+                okResult = YES;
+                break;
+            }
+
+            if (!headersParsed) {
+                const char *hb = (const char *)[hdrBuf bytes];
+                NSUInteger hl = [hdrBuf length];
+                NSUInteger bodyStart = 0, sepLen = 0;
+                for (NSUInteger i = 0; i + 1 < hl; i++) {
+                    if (i + 3 < hl && hb[i] == '\r' && hb[i+1] == '\n' && hb[i+2] == '\r' && hb[i+3] == '\n') {
+                        bodyStart = i + 4; sepLen = 4; break;
+                    }
+                    if (hb[i] == '\n' && hb[i+1] == '\n') {
+                        bodyStart = i + 2; sepLen = 2; break;
+                    }
+                }
+
+                if (bodyStart == 0) {
+                    ret = recvFn(ioCtx, readBuf, sizeof(readBuf), 10000);
+                    if (ret > 0) {
+                        [hdrBuf appendBytes:readBuf length:ret];
+                        if ([hdrBuf length] > 128 * 1024) {
+                            failErr = [self _makeError:@"response headers too large"];
+                            goto cleanup;
+                        }
+                        continue;
+                    }
+                    if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_TIMEOUT) {
+                        continue;
+                    }
+                    if (ret == 0 || ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || ret == MBEDTLS_ERR_SSL_CONN_EOF) {
+                        failErr = [self _makeError:@"server closed before response headers"];
+                    } else {
+                        failErr = [self _makeError:[NSString stringWithFormat:@"read headers failed: %d", ret]];
+                    }
+                    goto cleanup;
+                }
+
+                NSString *headerStr = [[[NSString alloc] initWithBytes:hb length:bodyStart - sepLen encoding:NSUTF8StringEncoding] autorelease];
+                if (!headerStr) headerStr = [[[NSString alloc] initWithBytes:hb length:bodyStart - sepLen encoding:NSISOLatin1StringEncoding] autorelease];
+                NSArray *rawLines = [headerStr componentsSeparatedByString:@"\n"];
+                NSInteger sc = 0;
+                if ([rawLines count] > 0) {
+                    NSString *line0 = [[rawLines objectAtIndex:0] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    NSRange sp = [line0 rangeOfString:@" "];
+                    if (sp.location != NSNotFound && sp.location + 1 < [line0 length]) {
+                        sc = [[line0 substringFromIndex:sp.location + 1] integerValue];
+                    }
+                }
+                if (sc >= 100 && sc < 200) {
+                    NSData *rest = [hdrBuf subdataWithRange:NSMakeRange(bodyStart, hl - bodyStart)];
+                    [hdrBuf setData:rest];
+                    continue;
+                }
+
+                NSMutableDictionary *respHeaders = [NSMutableDictionary dictionary];
+                for (NSUInteger li = 1; li < [rawLines count]; li++) {
+                    NSString *line = [[rawLines objectAtIndex:li] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    NSRange colon = [line rangeOfString:@":"];
+                    if (colon.location == NSNotFound || colon.location == 0) continue;
+                    NSString *k = [[line substringToIndex:colon.location] lowercaseString];
+                    NSString *v = [[line substringFromIndex:colon.location + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    [respHeaders setObject:v forKey:k];
+                }
+
+                BOOL isRedir = (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308)
+                               && ([respHeaders objectForKey:@"location"] != nil);
+
+                [result setObject:[NSNumber numberWithInteger:sc] forKey:@"statusCode"];
+                [result setObject:respHeaders forKey:@"headers"];
+
+                if (isRedir) {
+                    [result setObject:[respHeaders objectForKey:@"location"] forKey:@"redirectLocation"];
+                    okResult = YES;
+                    break;
+                }
+
+                [decoder release];
+                decoder = [[AIBodyDecoder alloc] initWithHeaders:respHeaders status:sc];
+                headersParsed = YES;
+
+                if (statusCallback) statusCallback(sc);
+
+                NSData *bodyRemainder = [hdrBuf subdataWithRange:NSMakeRange(bodyStart, hl - bodyStart)];
+                [hdrBuf setLength:0];
+                if ([bodyRemainder length] > 0) {
+                    NSData *decodedOut = nil;
+                    NSError *decErr = nil;
+                    if (![decoder feedData:bodyRemainder output:&decodedOut error:&decErr]) {
+                        failErr = decErr ?: [self _makeError:@"body decode error"];
+                        goto cleanup;
+                    }
+                    if (decodedOut && [decodedOut length] > 0) {
+                        if (dataCallback) dataCallback(decodedOut);
+                        else if (collectedBody) [collectedBody appendData:decodedOut];
+                    }
+                    if (maxBytes > 0 && collectedBody && [collectedBody length] > maxBytes) {
+                        failErr = [self _makeError:@"response exceeds maxBytes limit"];
+                        goto cleanup;
+                    }
+                }
+                continue;
+            }
+
+            ret = recvFn(ioCtx, readBuf, sizeof(readBuf), 10000);
+            if (ret > 0) {
+                NSData *out = nil;
+                NSError *decErr = nil;
+                if (![decoder feedData:[NSData dataWithBytes:readBuf length:ret] output:&out error:&decErr]) {
+                    failErr = decErr ?: [self _makeError:@"body decode error"];
+                    goto cleanup;
+                }
+                if (out && [out length] > 0) {
+                    if (dataCallback) dataCallback(out);
+                    else if (collectedBody) [collectedBody appendData:out];
+                }
+                if (maxBytes > 0 && collectedBody && [collectedBody length] > maxBytes) {
+                    failErr = [self _makeError:@"response exceeds maxBytes limit"];
+                    goto cleanup;
+                }
+                continue;
+            }
+            if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_TIMEOUT) {
+                continue;
+            }
+            if (ret == 0 || ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || ret == MBEDTLS_ERR_SSL_CONN_EOF ||
+                ret == MBEDTLS_ERR_NET_CONN_RESET) {
+                if ([decoder isComplete] || (!decoder->_isChunked && decoder->_received > 0)) {
+                    if (collectedBody) [result setObject:collectedBody forKey:@"bodyData"];
+                    okResult = YES;
+                } else {
+                    failErr = [self _makeError:@"connection closed before body complete"];
+                }
+                break;
+            }
+            failErr = [self _makeError:[NSString stringWithFormat:@"read failed: %d", ret]];
+            goto cleanup;
+        }
     }
 
 cleanup:
-    @synchronized(self) {
-        self.socketFd = 0;  // v261103-26: 重置，避免 cancel shutdown 已关闭的 fd
-    }
+    if (owner && fdRegistered) [owner _setActiveSocketFd:0];
+    [decoder release];
+    [collectedBody release];
+    [hdrBuf release];
     mbedtls_ssl_free(&ssl);
     mbedtls_ssl_config_free(&conf);
     mbedtls_entropy_free(&entropy);
     mbedtls_ctr_drbg_free(&ctr_drbg);
-    mbedtls_x509_crt_free(&cacert);
     mbedtls_net_free(&server_fd);
 
-    // v261116-3: retain cycle 修复 — NSThread 强引用 target=self，self.networkThread 又 retain thread
-    // 必须在 _runRequest 末尾置 nil 才能打破 cycle，否则每次请求泄漏 client + thread 对象
-    // 在主线程异步执行，避免 self 在 runLoop 内被自释放（thread dealloc 需在 main thread 外的安全时机）
-    [self performSelectorOnMainThread:@selector(_clearNetworkThread)
-                           withObject:nil
-                        waitUntilDone:NO];
+    if (!okResult && errorOut) {
+        *errorOut = failErr ?: [self _makeError:@"request cancelled"];
+    }
+    return okResult;
 }
 
-// v261116-3: 主线程清理 networkThread，打破 retain cycle
-- (void)_clearNetworkThread
++ (NSError *)_makeError:(NSString *)desc
 {
-    self.networkThread = nil;
+    return [NSError errorWithDomain:@"MbedTLSHTTP" code:-1
+                           userInfo:@{NSLocalizedDescriptionKey: desc ?: @"unknown error"}];
 }
 
-#pragma mark - HTTP chunked 解码（v261122-3，后台线程执行）
+#pragma mark - Main-thread delivery & coalescing
 
-// 把读到的原始字节按 HTTP chunked 规则解码，解出的纯 body 经 _deliverData
-// 转发到主线程。非 chunked 响应直接透传。
-// 状态机：_chunkRemaining == -1 表示正在等 chunk size 行；否则读取该 chunk 的数据。
-- (void)_processBodyBytes:(NSData *)bytes
-{
-    if (!bytes || [bytes length] == 0) return;
-    if (!_chunked) {
-        // v261207-B82: 合并投递，避免每个 socket read 都往主线程塞一个 selector。
-        [self _queueDataForMainThread:bytes];
-        return;
-    }
-
-    [_chunkBuf appendData:bytes];
-    const char *p = [_chunkBuf bytes];
-    NSUInteger len = [_chunkBuf length];
-    NSUInteger consumed = 0;          // 已从 _chunkBuf 消费的字节
-    NSMutableData *decoded = [NSMutableData data];
-
-    while (consumed < len) {
-        if (_chunkRemaining < 0) {
-            // v261122-3: 先跳过上一个 chunk 数据后残留的 CRLF（可能跨 read
-            // 边界，只有 \r 先到）。跳过后若没有更多字节，等下次。
-            while (consumed < len && (p[consumed] == '\r' || p[consumed] == '\n')) {
-                consumed++;
-            }
-            if (consumed >= len) break;
-            // 读 chunk size 行（形如 "1a3\r\n" 或 "1a3;ext\r\n"），以 \n 结束
-            NSUInteger lineEnd = consumed;
-            BOOL found = NO;
-            while (lineEnd < len) {
-                if (p[lineEnd] == '\n') { found = YES; break; }
-                lineEnd++;
-            }
-            if (!found) break;  // 行未完整，等下次
-            NSUInteger lineLen = lineEnd - consumed;
-            NSString *sizeLine = [[[NSString alloc] initWithBytes:p + consumed
-                                                           length:lineLen
-                                                         encoding:NSUTF8StringEncoding] autorelease];
-            // 去掉 ;扩展 部分
-            NSRange semi = [sizeLine rangeOfString:@";"];
-            NSString *hex = semi.location != NSNotFound
-                ? [sizeLine substringToIndex:semi.location] : sizeLine;
-            hex = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            unsigned long long chunkSize = 0;
-            NSScanner *scan = [NSScanner scannerWithString:hex];
-            BOOL parsed = [scan scanHexLongLong:&chunkSize];
-            // v261213-b91: 必须确认整个 size 行被合法解析，且 scanner 走到末尾。
-            // 原来不检查返回值：畸形行（"garbage"/空串/半截 hex）会让 chunkSize
-            // 停留在 0 → 被当作"最后 chunk"→ 响应静默截断且不报错。真正畸形
-            // 数据必须走 fail，让用户看到网络错误而非"回复莫名断半截"。
-            BOOL fullyParsed = parsed && [scan isAtEnd] && hex.length > 0;
-            consumed = lineEnd + 1;   // 跳过 \n
-            if (!fullyParsed) {
-                [self _failWithError:[NSString stringWithFormat:@"畸形 chunk size: %@", hex]];
-                _chunkRemaining = 0;
-                return;  // 非法 size：终止解码，不再投递后续数据
-            }
-            if (chunkSize == 0) {
-                // 合法的最后一个 chunk（0\r\n）—— 忽略 trailer，正常结束解码
-                _chunkRemaining = 0;
-                break;
-            }
-            // v261129-fix: 超大 chunk size 强转 NSInteger 会变负数，
-            // 导致解码状态错乱甚至越界。钳制到合理上限（64MB）。
-            if (chunkSize > (unsigned long long)(64 * 1024 * 1024)) {
-                [self _failWithError:[NSString stringWithFormat:@"超大 chunk size: %llu", chunkSize]];
-                _chunkRemaining = 0;
-                return;
-            }
-            _chunkRemaining = (NSInteger)chunkSize;
-            continue;
-        }
-
-        // 读 chunk 数据
-        NSUInteger avail = len - consumed;
-        NSUInteger take = avail < (NSUInteger)_chunkRemaining ? avail : (NSUInteger)_chunkRemaining;
-        [decoded appendBytes:p + consumed length:take];
-        consumed += take;
-        _chunkRemaining -= (NSInteger)take;
-        if (_chunkRemaining == 0) {
-            // chunk 数据读完，后面跟 \r\n —— 跳过（可能跨 read，简单处理：
-            // 若剩余 >=2 且是 \r\n 消费掉；否则等下次数据到来时按 size 行处理，
-            // 这里预消费一个可能的 \r\n）
-            if (consumed + 1 < len && p[consumed] == '\r' && p[consumed + 1] == '\n') {
-                consumed += 2;
-            } else if (consumed < len && p[consumed] == '\n') {
-                consumed += 1;
-            }
-            _chunkRemaining = -1;  // 等下一个 size 行
-        }
-    }
-
-    // 保留未消费的残字节供下次
-    if (consumed > 0) {
-        [_chunkBuf replaceBytesInRange:NSMakeRange(0, consumed) withBytes:NULL length:0];
-    }
-    if ([decoded length] > 0) {
-        // v261207-B82: 合并投递（同上）。
-        [self _queueDataForMainThread:decoded];
-    }
-}
-
-// v261207-B82：后台线程把数据累积到 _pendingOut，只排队一次主线程 drain。
-// 这样多次 socket read 合并成一次 _deliverData:，消除主线程 selector 排队 burst。
-// 线程安全：_pendingOut/_flushScheduled 均在 @synchronized(self) 内读写。
 - (void)_queueDataForMainThread:(NSData *)data
 {
     if (!data || [data length] == 0) return;
@@ -659,12 +944,10 @@ cleanup:
         }
     }
     if (needSchedule) {
-        [self performSelectorOnMainThread:@selector(_drainPendingOut)
-                               withObject:nil waitUntilDone:NO];
+        [self performSelectorOnMainThread:@selector(_drainPendingOut) withObject:nil waitUntilDone:NO];
     }
 }
 
-// 同步取出并投递当前累积数据一次（不重新 schedule）。finish 前也调用，兜底尾部数据。
 - (void)_drainPendingOutOnce
 {
     NSData *batch = nil;
@@ -679,15 +962,12 @@ cleanup:
     }
 }
 
-// 主线程：取出并清空累积数据，一次性投递给 delegate；
-// 若 drain 期间后台又写入则再排一次，杜绝数据滞留。
 - (void)_drainPendingOut
 {
     [self _drainPendingOutOnce];
     BOOL more = NO;
     @synchronized(self) {
         if (self.cancelled) {
-            // 取消后不再递归排 drain（否则 target 释放前会无限自我调度），清空即可。
             [_pendingOut setLength:0];
             _flushScheduled = NO;
         } else {
@@ -696,12 +976,9 @@ cleanup:
         }
     }
     if (more) {
-        [self performSelectorOnMainThread:@selector(_drainPendingOut)
-                               withObject:nil waitUntilDone:NO];
+        [self performSelectorOnMainThread:@selector(_drainPendingOut) withObject:nil waitUntilDone:NO];
     }
 }
-
-#pragma mark - 主线程回调
 
 - (void)_deliverStatusCode:(NSNumber *)statusCode
 {
@@ -721,31 +998,11 @@ cleanup:
 
 - (void)_deliverFinish
 {
-    // v261207-B82: 合并投递可能在队列里还有残留数据，finish 前同步清空并投递，
-    // 否则最后一段 SSE（含 [DONE] 前的末 chunk）会被 finish 抢先、内容截断。
     [self _drainPendingOutOnce];
     if (self.cancelled) return;
     if ([self.delegate respondsToSelector:@selector(httpClientDidFinish:)]) {
         [self.delegate httpClientDidFinish:self];
     }
-}
-
-- (void)_failWithError:(NSString *)desc
-{
-    if (self.cancelled) return;
-    NSError *error = [NSError errorWithDomain:@"MbedTLSHTTP"
-                                          code:-1
-                                      userInfo:@{NSLocalizedDescriptionKey: desc}];
-    [self performSelectorOnMainThread:@selector(_deliverError:)
-                           withObject:error
-                        waitUntilDone:NO];
-    // v261204: 早期失败（no URL / no scheme / no host 等，见 :112-153）直接 return，
-    // 跳过 cleanup 段末尾的 _clearNetworkThread → NSThread(target:self) 与
-    // self.networkThread 互持的环永不打破，client+thread 永久泄漏。此处统一补上
-    // （幂等，cleanup 段重复调用置 nil 无害），覆盖所有失败路径。
-    [self performSelectorOnMainThread:@selector(_clearNetworkThread)
-                           withObject:nil
-                        waitUntilDone:NO];
 }
 
 - (void)_deliverError:(NSError *)error
@@ -764,8 +1021,8 @@ cleanup:
     [_requestHeaders release];
     [_requestBody release];
     [_networkThread release];
-    [_chunkBuf release];  // v261122-3
-    [_pendingOut release];  // v261207-B82
+    [_chunkBuf release];
+    [_pendingOut release];
     [super dealloc];
 }
 

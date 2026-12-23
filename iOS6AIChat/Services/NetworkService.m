@@ -33,6 +33,7 @@
 #import "NSDataBase64.h"
 #import "Logger.h"
 #import "MbedTLSHTTPClient.h"   // v261103-25: mbedTLS 自带 TLS 栈
+#import "LocationService.h"     // v261223-1: CoreLocation GPS + IP fallback
 #import <UIKit/UIKit.h>
 #import <sys/sysctl.h>
 #import <CFNetwork/CFNetwork.h>   // v261103-20: CFReadStreamCreateForStreamedHTTPRequest
@@ -45,6 +46,404 @@ static NSDictionary *_JSONObjectOrNil(NSData *data) {
     if (!data || data.length == 0) return nil;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
+}
+
+#pragma mark - v261223-1 Image / HTML helpers (MRC, iOS 5+ safe)
+
+static void AIMimeAndExtForImageData(NSData *data, NSString **mimeOut, NSString **extOut) {
+    NSString *mime = @"image/png";
+    NSString *ext = @"png";
+    if (data && [data length] >= 3) {
+        const unsigned char *b = (const unsigned char *)[data bytes];
+        NSUInteger n = [data length];
+        if (n >= 8 && b[0]==0x89 && b[1]==0x50 && b[2]==0x4E && b[3]==0x47) {
+            mime = @"image/png"; ext = @"png";
+        } else if (b[0]==0xFF && b[1]==0xD8 && b[2]==0xFF) {
+            mime = @"image/jpeg"; ext = @"jpg";
+        } else if (n >= 6 && b[0]==0x47 && b[1]==0x49 && b[2]==0x46) {
+            mime = @"image/gif"; ext = @"gif";
+        } else if (n >= 12 && b[0]=='R' && b[1]=='I' && b[2]=='F' && b[3]=='F'
+                   && b[8]=='W' && b[9]=='E' && b[10]=='B' && b[11]=='P') {
+            mime = @"image/webp"; ext = @"webp";
+        }
+    }
+    if (mimeOut) *mimeOut = mime;
+    if (extOut) *extOut = ext;
+}
+
+static NSData *AIDecodeDataURLString(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || s.length == 0) return nil;
+    if (![s hasPrefix:@"data:"]) return nil;
+    NSRange comma = [s rangeOfString:@","];
+    if (comma.location == NSNotFound || comma.location + 1 >= s.length) return nil;
+    NSRange metaRange = NSMakeRange(0, comma.location);
+    if ([[s substringWithRange:metaRange] rangeOfString:@"base64" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+        return nil;
+    }
+    NSString *b64 = [s substringFromIndex:comma.location + 1];
+    return [NSData dataFromBase64String:b64];
+}
+
+// Decode raw image bytes, downscale so the longest edge <= 1024px (keeps
+// request bodies small & fast on old devices) and return a JPEG data URL.
+static NSString *AIVisionJPEGDataURLForImageData(NSData *imgData) {
+    if (!imgData || [imgData length] == 0) return nil;
+    UIImage *img = [UIImage imageWithData:imgData];
+    if (!img) return nil;
+    CGFloat w = img.size.width;
+    CGFloat h = img.size.height;
+    if (w <= 0 || h <= 0) return nil;
+    NSData *outData = nil;
+    CGFloat maxDim = MAX(w, h);
+    if (maxDim > 1024.0f) {
+        CGFloat scale = 1024.0f / maxDim;
+        CGSize target = CGSizeMake(floorf(w * scale), floorf(h * scale));
+        if (target.width < 1.0f) target.width = 1.0f;
+        if (target.height < 1.0f) target.height = 1.0f;
+        UIGraphicsBeginImageContextWithOptions(target, YES, 1.0);
+        CGContextRef ctx = UIGraphicsGetCurrentContext();
+        if (ctx) {
+            CGContextSetFillColorWithColor(ctx, [UIColor whiteColor].CGColor);
+            CGContextFillRect(ctx, CGRectMake(0, 0, target.width, target.height));
+        }
+        [img drawInRect:CGRectMake(0, 0, target.width, target.height)];
+        UIImage *resized = UIGraphicsGetImageFromCurrentImageContext();
+        if (resized) outData = UIImageJPEGRepresentation(resized, 0.78);
+        UIGraphicsEndImageContext();
+    } else {
+        outData = UIImageJPEGRepresentation(img, 0.78);
+        if (!outData && [imgData length] < 600 * 1024) {
+            NSString *mime = nil;
+            AIMimeAndExtForImageData(imgData, &mime, NULL);
+            NSString *b64orig = [imgData base64String];
+            return b64orig.length > 0 ? [NSString stringWithFormat:@"data:%@;base64,%@", mime, b64orig] : nil;
+        }
+    }
+    if (!outData || outData.length == 0) return nil;
+    NSString *b64 = [outData base64String];
+    if (b64.length == 0) return nil;
+    return [NSString stringWithFormat:@"data:image/jpeg;base64,%@", b64];
+}
+
+static NSDictionary *AIAnthropicImageBlockFromDataURL(NSString *dataUrl) {
+    if (![dataUrl isKindOfClass:[NSString class]]) return nil;
+    NSRange semi = [dataUrl rangeOfString:@";base64,"];
+    if (semi.location == NSNotFound || ![dataUrl hasPrefix:@"data:image/"]) return nil;
+    NSString *mediaType = [dataUrl substringWithRange:NSMakeRange(5, semi.location - 5)];
+    NSString *b64 = [dataUrl substringFromIndex:semi.location + semi.length];
+    if (b64.length == 0 || mediaType.length == 0) return nil;
+    return @{
+        @"type": @"image",
+        @"source": @{
+            @"type": @"base64",
+            @"media_type": mediaType,
+            @"data": b64
+        }
+    };
+}
+
+static NSString *AIHTMLEntitiesDecoded(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || s.length == 0) return @"";
+    NSMutableString *m = [NSMutableString stringWithString:s];
+    NSArray *pairs = @[
+        @[@"&nbsp;", @" "], @[@"&quot;", @"\""], @[@"&#39;", @"'"],
+        @[@"&apos;", @"'"], @[@"&lt;", @"<"], @[@"&gt;", @">"],
+        @[@"&mdash;", @"—"], @[@"&ndash;", @"–"], @[@"&hellip;", @"…"],
+        @[@"&amp;", @"&"]
+    ];
+    for (NSArray *p in pairs) {
+        [m replaceOccurrencesOfString:[p objectAtIndex:0] withString:[p objectAtIndex:1]
+                              options:0 range:NSMakeRange(0, m.length)];
+    }
+    return m;
+}
+
+static NSString *AIExtractAttrFromTag(NSString *tag, NSString *attr) {
+    if (!tag || !attr) return nil;
+    NSString *lowerTag = [tag lowercaseString];
+    NSString *lowerAttr = [attr lowercaseString];
+    NSUInteger tlen = [lowerTag length];
+    NSUInteger alen = [lowerAttr length];
+    NSUInteger pos = 0;
+    while (pos < tlen) {
+        NSRange r = [lowerTag rangeOfString:lowerAttr options:0
+                                     range:NSMakeRange(pos, tlen - pos)];
+        if (r.location == NSNotFound) return nil;
+        // Check preceding char is whitespace (so "data-src" doesn't match "src")
+        // and following char after spaces is '='.
+        unichar before = (r.location > 0) ? [lowerTag characterAtIndex:r.location - 1] : ' ';
+        if (before == ' ' || before == '\t' || before == '\n' || before == '\r') {
+            NSUInteger afterIdx = r.location + r.length;
+            while (afterIdx < tlen) {
+                unichar c = [lowerTag characterAtIndex:afterIdx];
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') afterIdx++;
+                else break;
+            }
+            if (afterIdx < tlen && [lowerTag characterAtIndex:afterIdx] == '=') {
+                afterIdx++;
+                while (afterIdx < tlen) {
+                    unichar c = [tag characterAtIndex:afterIdx];
+                    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') afterIdx++;
+                    else break;
+                }
+                if (afterIdx >= tlen) return nil;
+                unichar q = [tag characterAtIndex:afterIdx];
+                if (q == '"' || q == '\'') {
+                    NSUInteger end = afterIdx + 1;
+                    while (end < tlen && [tag characterAtIndex:end] != q) end++;
+                    if (end <= tlen) {
+                        return [tag substringWithRange:NSMakeRange(afterIdx + 1, end - (afterIdx + 1))];
+                    }
+                    return nil;
+                } else {
+                    NSUInteger end = afterIdx;
+                    while (end < tlen) {
+                        unichar c = [tag characterAtIndex:end];
+                        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>') break;
+                        end++;
+                    }
+                    return [tag substringWithRange:NSMakeRange(afterIdx, end - afterIdx)];
+                }
+            }
+        }
+        pos = r.location + r.length;
+    }
+    return nil;
+}
+
+static NSUInteger AIFindTagEnd(NSString *html, NSUInteger tagStart) {
+    NSUInteger n = [html length];
+    unichar quote = 0;
+    for (NSUInteger i = tagStart; i < n; i++) {
+        unichar c = [html characterAtIndex:i];
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '>') {
+            return i;
+        }
+    }
+    return n;
+}
+
+static NSString *AILocalFetchURLText(NSString *urlStr, NSError **errOut) {
+    if (![urlStr isKindOfClass:[NSString class]] || urlStr.length == 0) {
+        if (errOut) *errOut = [NSError errorWithDomain:@"iOS6AIChat" code:400 userInfo:@{NSLocalizedDescriptionKey:@"URL 为空"}];
+        return nil;
+    }
+    NSString *clean = [urlStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    clean = [clean stringByReplacingOccurrencesOfString:@" " withString:@"%20"];
+    if (![clean hasPrefix:@"http://"] && ![clean hasPrefix:@"https://"]) {
+        if (errOut) *errOut = [NSError errorWithDomain:@"iOS6AIChat" code:400 userInfo:@{NSLocalizedDescriptionKey:@"仅支持 http/https 链接"}];
+        return nil;
+    }
+    NSURL *baseURL = [NSURL URLWithString:clean];
+    if (!baseURL) {
+        if (errOut) *errOut = [NSError errorWithDomain:@"iOS6AIChat" code:400 userInfo:@{NSLocalizedDescriptionKey:@"无效的 URL"}];
+        return nil;
+    }
+    NSDictionary *hdrs = @{
+        @"User-Agent": @"Mozilla/5.0 (iPhone; CPU iPhone OS 6_1 like Mac OS X) AppleWebKit/536.26 (KHTML, like Gecko) Version/6.0 Mobile/10B143 Safari/8536.25",
+        @"Accept": @"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        @"Accept-Language": @"zh-CN,zh;q=0.9,en;q=0.8"
+    };
+    NSInteger status = 0;
+    NSError *dlErr = nil;
+    NSData *htmlData = [MbedTLSHTTPClient syncDataWithURL:baseURL
+                                                  method:@"GET"
+                                                 headers:hdrs
+                                                    body:nil
+                                                 timeout:20.0
+                                                maxBytes:3 * 1024 * 1024
+                                         responseHeaders:nil
+                                              statusCode:&status
+                                                   error:&dlErr];
+    if (!htmlData || htmlData.length == 0 || status < 200 || status >= 300) {
+        if (errOut) {
+            if (dlErr) {
+                *errOut = dlErr;
+            } else {
+                *errOut = [NSError errorWithDomain:@"iOS6AIChat" code:status userInfo:@{
+                    NSLocalizedDescriptionKey: [NSString stringWithFormat:@"HTTP %ld", (long)status]}];
+            }
+        }
+        return nil;
+    }
+    NSString *html = [[[NSString alloc] initWithData:htmlData encoding:NSUTF8StringEncoding] autorelease];
+    if (!html) html = [[[NSString alloc] initWithData:htmlData encoding:NSISOLatin1StringEncoding] autorelease];
+    if (!html) return nil;
+
+    // 1. Title
+    NSString *title = @"";
+    NSRange tStart = [html rangeOfString:@"<title" options:NSCaseInsensitiveSearch];
+    if (tStart.location != NSNotFound) {
+        NSUInteger gt = [html rangeOfString:@">" options:0 range:NSMakeRange(tStart.location, MIN((NSUInteger)200, html.length - tStart.location))].location;
+        if (gt != NSNotFound && gt + 1 < html.length) {
+            NSRange tEnd = [html rangeOfString:@"</title>" options:NSCaseInsensitiveSearch range:NSMakeRange(gt + 1, html.length - (gt + 1))];
+            if (tEnd.location != NSNotFound) {
+                NSString *rawTitle = [html substringWithRange:NSMakeRange(gt + 1, tEnd.location - (gt + 1))];
+                title = [AIHTMLEntitiesDecoded(rawTitle) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            }
+        }
+    }
+
+    // 2. Image URLs (og:image, twitter:image, <img src/data-src>)
+    NSMutableArray *imgURLs = [NSMutableArray array];
+    NSMutableSet *imgSeen = [NSMutableSet set];
+    NSCharacterSet *wsSet = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+
+    // Helper block unavailable for sharing mutable state cleanly under MRC? Blocks are fine.
+    // Collect <meta> tags
+    NSUInteger scan = 0;
+    while (imgURLs.count < 12) {
+        NSRange mStart = [html rangeOfString:@"<meta" options:NSCaseInsensitiveSearch range:NSMakeRange(scan, html.length - scan)];
+        if (mStart.location == NSNotFound) break;
+        NSUInteger mEnd = AIFindTagEnd(html, mStart.location);
+        if (mEnd >= html.length) break;
+        NSString *tag = [html substringWithRange:NSMakeRange(mStart.location, mEnd - mStart.location + 1)];
+        scan = mEnd + 1;
+        NSString *prop = AIExtractAttrFromTag(tag, @"property");
+        if (!prop) prop = AIExtractAttrFromTag(tag, @"name");
+        if ([prop isKindOfClass:[NSString class]]) {
+            NSString *pl = [prop lowercaseString];
+            if ([pl isEqualToString:@"og:image"] || [pl isEqualToString:@"og:image:url"] ||
+                [pl isEqualToString:@"twitter:image"] || [pl isEqualToString:@"twitter:image:src"]) {
+                NSString *content = AIExtractAttrFromTag(tag, @"content");
+                if (content.length > 0 && [imgURLs count] < 12) {
+                    content = [content stringByTrimmingCharactersInSet:wsSet];
+                    content = [content stringByReplacingOccurrencesOfString:@" " withString:@"%20"];
+                    NSString *abs = content;
+                    if ([content hasPrefix:@"//"]) abs = [NSString stringWithFormat:@"%@:%@", baseURL.scheme ?: @"https", content];
+                    else abs = [[NSURL URLWithString:content relativeToURL:baseURL] absoluteString] ?: content;
+                    if (([abs hasPrefix:@"http://"] || [abs hasPrefix:@"https://"]) && ![imgSeen containsObject:abs]) {
+                        [imgSeen addObject:abs];
+                        [imgURLs addObject:abs];
+                    }
+                }
+            }
+        }
+    }
+
+    scan = 0;
+    while (imgURLs.count < 12) {
+        NSRange iStart = [html rangeOfString:@"<img" options:NSCaseInsensitiveSearch range:NSMakeRange(scan, html.length - scan)];
+        if (iStart.location == NSNotFound) break;
+        NSUInteger afterName = iStart.location + 4;
+        if (afterName < html.length) {
+            unichar c = [html characterAtIndex:afterName];
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '>' && c != '/') {
+                scan = afterName;
+                continue;
+            }
+        }
+        NSUInteger iEnd = AIFindTagEnd(html, iStart.location);
+        if (iEnd >= html.length) break;
+        NSString *tag = [html substringWithRange:NSMakeRange(iStart.location, iEnd - iStart.location + 1)];
+        scan = iEnd + 1;
+        NSString *src = AIExtractAttrFromTag(tag, @"data-src");
+        if (src.length == 0) src = AIExtractAttrFromTag(tag, @"src");
+        if (src.length == 0) continue;
+        src = [src stringByTrimmingCharactersInSet:wsSet];
+        src = AIHTMLEntitiesDecoded(src);
+        src = [src stringByReplacingOccurrencesOfString:@" " withString:@"%20"];
+        if ([src hasPrefix:@"data:"] || [src hasPrefix:@"javascript:"]) continue;
+        NSString *abs = src;
+        if ([src hasPrefix:@"//"]) abs = [NSString stringWithFormat:@"%@:%@", baseURL.scheme ?: @"https", src];
+        else abs = [[NSURL URLWithString:src relativeToURL:baseURL] absoluteString] ?: src;
+        if (([abs hasPrefix:@"http://"] || [abs hasPrefix:@"https://"]) && ![imgSeen containsObject:abs]) {
+            [imgSeen addObject:abs];
+            [imgURLs addObject:abs];
+        }
+    }
+
+    // 3. Strip script/style/noscript/svg blocks + comments, then tags
+    NSMutableString *body = [NSMutableString stringWithString:html];
+    NSArray *blockTags = @[@"script", @"style", @"noscript", @"svg"];
+    for (NSString *bt in blockTags) {
+        NSString *openPat = [NSString stringWithFormat:@"<%@", bt];
+        NSString *closePat = [NSString stringWithFormat:@"</%@", bt];
+        NSUInteger guard = 0;
+        while (guard++ < 200) {
+            NSRange o = [body rangeOfString:openPat options:NSCaseInsensitiveSearch];
+            if (o.location == NSNotFound) break;
+            NSRange c = [body rangeOfString:closePat options:NSCaseInsensitiveSearch
+                                    range:NSMakeRange(o.location, body.length - o.location)];
+            if (c.location == NSNotFound) {
+                [body deleteCharactersInRange:NSMakeRange(o.location, body.length - o.location)];
+                break;
+            }
+            NSUInteger cEnd = AIFindTagEnd(body, c.location);
+            NSUInteger endIdx = MIN(body.length, cEnd + 1);
+            [body deleteCharactersInRange:NSMakeRange(o.location, endIdx - o.location)];
+        }
+    }
+    NSUInteger commentGuard = 0;
+    while (commentGuard++ < 500) {
+        NSRange cs = [body rangeOfString:@"<!--"];
+        if (cs.location == NSNotFound) break;
+        NSRange ce = [body rangeOfString:@"-->" options:0 range:NSMakeRange(cs.location, body.length - cs.location)];
+        if (ce.location == NSNotFound) {
+            [body deleteCharactersInRange:NSMakeRange(cs.location, body.length - cs.location)];
+            break;
+        }
+        [body deleteCharactersInRange:NSMakeRange(cs.location, (ce.location + ce.length) - cs.location)];
+    }
+
+    // Strip remaining tags into plain text with line breaks for block elements
+    NSMutableString *plain = [NSMutableString stringWithCapacity:MIN(body.length, 40000)];
+    NSUInteger i = 0;
+    NSUInteger blen = [body length];
+    while (i < blen) {
+        unichar ch = [body characterAtIndex:i];
+        if (ch == '<') {
+            NSUInteger endTag = AIFindTagEnd(body, i);
+            NSString *lowChunk = nil;
+            if (endTag < blen && endTag - i < 64) {
+                lowChunk = [[body substringWithRange:NSMakeRange(i, endTag - i + 1)] lowercaseString];
+                if ([lowChunk hasPrefix:@"<br"] || [lowChunk hasPrefix:@"</p"] || [lowChunk hasPrefix:@"</div"] ||
+                    [lowChunk hasPrefix:@"</li"] || [lowChunk hasPrefix:@"</h"] || [lowChunk hasPrefix:@"</tr"]) {
+                    [plain appendString:@"\n"];
+                }
+            }
+            i = (endTag >= blen) ? blen : (endTag + 1);
+        } else {
+            [plain appendFormat:@"%C", ch];
+            i++;
+        }
+        if (plain.length > 120000) break;  // bound memory on huge pages
+    }
+    NSString *decodedPlain = AIHTMLEntitiesDecoded(plain);
+    NSArray *lines = [decodedPlain componentsSeparatedByString:@"\n"];
+    NSMutableString *cleanBody = [NSMutableString string];
+    for (NSString *ln in lines) {
+        NSString *t = [ln stringByTrimmingCharactersInSet:wsSet];
+        if (t.length == 0) continue;
+        // Collapse internal runs of spaces/tabs
+        NSString *s = t;
+        while ([s rangeOfString:@"  "].location != NSNotFound) {
+            s = [s stringByReplacingOccurrencesOfString:@"  " withString:@" "];
+        }
+        while ([s rangeOfString:@"\t"].location != NSNotFound) {
+            s = [s stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+        }
+        if (cleanBody.length > 0) [cleanBody appendString:@"\n"];
+        [cleanBody appendString:s];
+        if (cleanBody.length > 9000) break;
+    }
+    NSString *bodyOut = cleanBody;
+    if (bodyOut.length > 8000) bodyOut = [NSString stringWithFormat:@"%@…", [bodyOut substringToIndex:8000]];
+
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"Title: %@\nURL: %@\n\n", title.length > 0 ? title : @"(untitled)", clean];
+    [out appendString:bodyOut.length > 0 ? bodyOut : @"(page has no readable text — it may contain images or require JavaScript)"];
+    if (imgURLs.count > 0) {
+        [out appendString:@"\n\nPage images (call get_image with url to view an image):\n"];
+        for (NSUInteger k = 0; k < imgURLs.count; k++) {
+            [out appendFormat:@"%lu. %@\n", (unsigned long)(k + 1), [imgURLs objectAtIndex:k]];
+        }
+    }
+    return out;
 }
 
 // v261103-20: iOS 6 SDK 的 CFNetwork.framework 可能是 stub，CFHTTPMessageSetHeaderField
@@ -158,6 +557,7 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
 @property (nonatomic, assign) NSInteger tavilyMaxResults;
 @property (nonatomic, assign) NSInteger toolCallTurn;  // counts how many tool turns we've done
 @property (nonatomic, assign) NSInteger maxToolTurns;  // hard cap (avoid infinite loops)
+@property (nonatomic, retain) NSArray *lastTavilyImageURLs; // v261223-1: image URLs returned by latest Tavily call
 // v261025-1: stream launch timestamp — for duration logging at finish.
 @property (nonatomic, assign) NSTimeInterval streamStartTs;
 // v261025-3: set once the current stream already attempted the https→http
@@ -203,6 +603,9 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
             baseMessages=_baseMessages, enableWebSearchTools=_enableWebSearchTools,
             tavilyKey=_tavilyKey, tavilyMaxResults=_tavilyMaxResults,
             toolCallTurn=_toolCallTurn, maxToolTurns=_maxToolTurns,
+            lastTavilyImageURLs=_lastTavilyImageURLs,
+            contextGeneratedImagePaths=_contextGeneratedImagePaths,
+            contextRecentUserImages=_contextRecentUserImages,
             streamStartTs=_streamStartTs, httpFallbackTried=_httpFallbackTried,
             lastChunkEmitTs=_lastChunkEmitTs, lastThinkEmitTs=_lastThinkEmitTs,
             toolCallRelaunch=_toolCallRelaunch,
@@ -230,7 +633,7 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         _thinkingAccumulated = [[NSMutableString alloc] init];
         _toolCallAccumulators = [[NSMutableArray alloc] init];
         _pendingToolMessages = [[NSMutableArray alloc] init];
-        _maxToolTurns = 5;  // hard cap — don't let AI loop forever
+        _maxToolTurns = 8;  // hard cap — don't let AI loop forever
         _requestThinkingAllowed = YES;  // v261122-1
     }
     return self;
@@ -300,6 +703,7 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     self.enableWebSearchTools = enableTools;
     self.tavilyKey = tavilyKey;
     self.tavilyMaxResults = tavilyMaxResults;
+    self.lastTavilyImageURLs = nil;
     // baseMessages is the immutable starting point — we'll append tool
     // role messages as we go.
     self.baseMessages = [NSMutableArray arrayWithArray:messages];
@@ -617,32 +1021,38 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         // 注：非推理模型(gpt-4o 等)本就不产生 reasoning，省略字段无副作用。
     }
 
-    // Tools array. The two lightweight tools (get_current_time,
-    // get_device_info) are gated by 总设置 toggles (default ON — keeps
-    // the previous "always available" behavior unless user turns them
-    // off explicitly). generate_image is gated by the global 生图功能
-    // switch (default ON). Search/fetch routing depends on the
-    // autonomous flags: when the provider has its own native search or
-    // fetch URL enabled, we declare `web_search` / `fetch_url` tools
-    // (provider's own API) INSTEAD OF `tavily_search` — and the AI's
-    // tool-call for those routes through _runPendingToolCalls' provider
-    // branch instead of the Tavily branch.
+    // Tools array — shared with Anthropic via -_buildToolsArray.
+    NSArray *toolsArray = [self _buildToolsArray];
+    if ([toolsArray count] > 0) {
+        [body setObject:toolsArray forKey:@"tools"];
+        [body setObject:@"auto" forKey:@"tool_choice"];
+    }
+
+    NSError *jsonErr = nil;
+    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body
+                                                       options:0
+                                                         error:&jsonErr];
+    if (jsonErr || !bodyData) return nil;
+    return bodyData;
+}
+
+// v261223-1: Shared tool declarations (OpenAI function format). Anthropic
+// converts each entry's {name, description, parameters} into input_schema.
+- (NSArray *)_buildToolsArray
+{
     NSMutableArray *toolsArray = [NSMutableArray array];
 
-    // v261103-7: 分段推理 toggle. When OFF, simple chat mode — no tools.
-    // When ON (default), full agent mode with multi-turn tool calls.
     BOOL segmentedReasoning = YES;
     if ([[NSUserDefaults standardUserDefaults] objectForKey:@"composer.segmentedReasoning"]) {
         segmentedReasoning = [[NSUserDefaults standardUserDefaults] boolForKey:@"composer.segmentedReasoning"];
     }
+    if (!segmentedReasoning) return toolsArray;
 
-    if (segmentedReasoning) {
-    // v261102-1: global toggles for the two lightweight tools.
-    BOOL timeToolOn = YES;  // default ON
+    BOOL timeToolOn = YES;
     if ([[NSUserDefaults standardUserDefaults] objectForKey:SettingsKeyEnableTimeTool]) {
         timeToolOn = [[NSUserDefaults standardUserDefaults] boolForKey:SettingsKeyEnableTimeTool];
     }
-    BOOL deviceInfoToolOn = YES;  // default ON
+    BOOL deviceInfoToolOn = YES;
     if ([[NSUserDefaults standardUserDefaults] objectForKey:SettingsKeyEnableDeviceInfoTool]) {
         deviceInfoToolOn = [[NSUserDefaults standardUserDefaults] boolForKey:SettingsKeyEnableDeviceInfoTool];
     }
@@ -651,7 +1061,6 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         imageGenFeatureOn = [[NSUserDefaults standardUserDefaults] boolForKey:SettingsKeyImageGenFeatureEnabled];
     }
 
-    // Tool 1: get_current_time — gated by global toggle.
     if (timeToolOn) {
         [toolsArray addObject:@{
             @"type": @"function",
@@ -667,7 +1076,6 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         }];
     }
 
-    // Tool 2: get_device_info — gated by global toggle.
     if (deviceInfoToolOn) {
         [toolsArray addObject:@{
             @"type": @"function",
@@ -683,13 +1091,12 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         }];
     }
 
-    // Tool 3: generate_image — gated by global 生图功能 toggle.
     if (imageGenFeatureOn) {
         [toolsArray addObject:@{
             @"type": @"function",
             @"function": @{
                 @"name": @"generate_image",
-                @"description": @"Generate an image based on a text description. Use this when the user asks to draw, paint, create, generate, or make an image/picture/illustration. The generated image will be displayed in the chat automatically.",
+                @"description": @"Generate an image based on a text description. Use this when the user asks to draw, paint, create, generate, or make an image/picture/illustration. The generated image is saved to disk and displayed in the chat automatically, and a copy is also given back to you so you can view it yourself.",
                 @"parameters": @{
                     @"type": @"object",
                     @"properties": @{
@@ -709,11 +1116,6 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         }];
     }
 
-    // Tool 4a: web_search (provider's OWN native search) — when the
-    // active provider has autonomous web search enabled. This tool is
-    // declared INSTEAD OF tavily_search (mutually exclusive — avoids
-    // the AI choosing Tavily when the user wants the provider's native
-    // search).
     if (self.autonomousWebSearch) {
         [toolsArray addObject:@{
             @"type": @"function",
@@ -734,39 +1136,34 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         }];
     }
 
-    // Tool 4b: fetch_url (provider's OWN native URL reader) — when the
-    // active provider has autonomous URL reading enabled.
-    if (self.autonomousURLRead) {
-        [toolsArray addObject:@{
-            @"type": @"function",
-            @"function": @{
-                @"name": @"fetch_url",
-                @"description": @"Fetch the content of a web page URL and return it as text. Use this when the user shares a link or asks about a specific web page — you'll get the page's title and main content.",
-                @"parameters": @{
-                    @"type": @"object",
-                    @"properties": @{
-                        @"url": @{
-                            @"type": @"string",
-                            @"description": @"The full URL to fetch (including https://)."
-                        }
-                    },
-                    @"required": @[@"url"]
-                }
+    // v261223-1: fetch_url is ALWAYS declared in agent mode — it uses the
+    // provider's native URL reader when autonomousURLRead is enabled and
+    // falls back to a local HTTP fetch (title + text + page image URLs).
+    [toolsArray addObject:@{
+        @"type": @"function",
+        @"function": @{
+            @"name": @"fetch_url",
+            @"description": @"Fetch a web page URL and return its title, main text content, and a list of image URLs found on the page. Use this when the user shares a link, asks about a specific web page, or wants images from a website (then call get_image with an image URL to view it).",
+            @"parameters": @{
+                @"type": @"object",
+                @"properties": @{
+                    @"url": @{
+                        @"type": @"string",
+                        @"description": @"The full URL to fetch (including http:// or https://)."
+                    }
+                },
+                @"required": @[@"url"]
             }
-        }];
-    }
+        }
+    }];
 
-    // Tool 4c: tavily_search — only when webSearch is enabled AND the
-    // provider does NOT have autonomous web search enabled (mutually
-    // exclusive — when autonomous is ON, we declared web_search above
-    // and the Tavily path is shut off).
     if (self.enableWebSearchTools && !self.autonomousWebSearch
         && self.tavilyKey.length > 0) {
         [toolsArray addObject:@{
             @"type": @"function",
             @"function": @{
                 @"name": @"tavily_search",
-                @"description": @"Search the web for current information. Use this when the user asks about recent events, current prices, latest news, or anything you don't already know. Each call returns up to N results with title, URL, and a content snippet. Cite URLs in your answer.",
+                @"description": @"Search the web for current information. Use this when the user asks about recent events, current prices, latest news, or anything you don't already know. Returns titles, URLs, content snippets, and related image URLs (viewable with get_image). Cite URLs in your answer.",
                 @"parameters": @{
                     @"type": @"object",
                     @"properties": @{
@@ -781,25 +1178,23 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         }];
     }
 
-    // v261103-21: Tool 5 — get_location (默认关闭). 获取用户位置用于天气/
-    // 附近搜索等。CoreLocation (GPS) + IP 定位 fallback. 隐私可控——只有
-    // AI 需要时才调用，不是自动发送。
-    BOOL locationToolOn = NO;  // 默认关闭
-    if ([[NSUserDefaults standardUserDefaults] objectForKey:@"settings.enableLocationTool"]) {
-        locationToolOn = [[NSUserDefaults standardUserDefaults] boolForKey:@"settings.enableLocationTool"];
+    // Tool 5 — get_location (默认关闭). GPS (CoreLocation) + IP fallback.
+    BOOL locationToolOn = NO;
+    if ([[NSUserDefaults standardUserDefaults] objectForKey:SettingsKeyEnableLocationTool]) {
+        locationToolOn = [[NSUserDefaults standardUserDefaults] boolForKey:SettingsKeyEnableLocationTool];
     }
     if (locationToolOn) {
         [toolsArray addObject:@{
             @"type": @"function",
             @"function": @{
                 @"name": @"get_location",
-                @"description": @"Get the user's current location (latitude, longitude, city, country). Use this when the user asks about weather, nearby places, local time, or anything location-related. Returns coordinates and a city name.",
+                @"description": @"Get the user's current geographic location: latitude, longitude, altitude (meters above sea level when GPS is available), horizontal/vertical accuracy, speed, and reverse-geocoded address (city, region, country, postal code). Falls back to city-level IP geolocation if GPS is unavailable. Use this for weather, nearby places, local info, or where-am-I questions.",
                 @"parameters": @{
                     @"type": @"object",
                     @"properties": @{
                         @"accuracy": @{
                             @"type": @"string",
-                            @"description": @"Location accuracy: 'high' for GPS (precise, may take a few seconds), 'city' for IP-based (fast, city-level only). Default 'high'.",
+                            @"description": @"'high' (default) tries GPS first with IP fallback; 'city' is accepted for compatibility.",
                             @"default": @"high"
                         }
                     },
@@ -809,14 +1204,8 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         }];
     }
 
-    // v261103-29: Tool 6 — get_image (AI 自主视觉). AI 调用此工具获取图片 URL
-    // 的内容，返回 base64 data URL。如果 AI 模型支持 vision，能直接看图。
-    // 不依赖 Sub Agent 或额外 VLM — 用模型自己的视觉能力。
-    BOOL visionToolOn = NO;
-    if ([[NSUserDefaults standardUserDefaults] objectForKey:@"settings.enableVisionTool"]) {
-        visionToolOn = [[NSUserDefaults standardUserDefaults] boolForKey:@"settings.enableVisionTool"];
-    }
-    // v261103-32: 用 SettingsKeyEnableVisionTool 替代硬编码字符串
+    // Tool 6 — get_image (自主视觉, default ON, user can turn off in Settings).
+    BOOL visionToolOn = YES;
     if ([[NSUserDefaults standardUserDefaults] objectForKey:SettingsKeyEnableVisionTool]) {
         visionToolOn = [[NSUserDefaults standardUserDefaults] boolForKey:SettingsKeyEnableVisionTool];
     }
@@ -825,88 +1214,191 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
             @"type": @"function",
             @"function": @{
                 @"name": @"get_image",
-                @"description": @"Fetch an image from a URL and return it as base64 data URL. Use this when you need to see/analyze an image (from web search results, web pages, etc). The returned data URL can be viewed directly if you have vision capability.",
+                @"description": @"See an image with your own vision capability. Provide ONE of: (1) 'url' — an http(s) image URL (e.g. from fetch_url's Page images list, tavily_search image URLs, or user text); (2) source='recent_generated' — an image generated earlier in this conversation (index 1 = newest, 2 = second newest, etc); (3) source='user_images' — an image the user sent earlier (index 1 = newest). The image is attached right after the tool results so you can actually see and analyze it.",
                 @"parameters": @{
                     @"type": @"object",
                     @"properties": @{
                         @"url": @{
                             @"type": @"string",
-                            @"description": @"The full URL of the image to fetch (including https://)."
+                            @"description": @"Full http:// or https:// URL of the image to view (or a data:image/... URL)."
+                        },
+                        @"source": @{
+                            @"type": @"string",
+                            @"enum": @[@"recent_generated", @"user_images"],
+                            @"description": @"Use 'recent_generated' to view images generated in this chat, or 'user_images' to view images sent by the user. Omit when passing 'url'."
+                        },
+                        @"index": @{
+                            @"type": @"integer",
+                            @"description": @"1-based position when using 'source' (1 = most recent, default 1).",
+                            @"default": @1
                         }
                     },
-                    @"required": @[@"url"]
+                    @"required": @[]
                 }
             }
         }];
     }
 
-    } // end if (segmentedReasoning)
-
-    if ([toolsArray count] > 0) {
-        [body setObject:toolsArray forKey:@"tools"];
-        [body setObject:@"auto" forKey:@"tool_choice"];
-    }
-
-    NSError *jsonErr = nil;
-    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body
-                                                       options:0
-                                                         error:&jsonErr];
-    if (jsonErr || !bodyData) return nil;
-    return bodyData;
+    return toolsArray;
 }
 
-// v261025-8: Anthropic Messages API body:
-//   {model, max_tokens, [temperature], stream, [system], messages:[
-//      {role:"user"|"assistant", content:[{type:"text",text:…} |
-//                                         {type:"image", source:{…}}]}]}
-// System messages are hoisted into the top-level `system` field (the
-// Anthropic protocol has no system role in the messages array). Tool
-// calls are NOT sent for Anthropic in this beta (the tool-use event
-// shapes differ); pre-search web results still work because they are
-// injected as a system prompt, which maps cleanly onto `system`.
+// v261025-8: Anthropic Messages API body.
+// v261223-1: full tool-use support — declares tools (input_schema), converts
+// assistant tool_calls → tool_use blocks, role:"tool" → user tool_result
+// blocks, OpenAI image_url blocks → Anthropic base64 image blocks, and
+// merges adjacent same-role messages (Anthropic requires alternating roles).
 - (NSData *)_buildAnthropicRequestBody:(NSArray *)messages stream:(BOOL)doStream
 {
     NSMutableString *systemText = [NSMutableString string];
     NSMutableArray *msgs = [NSMutableArray arrayWithCapacity:[messages count]];
+
     for (id obj in messages) {
-        if (![obj isKindOfClass:[Message class]]) continue;   // no raw tool dicts for anthropic
-        Message *m = (Message *)obj;
-        if (m.role == MessageRoleSystem) {
-            if (m.content.length > 0) {
-                if (systemText.length > 0) [systemText appendString:@"\n\n"];
-                [systemText appendString:m.content];
-            }
-            continue;
-        }
-        NSString *role = m.isUser ? @"user" : @"assistant";
+        NSString *role = nil;
         NSMutableArray *content = [NSMutableArray array];
-        if (m.content && m.content.length > 0) {
-            [content addObject:@{@"type": @"text", @"text": m.content}];
-        }
-        // Multi-modal: convert "data:image/jpeg;base64,…" data URLs into
-        // Anthropic's {type:"image", source:{type:"base64",…}} blocks.
-        for (NSString *dataUrl in (m.images ?: @[])) {
-            if (![dataUrl isKindOfClass:[NSString class]]) continue;
-            NSRange semi = [dataUrl rangeOfString:@";base64,"];
-            if (semi.location == NSNotFound || ![dataUrl hasPrefix:@"data:image/"]) continue;
-            NSString *mediaType = [dataUrl substringWithRange:NSMakeRange(5, semi.location - 5)];
-            NSString *b64 = [dataUrl substringFromIndex:semi.location + semi.length];
-            if (b64.length == 0) continue;
-            [content addObject:@{
-                @"type": @"image",
-                @"source": @{
-                    @"type": @"base64",
-                    @"media_type": mediaType,
-                    @"data": b64
+
+        if ([obj isKindOfClass:[Message class]]) {
+            Message *m = (Message *)obj;
+            if (m.role == MessageRoleSystem) {
+                if (m.content.length > 0) {
+                    if (systemText.length > 0) [systemText appendString:@"\n\n"];
+                    [systemText appendString:m.content];
                 }
-            }];
+                continue;
+            }
+            role = m.isUser ? @"user" : @"assistant";
+            if (m.content && m.content.length > 0) {
+                [content addObject:@{@"type": @"text", @"text": m.content}];
+            }
+            for (NSString *dataUrl in (m.images ?: @[])) {
+                NSDictionary *ib = AIAnthropicImageBlockFromDataURL(dataUrl);
+                if (ib) [content addObject:ib];
+            }
+        } else if ([obj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *d = (NSDictionary *)obj;
+            id roleObj = [d objectForKey:@"role"];
+            NSString *rawRole = [roleObj isKindOfClass:[NSString class]] ? roleObj : nil;
+            if ([rawRole isEqualToString:@"system"]) {
+                id sc = [d objectForKey:@"content"];
+                if ([sc isKindOfClass:[NSString class]] && [(NSString *)sc length] > 0) {
+                    if (systemText.length > 0) [systemText appendString:@"\n\n"];
+                    [systemText appendString:sc];
+                }
+                continue;
+            }
+
+            if ([rawRole isEqualToString:@"tool"]) {
+                id tid = [d objectForKey:@"tool_call_id"];
+                NSString *toolUseId = [tid isKindOfClass:[NSString class]] ? tid : @"";
+                id tc = [d objectForKey:@"content"];
+                NSString *tcText = nil;
+                if ([tc isKindOfClass:[NSString class]]) {
+                    tcText = tc;
+                } else if (tc && tc != [NSNull null]) {
+                    NSData *cd = [NSJSONSerialization dataWithJSONObject:tc options:0 error:NULL];
+                    if (cd) tcText = [[[NSString alloc] initWithData:cd encoding:NSUTF8StringEncoding] autorelease];
+                }
+                if (tcText.length == 0) tcText = @"(no content)";
+                role = @"user";
+                [content addObject:@{
+                    @"type": @"tool_result",
+                    @"tool_use_id": toolUseId,
+                    @"content": tcText
+                }];
+            } else if ([rawRole isEqualToString:@"assistant"]) {
+                role = @"assistant";
+                id ac = [d objectForKey:@"content"];
+                if ([ac isKindOfClass:[NSString class]] && [(NSString *)ac length] > 0) {
+                    [content addObject:@{@"type": @"text", @"text": ac}];
+                } else if ([ac isKindOfClass:[NSArray class]]) {
+                    for (id blk in (NSArray *)ac) {
+                        if ([blk isKindOfClass:[NSDictionary class]] &&
+                            [[(NSDictionary *)blk objectForKey:@"type"] isEqualToString:@"text"]) {
+                            id bt = [(NSDictionary *)blk objectForKey:@"text"];
+                            if ([bt isKindOfClass:[NSString class]] && [(NSString *)bt length] > 0) {
+                                [content addObject:@{@"type": @"text", @"text": bt}];
+                            }
+                        }
+                    }
+                }
+                id tcs = [d objectForKey:@"tool_calls"];
+                if ([tcs isKindOfClass:[NSArray class]]) {
+                    for (id tcObj in (NSArray *)tcs) {
+                        if (![tcObj isKindOfClass:[NSDictionary class]]) continue;
+                        NSDictionary *tc = (NSDictionary *)tcObj;
+                        id cid = [tc objectForKey:@"id"];
+                        NSDictionary *fn = [tc objectForKey:@"function"];
+                        if (![fn isKindOfClass:[NSDictionary class]]) continue;
+                        id fnName = [(NSDictionary *)fn objectForKey:@"name"];
+                        id fnArgs = [(NSDictionary *)fn objectForKey:@"arguments"];
+                        if (![fnName isKindOfClass:[NSString class]]) continue;
+                        NSDictionary *inputDict = @{};
+                        if ([fnArgs isKindOfClass:[NSString class]] && [(NSString *)fnArgs length] > 0) {
+                            NSData *ad = [(NSString *)fnArgs dataUsingEncoding:NSUTF8StringEncoding];
+                            NSDictionary *parsed = _JSONObjectOrNil(ad);
+                            if (parsed) inputDict = parsed;
+                        }
+                        NSString *callID = ([cid isKindOfClass:[NSString class]] && [(NSString *)cid length] > 0)
+                            ? cid : [NSString stringWithFormat:@"toolu_%lu", (unsigned long)[content count]];
+                        [content addObject:@{
+                            @"type": @"tool_use",
+                            @"id": callID,
+                            @"name": fnName,
+                            @"input": inputDict
+                        }];
+                    }
+                }
+            } else if ([rawRole isEqualToString:@"user"]) {
+                role = @"user";
+                id uc = [d objectForKey:@"content"];
+                if ([uc isKindOfClass:[NSString class]]) {
+                    if ([(NSString *)uc length] > 0) [content addObject:@{@"type": @"text", @"text": uc}];
+                } else if ([uc isKindOfClass:[NSArray class]]) {
+                    for (id blk in (NSArray *)uc) {
+                        if (![blk isKindOfClass:[NSDictionary class]]) continue;
+                        NSDictionary *b = (NSDictionary *)blk;
+                        id bt = [b objectForKey:@"type"];
+                        if ([bt isEqualToString:@"text"]) {
+                            id t = [b objectForKey:@"text"];
+                            if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) {
+                                [content addObject:@{@"type": @"text", @"text": t}];
+                            }
+                        } else if ([bt isEqualToString:@"image_url"]) {
+                            id iu = [b objectForKey:@"image_url"];
+                            NSString *urlStr = nil;
+                            if ([iu isKindOfClass:[NSDictionary class]]) {
+                                id u2 = [(NSDictionary *)iu objectForKey:@"url"];
+                                if ([u2 isKindOfClass:[NSString class]]) urlStr = u2;
+                            } else if ([iu isKindOfClass:[NSString class]]) {
+                                urlStr = iu;
+                            }
+                            NSDictionary *ib = AIAnthropicImageBlockFromDataURL(urlStr);
+                            if (ib) [content addObject:ib];
+                        } else if ([bt isEqualToString:@"image"]) {
+                            if ([[b objectForKey:@"source"] isKindOfClass:[NSDictionary class]]) {
+                                [content addObject:b];
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if ([content count] == 0) continue;   // nothing to send for this turn
+
+        if ([content count] == 0 || role.length == 0) continue;
+
+        // Merge adjacent same-role messages (Anthropic requires alternating roles).
+        if ([msgs count] > 0) {
+            NSDictionary *last = [msgs lastObject];
+            if ([[last objectForKey:@"role"] isEqualToString:role]) {
+                NSMutableArray *merged = [NSMutableArray arrayWithArray:[last objectForKey:@"content"]];
+                [merged addObjectsFromArray:content];
+                [msgs replaceObjectAtIndex:[msgs count] - 1
+                                withObject:@{@"role": role, @"content": merged}];
+                continue;
+            }
+        }
         [msgs addObject:@{@"role": role, @"content": content}];
     }
     if ([msgs count] == 0) return nil;
-
-    // v261103-20: 历史瘦身已移除（CFNetwork + NSURLSession 都无 body 限制）。
 
     NSMutableDictionary *body = [NSMutableDictionary dictionaryWithDictionary:@{
         @"model":      self.model ?: @"claude-3-5-haiku-20241022",
@@ -914,10 +1406,42 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         @"stream":     @(doStream),
         @"messages":   msgs
     }];
-    // v261122-1: Anthropic 扩展思考 —— 开关 ON 时显式开启（并要求
-    // temperature=1, budget_tokens>=1024）；OFF 时不带 thinking 字段即默认关闭。
-    // 旧实现完全没处理思考开关，导致该 provider 下开关零作用。
+
+    // Convert shared OpenAI tool declarations to Anthropic schema.
+    NSArray *openAITools = [self _buildToolsArray];
+    BOOL hasAnthTools = NO;
+    if ([openAITools count] > 0) {
+        NSMutableArray *anthTools = [NSMutableArray arrayWithCapacity:[openAITools count]];
+        for (NSDictionary *t in openAITools) {
+            if (![t isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *fn = [t objectForKey:@"function"];
+            if (![fn isKindOfClass:[NSDictionary class]]) continue;
+            id name = [fn objectForKey:@"name"];
+            if (![name isKindOfClass:[NSString class]]) continue;
+            NSMutableDictionary *at = [NSMutableDictionary dictionary];
+            [at setObject:name forKey:@"name"];
+            id desc = [fn objectForKey:@"description"];
+            if ([desc isKindOfClass:[NSString class]]) [at setObject:desc forKey:@"description"];
+            id params = [fn objectForKey:@"parameters"];
+            if ([params isKindOfClass:[NSDictionary class]]) {
+                [at setObject:params forKey:@"input_schema"];
+            } else {
+                [at setObject:@{@"type": @"object", @"properties": @{}} forKey:@"input_schema"];
+            }
+            [anthTools addObject:at];
+        }
+        if ([anthTools count] > 0) {
+            [body setObject:anthTools forKey:@"tools"];
+            [body setObject:@{@"type": @"auto"} forKey:@"tool_choice"];
+            hasAnthTools = YES;
+        }
+    }
+
     BOOL doThinkAnthropic = self.thinkingEnabled;
+    // Anthropic requires signed thinking blocks to be echoed on every tool
+    // turn; we don't persist signatures, so disable extended thinking when
+    // tools are declared to avoid hard 400 errors on tool use.
+    if (hasAnthTools) doThinkAnthropic = NO;
     NSUserDefaults *udA = [NSUserDefaults standardUserDefaults];
     if (doThinkAnthropic && [udA objectForKey:@"modelSupportsThinking"] &&
         ![udA boolForKey:@"modelSupportsThinking"]) {
@@ -926,17 +1450,18 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     _requestThinkingAllowed = doThinkAnthropic;
     CGFloat t = self.temperature;
     if (doThinkAnthropic) {
-        // Anthropic 要求开启 thinking 时 temperature 固定为 1。
         t = 1.0f;
         NSInteger budget = 4096;
         if ([udA objectForKey:@"anthropicThinkingBudget"]) {
             NSInteger b = [udA integerForKey:@"anthropicThinkingBudget"];
             if (b >= 1024) budget = b;
         }
-        [body setObject:@{@"type": @"enabled", @"budget_tokens": @(budget)}
-                 forKey:@"thinking"];
+        if (doThinkAnthropic) {
+            [body setObject:[NSNumber numberWithInteger:MAX(4096, budget + 4096)] forKey:@"max_tokens"];
+            [body setObject:@{@"type": @"enabled", @"budget_tokens": @(budget)}
+                     forKey:@"thinking"];
+        }
     }
-    // Anthropic recommends temperature 0..1; clamp our 0..2 range.
     if (t > 1.0f) t = 1.0f;
     [body setObject:[NSNumber numberWithFloat:(float)t] forKey:@"temperature"];
     if (systemText.length > 0) {
@@ -1141,14 +1666,22 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         return;
     }
 
+    // v261223-1: _parseBufferedChunksForce:YES consumes/clears _rawBuffer.
+    // Keep an immutable copy first so non-stream JSON fallback still has body.
+    NSData *rawCopy = [[_rawBuffer copy] autorelease];
     [self _parseBufferedChunksForce:YES];
 
     // v261025-8 BUG FIX: 流式输出关闭 (stream:false) 或响应被代理去掉 SSE 框架时，
     // 整个响应是一个纯 JSON body —— SSE 解析器只认 "data:" 行，什么都不 accumulate，
     // 用户就会看到 "⚠️ 服务器返回了空回复"。这里补上两种非流式 JSON 形状的解析。
-    if (_accumulated.length == 0 && [_rawBuffer length] > 0 &&
-        self.httpStatus >= 200 && self.httpStatus < 300) {
-        [self _tryParseNonStreamJSONBody];
+    if (self.httpStatus >= 200 && self.httpStatus < 300 && [rawCopy length] > 0) {
+        NSString *trimmed = [[[NSString alloc] initWithData:rawCopy
+                                                   encoding:NSUTF8StringEncoding] autorelease];
+        trimmed = [trimmed stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        BOOL looksJSON = [trimmed hasPrefix:@"{"] || [trimmed hasPrefix:@"\xEF\xBB\xBF{"];
+        if (_accumulated.length == 0 || looksJSON) {
+            [self _tryParseNonStreamJSONBody:rawCopy];
+        }
     }
 
     // Check if AI emitted tool_calls → multi-turn tool use flow.
@@ -1605,6 +2138,8 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     // call so the image API target matches the active entry's endpoint
     // (per-entry baseURL now drives everything).
     NSString *providerBaseURL = [self.baseURL copy];
+    NSArray *genPathsSnap = [self.contextGeneratedImagePaths copy];
+    NSArray *userImgsSnap = [self.contextRecentUserImages copy];
 
     // Notify delegate that we're executing the tool call.
     if ([_delegate respondsToSelector:@selector(networkService:didReceiveToolCallStartedForConversationID:)]) {
@@ -1677,11 +2212,13 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             } else if ([fnName isEqualToString:@"get_image"]) {
                 id u = [argsDict objectForKey:@"url"];
                 NSString *us = [u isKindOfClass:[NSString class]] ? u : nil;
-                if (us) {
+                if (us.length > 0) {
                     NSString *displayURL = us.length > 60 ? [NSString stringWithFormat:@"%@…", [us substringToIndex:60]] : us;
-                    marker = [NSString stringWithFormat:@"\n\n:::tool\n正在解析图片 %@…\n:::\n\n", displayURL];
+                    marker = [NSString stringWithFormat:@"\n\n:::tool\n正在查看图片 %@…\n:::\n\n", displayURL];
                 } else {
-                    marker = @"\n\n:::tool\n正在解析图片…\n:::\n\n";
+                    id src = [argsDict objectForKey:@"source"];
+                    NSString *srcLabel = ([src isKindOfClass:[NSString class]] && [src isEqualToString:@"user_images"]) ? @"用户图片" : @"生成的图片";
+                    marker = [NSString stringWithFormat:@"\n\n:::tool\n正在查看%@…\n:::\n\n", srcLabel];
                 }
             } else if ([fnName isEqualToString:@"generate_image"]) {
                 id p = [argsDict objectForKey:@"prompt"];
@@ -1714,6 +2251,10 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         // wrong mid-loop we still re-launch with whatever tool results
         // we have so the chat doesn't get stuck.
         NSMutableArray *toolResults = [NSMutableArray array];
+        // v261223-1: images to feed back to the model in a user multimodal
+        // message AFTER all tool results (tool content stays plain text so
+        // Anthropic tool_result & OpenAI nudge concatenation both work).
+        NSMutableArray *visionImages = [NSMutableArray array];
         for (NSDictionary *tc in toolCallAcc) {
             NSString *callId = [tc objectForKey:@"id"];
             NSString *args   = [tc objectForKey:@"arguments"];
@@ -1812,137 +2353,251 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             }
 
             // === get_location =============================================
-            // v261103-21: IP 定位 (同步请求 ip-api.com, 免费, 无需 key)。
-            // 返回 city/country/lat/lon 给 AI。精度城市级（IP 定位）。
-            // CoreLocation GPS 太复杂（异步 + 权限弹窗），IP 定位简单可靠。
-            // v261103-21 bug fix: 加 10s 超时（stringWithContentsOfURL 默认 60s 太长）
+            // v261223-1: CoreLocation GPS (altitude, coordinates, accuracy,
+            // reverse-geocoded address) via LocationService, with automatic
+            // IP geolocation fallback. Completion always runs on main thread,
+            // so block this background worker on a semaphore.
             if ([fnName isEqualToString:@"get_location"]) {
-                NSString *locStr = @"Location unavailable (IP lookup failed)";
-                NSURL *locURL = [NSURL URLWithString:@"http://ip-api.com/json/?lang=zh-CN&fields=status,city,country,lat,lon,regionName,query"];
-                if (locURL) {
-                    // v261103-21: 用 NSMutableURLRequest + 显式超时替代 stringWithContentsOfURL
-                    NSMutableURLRequest *locReq = [NSMutableURLRequest requestWithURL:locURL
-                                                                      cachePolicy:NSURLRequestReloadIgnoringCacheData
-                                                                  timeoutInterval:10.0];
-                    [locReq setHTTPMethod:@"GET"];
-                    NSError *reqErr = nil;
-                    NSURLResponse *locResp = nil;
-                    NSData *respData = [NSURLConnection sendSynchronousRequest:locReq
-                                                              returningResponse:&locResp
-                                                                          error:&reqErr];
-                    if (respData && !reqErr) {
-                        id locRaw = [NSJSONSerialization JSONObjectWithData:respData
-                                                                    options:0
-                                                                      error:nil];
-                        // v261204-2-FIX4: 顶层类型守卫 —— 异常响应可能是 NSArray,
-                        // 直接 objectForKey 会抛 unrecognized selector 崩后台线程。
-                        NSDictionary *loc = [locRaw isKindOfClass:[NSDictionary class]] ? locRaw : nil;
-                        if (loc && [[loc objectForKey:@"status"] isEqualToString:@"success"]) {
-                            NSString *city = [loc objectForKey:@"city"] ?: @"unknown";
-                            NSString *country = [loc objectForKey:@"country"] ?: @"unknown";
-                            NSString *region = [loc objectForKey:@"regionName"] ?: @"";
-                            id lat = [loc objectForKey:@"lat"];
-                            id lon = [loc objectForKey:@"lon"];
-                            locStr = [NSString stringWithFormat:
-                                @"Location: %@, %@%@. Coordinates: %@, %@. (IP-based, city-level accuracy)",
-                                city, country,
-                                region.length > 0 ? [NSString stringWithFormat:@", %@", region] : @"",
-                                lat ?: @"?", lon ?: @"?"];
-                        }
-                    } else if (reqErr) {
-                        [[Logger sharedLogger] error:[NSString stringWithFormat:
-                            @"get_location 请求失败: %@", reqErr.localizedDescription]];
+                // Privacy gate: never touch CoreLocation when the user hasn't
+                // enabled the GPS tool switch (also blocks prompt-injection
+                // attempts from fetched web pages forging a get_location call).
+                NSUserDefaults *locUD = [NSUserDefaults standardUserDefaults];
+                BOOL locAllowed = [locUD objectForKey:SettingsKeyEnableLocationTool]
+                    ? [locUD boolForKey:SettingsKeyEnableLocationTool] : NO;
+                if (!locAllowed) {
+                    @synchronized(toolResults) {
+                        [toolResults addObject:@{
+                            @"role": @"tool",
+                            @"tool_call_id": callId ?: @"",
+                            @"content": @"Location tool (GPS 定位) is currently OFF in the app's Settings. Tell the user they can turn on 「GPS 定位」 in Settings if they want you to access their location; do NOT retry until they enable it."
+                        }];
                     }
+                    continue;
                 }
+                __block NSDictionary *locInfo = nil;
+                __block NSError *locErr = nil;
+                dispatch_semaphore_t locSem = dispatch_semaphore_create(0);
+                [[LocationService sharedInstance] fetchCurrentLocationWithCompletion:^(NSDictionary *info, NSError *error) {
+                    locInfo = [info retain];
+                    locErr = [error retain];
+                    dispatch_semaphore_signal(locSem);
+                }];
+                long timedOut = dispatch_semaphore_wait(locSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)));
+                dispatch_release(locSem);
+
+                NSString *locStr = nil;
+                if (timedOut == 0 && locInfo && [locInfo isKindOfClass:[NSDictionary class]]) {
+                    NSString *src = [locInfo objectForKey:@"source"];
+                    BOOL isIP = [src isKindOfClass:[NSString class]] && [src isEqualToString:@"ip"];
+                    NSMutableString *s = [NSMutableString string];
+                    [s appendFormat:@"Location source: %@\n", isIP ? @"IP geolocation (city-level only)" : @"GPS / CoreLocation"];
+                    id latObj = [locInfo objectForKey:@"latitude"];
+                    id lonObj = [locInfo objectForKey:@"longitude"];
+                    if ([latObj respondsToSelector:@selector(doubleValue)] && [lonObj respondsToSelector:@selector(doubleValue)]) {
+                        [s appendFormat:@"Latitude: %.6f, Longitude: %.6f\n", [latObj doubleValue], [lonObj doubleValue]];
+                    }
+                    id altObj = [locInfo objectForKey:@"altitude"];
+                    if ([altObj respondsToSelector:@selector(doubleValue)]) {
+                        [s appendFormat:@"Altitude: %.1f meters (above sea level)\n", [altObj doubleValue]];
+                    } else {
+                        [s appendString:isIP ? @"Altitude: unavailable (IP geolocation cannot provide altitude)\n"
+                                             : @"Altitude: unavailable (vertical accuracy not yet determined)\n"];
+                    }
+                    id hAcc = [locInfo objectForKey:@"horizontalAccuracy"];
+                    if ([hAcc respondsToSelector:@selector(doubleValue)] && [hAcc doubleValue] >= 0) {
+                        [s appendFormat:@"Horizontal accuracy: ±%.0f meters\n", [hAcc doubleValue]];
+                    }
+                    id vAcc = [locInfo objectForKey:@"verticalAccuracy"];
+                    if ([vAcc respondsToSelector:@selector(doubleValue)] && [vAcc doubleValue] >= 0) {
+                        [s appendFormat:@"Vertical accuracy: ±%.0f meters\n", [vAcc doubleValue]];
+                    }
+                    id spd = [locInfo objectForKey:@"speed"];
+                    if ([spd respondsToSelector:@selector(doubleValue)] && [spd doubleValue] >= 0) {
+                        [s appendFormat:@"Speed: %.2f m/s\n", [spd doubleValue]];
+                    }
+                    NSArray *strKeys = @[@"address", @"locality", @"region", @"country", @"postalCode", @"timezone", @"timestamp"];
+                    NSArray *labels  = @[@"Address", @"City/Locality", @"Region", @"Country", @"Postal code", @"Timezone", @"Timestamp"];
+                    for (NSUInteger ki = 0; ki < [strKeys count]; ki++) {
+                        id v = [locInfo objectForKey:[strKeys objectAtIndex:ki]];
+                        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+                            [s appendFormat:@"%@: %@\n", [labels objectAtIndex:ki], v];
+                        }
+                    }
+                    if (isIP) {
+                        [s appendString:@"Note: GPS was unavailable/denied; this is approximate city-level IP positioning (do NOT treat altitude or exact coordinates as precise)."];
+                    }
+                    locStr = [NSString stringWithString:s];
+                } else {
+                    locStr = [NSString stringWithFormat:
+                        @"Location unavailable: %@",
+                        (timedOut != 0) ? @"location request timed out after 25s (please check GPS signal and Location permission in iOS Settings)"
+                                        : (locErr.localizedDescription ?: @"unknown error")];
+                }
+                [locInfo release];
+                [locErr release];
                 @synchronized(toolResults) {
                     [toolResults addObject:@{
                         @"role": @"tool",
                         @"tool_call_id": callId ?: @"",
-                        @"content": locStr
+                        @"content": locStr ?: @"Location unavailable"
                     }];
                 }
                 continue;
             }
 
             // === get_image ================================================
-            // v261103-29: AI 自主视觉工具 — 下载图片 URL，返回 base64 data URL
-            // AI 模型如果有 vision 能力，能直接看到图片内容
+            // v261223-1: AI 自主视觉工具 — supports remote URL, recently
+            // generated images (source="recent_generated") and user-sent
+            // images (source="user_images"). Image bytes are decoded,
+            // downscaled to <=1024px JPEG and attached via a following user
+            // multimodal message so vision models actually receive pixels.
             if ([fnName isEqualToString:@"get_image"]) {
-                NSData *argsData = [args dataUsingEncoding:NSUTF8StringEncoding];
-                NSDictionary *argsDict = _JSONObjectOrNil(argsData) ?: @{};  // v261204-2-FIX4: 类型守卫
-                NSString *imgURL = [argsDict objectForKey:@"url"];
-                if (![imgURL isKindOfClass:[NSString class]] || imgURL.length == 0) {
+                NSUserDefaults *visUD = [NSUserDefaults standardUserDefaults];
+                BOOL visAllowed = [visUD objectForKey:SettingsKeyEnableVisionTool]
+                    ? [visUD boolForKey:SettingsKeyEnableVisionTool] : YES;
+                if (!visAllowed) {
                     @synchronized(toolResults) {
                         [toolResults addObject:@{
-                            @"role": @"tool", @"tool_call_id": callId ?: @"",
-                            @"content": @"Error: missing 'url' argument"
+                            @"role": @"tool",
+                            @"tool_call_id": callId ?: @"",
+                            @"content": @"Vision tool (自主视觉) is currently OFF in the app's Settings. Tell the user to enable 「自主视觉」 in Settings to let you view images."
                         }];
                     }
                     continue;
                 }
-                // 用同步请求下载图片（GET 请求，body 小，不会 -1200）
-                NSURL *fetchURL = [NSURL URLWithString:imgURL];
-                NSString *resultStr;
-                if (fetchURL) {
-                    NSMutableURLRequest *imgReq = [NSMutableURLRequest requestWithURL:fetchURL
-                                                                    cachePolicy:NSURLRequestReloadIgnoringCacheData
-                                                                timeoutInterval:15.0];
-                    [imgReq setHTTPMethod:@"GET"];
-                    NSError *imgErr = nil;
-                    NSURLResponse *imgResp = nil;
-                    NSData *imgData = [NSURLConnection sendSynchronousRequest:imgReq
-                                                          returningResponse:&imgResp
-                                                                      error:&imgErr];
-                    if (imgData && !imgErr && [imgData length] > 0) {
-                        // 检测 MIME 类型
-                        NSString *mimeType = @"image/jpeg";
-                        if ([imgResp isKindOfClass:[NSHTTPURLResponse class]]) {
-                            NSString *ct = [[(NSHTTPURLResponse *)imgResp allHeaderFields] objectForKey:@"Content-Type"];
-                            if (ct && ct.length > 0) {
-                                // 取 "image/xxx" 部分
-                                NSRange semi = [ct rangeOfString:@";"];
-                                if (semi.location != NSNotFound) ct = [ct substringToIndex:semi.location];
-                                ct = [ct stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-                                if ([ct hasPrefix:@"image/"]) mimeType = ct;
-                            }
-                        }
-                        // 限制图片大小（base64 后不超过 500KB，避免 body 过大）
-                        if ([imgData length] > 375000) {
-                            resultStr = [NSString stringWithFormat:
-                                @"Image too large (%lu bytes, max 375000). URL: %@",
-                                (unsigned long)[imgData length], imgURL];
-                        } else {
-                            NSString *b64 = [imgData base64String]; // NSDataBase64 category (iOS 6 兼容)
-                            if (b64 && b64.length > 0) {
-                                resultStr = [NSString stringWithFormat:
-                                    @"data:%@;base64,%@", mimeType, b64];
-                            } else {
-                                resultStr = @"Error: base64 encoding failed";
-                            }
-                        }
+                NSData *argsData = [args dataUsingEncoding:NSUTF8StringEncoding];
+                NSDictionary *argsDict = _JSONObjectOrNil(argsData) ?: @{};
+                id urlObj = [argsDict objectForKey:@"url"];
+                NSString *imgURL = [urlObj isKindOfClass:[NSString class]] ? [urlObj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : nil;
+                id srcObj = [argsDict objectForKey:@"source"];
+                NSString *srcKind = [srcObj isKindOfClass:[NSString class]] ? srcObj : nil;
+                if (srcKind) {
+                    NSString *sl = [srcKind lowercaseString];
+                    if ([sl isEqualToString:@"generated"] || [sl isEqualToString:@"generated_images"] ||
+                        [sl isEqualToString:@"ai_generated"] || [sl isEqualToString:@"gen_images"]) {
+                        srcKind = @"recent_generated";
+                    } else if ([sl isEqualToString:@"user"] || [sl isEqualToString:@"uploaded"] ||
+                               [sl isEqualToString:@"user_uploaded"] || [sl isEqualToString:@"my_images"]) {
+                        srcKind = @"user_images";
+                    }
+                }
+                NSInteger idx = 1;
+                id idxObj = [argsDict objectForKey:@"index"];
+                if ([idxObj respondsToSelector:@selector(integerValue)]) idx = [idxObj integerValue];
+                if (idx < 1) idx = 1;
+
+                NSData *rawImgData = nil;
+                NSString *originDesc = nil;
+                NSString *failReason = nil;
+
+                if (imgURL.length > 0) {
+                    if ([imgURL hasPrefix:@"data:image/"]) {
+                        rawImgData = AIDecodeDataURLString(imgURL);
+                        originDesc = @"inline data URL image";
                     } else {
-                        resultStr = [NSString stringWithFormat:@"Error fetching image: %@",
-                                    imgErr ? imgErr.localizedDescription : @"(no data)"];
+                        if ([imgURL hasPrefix:@"//"]) imgURL = [NSString stringWithFormat:@"https:%@", imgURL];
+                        else if (![imgURL hasPrefix:@"http://"] && ![imgURL hasPrefix:@"https://"]) {
+                            imgURL = [NSString stringWithFormat:@"https://%@", imgURL];
+                        }
+                        NSString *escaped = [imgURL stringByReplacingOccurrencesOfString:@" " withString:@"%20"];
+                        NSURL *fetchURL = [NSURL URLWithString:escaped];
+                        if (fetchURL) {
+                            NSInteger st = 0;
+                            NSError *dlErr = nil;
+                            NSDictionary *hdrs = @{
+                                @"User-Agent": @"Mozilla/5.0 (iPhone; CPU iPhone OS 6_1 like Mac OS X) AppleWebKit/536.26 (KHTML, like Gecko) Version/6.0 Mobile/10B143 Safari/8536.25",
+                                @"Accept": @"image/*,*/*;q=0.8"
+                            };
+                            rawImgData = [MbedTLSHTTPClient syncDataWithURL:fetchURL
+                                                                    method:@"GET"
+                                                                   headers:hdrs
+                                                                      body:nil
+                                                                   timeout:20.0
+                                                                  maxBytes:25 * 1024 * 1024
+                                                           responseHeaders:nil
+                                                                statusCode:&st
+                                                                     error:&dlErr];
+                            originDesc = escaped;
+                            if (st < 200 || st >= 300 || rawImgData.length == 0) {
+                                // Fallback: transit /v1/fetch_image (server-side fetch avoids
+                                // client TLS/anti-bot quirks on tricky image hosts).
+                                NSString *viaTransit = transitURL.length > 0
+                                    ? [self fetchImageURLViaTransit:escaped transitURL:transitURL error:nil]
+                                    : nil;
+                                NSData *transitBytes = viaTransit ? AIDecodeDataURLString(viaTransit) : nil;
+                                if (transitBytes.length > 0) {
+                                    rawImgData = transitBytes;
+                                    originDesc = [escaped stringByAppendingString:@" (via transit)"];
+                                } else if (st < 200 || st >= 300) {
+                                    failReason = [NSString stringWithFormat:@"HTTP %ld fetching %@", (long)st, escaped];
+                                    rawImgData = nil;
+                                } else if (rawImgData.length == 0) {
+                                    failReason = [NSString stringWithFormat:@"%@ (%@)",
+                                        dlErr.localizedDescription ?: @"download failed", escaped];
+                                }
+                            }
+                        } else {
+                            failReason = [NSString stringWithFormat:@"Invalid URL: %@", imgURL];
+                        }
+                    }
+                } else if ([srcKind isEqualToString:@"recent_generated"]) {
+                    NSUInteger gc = [genPathsSnap count];
+                    if ((NSUInteger)idx <= gc) {
+                        NSString *p = [genPathsSnap objectAtIndex:(NSUInteger)(idx - 1)];
+                        if ([p isKindOfClass:[NSString class]]) rawImgData = [NSData dataWithContentsOfFile:p];
+                        originDesc = [NSString stringWithFormat:@"recent_generated image #%ld", (long)idx];
+                    } else {
+                        failReason = [NSString stringWithFormat:
+                            @"No generated image at index %ld (there are %lu generated images in this chat; index 1 is newest).",
+                            (long)idx, (unsigned long)gc];
+                    }
+                } else if ([srcKind isEqualToString:@"user_images"]) {
+                    NSUInteger uc = [userImgsSnap count];
+                    if ((NSUInteger)idx <= uc) {
+                        id du = [userImgsSnap objectAtIndex:(NSUInteger)(idx - 1)];
+                        if ([du isKindOfClass:[NSString class]]) rawImgData = AIDecodeDataURLString(du);
+                        originDesc = [NSString stringWithFormat:@"user_images image #%ld", (long)idx];
+                    } else {
+                        failReason = [NSString stringWithFormat:
+                            @"No user image at index %ld (user sent %lu images in this chat; index 1 is newest).",
+                            (long)idx, (unsigned long)uc];
                     }
                 } else {
-                    resultStr = @"Error: invalid image URL";
+                    failReason = [NSString stringWithFormat:
+                        @"Missing target. Pass 'url' (http/https image URL), or source='recent_generated' (%lu available) or source='user_images' (%lu available), plus optional 'index' (1-based, 1=newest).",
+                        (unsigned long)[genPathsSnap count], (unsigned long)[userImgsSnap count]];
+                }
+
+                NSString *resultStr = nil;
+                if (rawImgData.length > 0) {
+                    NSString *vDataURL = AIVisionJPEGDataURLForImageData(rawImgData);
+                    if (vDataURL) {
+                        BOOL added = NO;
+                        @synchronized(visionImages) {
+                            if ([visionImages count] < 4) {
+                                [visionImages addObject:vDataURL];
+                                added = YES;
+                            }
+                        }
+                        if (added) {
+                            resultStr = [NSString stringWithFormat:
+                                @"Image loaded successfully (%@). The image itself is attached in the image message immediately following these tool results — look at it directly with your vision capability and describe/analyze it for the user.",
+                                originDesc ?: @"image"];
+                        } else {
+                            resultStr = @"Image fetched, but already attached 4 images in this turn (max 4 per turn). Call get_image again on your next turn to view this one.";
+                        }
+                    } else {
+                        resultStr = @"Error: downloaded bytes are not a decodable image (could be an HTML error page, WebP unsupported on iOS 5/6, or corrupted). Try another image URL.";
+                    }
+                } else {
+                    resultStr = failReason ?: @"Error: could not load image data";
                 }
                 @synchronized(toolResults) {
-                    // v261103-46: 图片用 image_url 数组格式（OpenAI vision API）
-                    // 原来返回字符串 "data:image/jpeg;base64,xxx"，AI 不知道是图片，
-                    // 当文本处理 → "无法解码渲染像素内容"。
-                    // 改成 content 数组含 image_url 类型，支持 vision 的模型能直接看到图片。
-                    if ([resultStr hasPrefix:@"data:image"]) {
-                        [toolResults addObject:@{
-                            @"role": @"tool", @"tool_call_id": callId ?: @"",
-                            @"content": @[@{@"type": @"image_url", @"image_url": @{@"url": resultStr}}]
-                        }];
-                    } else {
-                        [toolResults addObject:@{
-                            @"role": @"tool", @"tool_call_id": callId ?: @"",
-                            @"content": resultStr
-                        }];
-                    }
+                    [toolResults addObject:@{
+                        @"role": @"tool",
+                        @"tool_call_id": callId ?: @"",
+                        @"content": resultStr
+                    }];
                 }
                 continue;
             }
@@ -1996,27 +2651,69 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                                                           apiKey:providerKey
                                                             error:&err];
                 if (dataURL.length > 0) {
-                    // Fire delegate to append image to assistant message.
-                    // v261202-4: 代次校验 —— 工具执行期间点停止/切会话后，
-                    // _streamGeneration 已递增（see :946/:973），旧回调必须丢弃，
-                    // 否则结果追加到错误会话的最后一条助手消息（串台）。
-                    // 与 :2222 的工具重启流校验保持同一模式。
+                    // v261223-1: persist to Documents/genimg/<uuid>.<ext> right
+                    // here on background thread (no base64 in Message.images).
+                    NSString *fileName = nil;
+                    NSData *imgData = AIDecodeDataURLString(dataURL);
+                    if (imgData.length > 0) {
+                        NSString *ext = @"png";
+                        AIMimeAndExtForImageData(imgData, NULL, &ext);
+                        NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+                        NSString *docDir = dirs.count > 0 ? [dirs objectAtIndex:0] : nil;
+                        NSString *genDir = [docDir stringByAppendingPathComponent:@"genimg"];
+                        [[NSFileManager defaultManager] createDirectoryAtPath:genDir
+                                                    withIntermediateDirectories:YES
+                                                                     attributes:nil
+                                                                          error:nil];
+                        CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
+                        CFStringRef uuidStr = uuid ? CFUUIDCreateString(kCFAllocatorDefault, uuid) : NULL;
+                        NSString *baseName = uuidStr ? [NSString stringWithFormat:@"%@.%@", (NSString *)uuidStr, ext]
+                                                    : [NSString stringWithFormat:@"gen_%llu.%@", (unsigned long long)[[NSDate date] timeIntervalSince1970], ext];
+                        if (uuidStr) CFRelease(uuidStr);
+                        if (uuid) CFRelease(uuid);
+                        NSString *fullPath = [genDir stringByAppendingPathComponent:baseName];
+                        if ([imgData writeToFile:fullPath atomically:YES]) {
+                            fileName = baseName;
+                        }
+                    }
+                    NSString *vDataURL = imgData ? AIVisionJPEGDataURLForImageData(imgData) : nil;
+                    if (vDataURL) {
+                        @synchronized(visionImages) {
+                            if ([visionImages count] < 4) [visionImages addObject:vDataURL];
+                        }
+                    }
+                    NSString *promptCopy = [prompt copy];
+                    NSString *fileNameCopy = [fileName copy];
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (capturedGeneration != _streamGeneration) {
                             [[Logger sharedLogger] info:@"NET ⊘ generate_image 结果丢弃（停止/切会话后过期）"];
+                            [promptCopy release];
+                            [fileNameCopy release];
                             return;
                         }
-                        if ([self->_delegate respondsToSelector:@selector(networkService:didGenerateImageForConversationID:imageDataURL:)]) {
+                        if (fileNameCopy.length > 0 &&
+                            [self->_delegate respondsToSelector:@selector(networkService:didGenerateImageForConversationID:imageDataURL:fileName:)]) {
+                            [self->_delegate networkService:self
+                       didGenerateImageForConversationID:self->_conversationID
+                                            imageDataURL:dataURL
+                                                fileName:fileNameCopy];
+                        } else if ([self->_delegate respondsToSelector:@selector(networkService:didGenerateImageForConversationID:imageDataURL:)]) {
                             [self->_delegate networkService:self
                       didGenerateImageForConversationID:self->_conversationID
                                           imageDataURL:dataURL];
                         }
+                        [promptCopy release];
+                        [fileNameCopy release];
                     });
+                    NSString *genResultText = fileName
+                        ? [NSString stringWithFormat:@"Image generated and saved to local storage (file %@) and displayed in the chat.%@",
+                            fileName, vDataURL ? @" A copy is attached right after these tool results so you can view it now with your vision capability." : @""]
+                        : @"Image generated and displayed in the chat, but local file write failed.";
                     @synchronized(toolResults) {
                         [toolResults addObject:@{
                             @"role": @"tool",
                             @"tool_call_id": callId ?: @"",
-                            @"content": @"Image generated successfully and displayed in the chat above."
+                            @"content": genResultText
                         }];
                     }
                 } else {
@@ -2100,9 +2797,18 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                     continue;
                 }
                 NSError *err = nil;
-                NSString *resultText = [self _autonomousFetchURLWithURL:urlStr
-                                                                    error:&err];
-                if (err || resultText.length == 0) {
+                NSString *resultText = nil;
+                if (self.autonomousURLRead) {
+                    resultText = [self _autonomousFetchURLWithURL:urlStr error:&err];
+                }
+                if (resultText.length == 0) {
+                    // v261223-1: local HTTP fetch via mbedTLS (works on iOS 5/6
+                    // TLS, no native API needed) — returns title, text AND
+                    // page image URLs for get_image.
+                    err = nil;
+                    resultText = AILocalFetchURLText(urlStr, &err);
+                }
+                if (resultText.length == 0) {
                     @synchronized(toolResults) {
                         [toolResults addObject:@{
                             @"role": @"tool",
@@ -2171,11 +2877,25 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                 [contentStr appendFormat:@"Search results for \"%@\" (%d):\n", query, (int)[searchResults count]];
                 NSInteger i = 1;
                 for (NSDictionary *r in searchResults) {
+                    if (![r isKindOfClass:[NSDictionary class]]) continue;
                     [contentStr appendFormat:@"%d. %@\n   URL: %@\n   %@\n\n",
                         (int)i++,
-                        [r objectForKey:@"title"],
-                        [r objectForKey:@"url"],
-                        [r objectForKey:@"content"]];
+                        [r objectForKey:@"title"] ?: @"",
+                        [r objectForKey:@"url"] ?: @"",
+                        [r objectForKey:@"content"] ?: @""];
+                }
+                // v261223-1: Tavily include_images URLs — model can view them
+                // with get_image(url:...).
+                NSArray *tavImgs = svc.lastTavilyImageURLs;
+                if ([tavImgs isKindOfClass:[NSArray class]] && tavImgs.count > 0) {
+                    [contentStr appendString:@"Related image URLs (call get_image with url to view an image):\n"];
+                    NSUInteger shown = MIN((NSUInteger)8, [tavImgs count]);
+                    for (NSUInteger ti = 0; ti < shown; ti++) {
+                        id u = [tavImgs objectAtIndex:ti];
+                        if ([u isKindOfClass:[NSString class]]) {
+                            [contentStr appendFormat:@"%lu. %@\n", (unsigned long)(ti + 1), u];
+                        }
+                    }
                 }
                 @synchronized(toolResults) {
                     [toolResults addObject:@{
@@ -2198,15 +2918,35 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             NSMutableDictionary *tr = [NSMutableDictionary dictionaryWithDictionary:[toolResults objectAtIndex:ti]];
             if (ti == trCount - 1) {
                 // Last tool result — append the nudge to its content.
-                NSString *origContent = [tr objectForKey:@"content"] ?: @"";
+                id rawC = [tr objectForKey:@"content"];
+                NSString *origContent = [rawC isKindOfClass:[NSString class]] ? rawC : @"";
                 NSString *nudged = [NSString stringWithFormat:
-                    @"%@\n\n---\nPlease now provide your final answer to the user based on the above tool results.",
+                    @"%@\n\n---\nPlease now provide your final answer to the user based on the above tool results (and any attached images).",
                     origContent];
                 [tr setObject:nudged forKey:@"content"];
             }
             [newMessages addObject:tr];
         }
-        self.baseMessages = newMessages;
+
+        // v261223-1: attach images collected by get_image / generate_image in a
+        // follow-up user multimodal message (standard OpenAI image_url shape;
+        // _buildAnthropicRequestBody converts image_url → base64 image block).
+        if ([visionImages count] > 0) {
+            NSMutableArray *parts = [NSMutableArray array];
+            [parts addObject:@{@"type": @"text", @"text":
+                @"[Images attached from the tool results above — view them directly with your vision capability.]"}];
+            for (NSString *vdu in visionImages) {
+                if ([vdu isKindOfClass:[NSString class]] && vdu.length > 0) {
+                    [parts addObject:@{@"type": @"image_url", @"image_url": @{@"url": vdu}}];
+                }
+            }
+            if (parts.count > 1) {
+                [newMessages addObject:@{@"role": @"user", @"content": parts}];
+            }
+        }
+        // NOTE: self.baseMessages is updated on the MAIN thread inside the
+        // relaunch block AFTER generation check — prevents stale tool output
+        // from polluting baseMessages when the user pressed Stop / switched chat.
 
         // v261103-1: REMOVED inline result summary ("[结果] %@\n\n").
         // 原逻辑: 当 showSearchResults toggle ON 时, 把 tool result content
@@ -2259,6 +2999,10 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                     m = @"\n:::tool\n已获取时间\n:::\n";
                 } else if ([fnName isEqualToString:@"get_device_info"]) {
                     m = @"\n:::tool\n已获取设备简单信息\n:::\n";
+                } else if ([fnName isEqualToString:@"get_location"]) {
+                    m = @"\n:::tool\n已获取位置\n:::\n";
+                } else if ([fnName isEqualToString:@"get_image"]) {
+                    m = @"\n:::tool\n已查看图片\n:::\n";
                 } else if ([fnName isEqualToString:@"generate_image"]) {
                     m = @"\n:::tool\n已生成图片\n:::\n";
                 } else {
@@ -2276,6 +3020,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                 [[Logger sharedLogger] info:@"NET ⊘ tool-call relaunch 被取消（流代次已变）"];
                 return;
             }
+            self.baseMessages = newMessages;
             // v261103-1: append per-tool "done" markers (gray :::tool box)
             // — the ONLY visible artifact of the tool call. Tool result
             // content (JSON or text) is fed back to the model in the
@@ -2311,6 +3056,8 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     [providerKey release];
     [providerName release];
     [providerBaseURL release];
+    [genPathsSnap release];
+    [userImgsSnap release];
 }
 
 // Expose the accumulated thinking text.
@@ -2575,6 +3322,9 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     [_model release];
     [_baseMessages release];
     [_tavilyKey release];
+    [_lastTavilyImageURLs release];
+    [_contextGeneratedImagePaths release];
+    [_contextRecentUserImages release];
     // v261102-1: autonomous-URL copy properties.
     [_autonomousSearchURL release];
     [_autonomousSearchKey release];
@@ -2590,12 +3340,60 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 //   data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"…"}}
 //   data: {"type":"message_stop"}
 //   data: {"type":"error","error":{"message":"…"}}
-// (content_block_start / message_start / ping are informational — skipped.)
-// Tool-use blocks (input_json_delta) are unsupported in this beta.
+//   content_block_start (tool_use) / input_json_delta / content_block_stop
+//   are handled below for Anthropic tool use.
+- (NSMutableDictionary *)_anthropicAccumulatorAtIndex:(NSInteger)idx create:(BOOL)create
+{
+    for (NSMutableDictionary *d in _toolCallAccumulators) {
+        if ([d isKindOfClass:[NSMutableDictionary class]] &&
+            [[d objectForKey:@"__index"] integerValue] == idx) {
+            return d;
+        }
+    }
+    if (!create) return nil;
+    NSMutableDictionary *acc = [NSMutableDictionary dictionary];
+    [acc setObject:[NSNumber numberWithInteger:idx] forKey:@"__index"];
+    [acc setObject:[NSMutableString string] forKey:@"arguments"];
+    [_toolCallAccumulators addObject:acc];
+    return acc;
+}
+
 - (void)_processAnthropicEventObject:(NSDictionary *)obj
 {
     NSString *evtType = [obj objectForKey:@"type"];
     if (![evtType isKindOfClass:[NSString class]]) return;
+
+    if ([evtType isEqualToString:@"content_block_start"]) {
+        NSDictionary *block = [obj objectForKey:@"content_block"];
+        if (![block isKindOfClass:[NSDictionary class]]) return;
+        if ([[block objectForKey:@"type"] isEqualToString:@"tool_use"]) {
+            NSInteger idx = [[obj objectForKey:@"index"] integerValue];
+            NSMutableDictionary *acc = [self _anthropicAccumulatorAtIndex:idx create:YES];
+            id bid = [block objectForKey:@"id"];
+            id bname = [block objectForKey:@"name"];
+            if ([bid isKindOfClass:[NSString class]]) [acc setObject:bid forKey:@"id"];
+            if ([bname isKindOfClass:[NSString class]]) [acc setObject:bname forKey:@"name"];
+            [acc setObject:[NSMutableString string] forKey:@"arguments"];
+            if ([_delegate respondsToSelector:@selector(networkService:didReceiveToolCallForConversationID:toolName:)]) {
+                [_delegate networkService:self
+       didReceiveToolCallForConversationID:_conversationID
+                                toolName:[bname isKindOfClass:[NSString class]] ? bname : @"tool"];
+            }
+        }
+        return;
+    }
+
+    if ([evtType isEqualToString:@"content_block_stop"]) {
+        NSInteger idx = [[obj objectForKey:@"index"] integerValue];
+        NSMutableDictionary *acc = [self _anthropicAccumulatorAtIndex:idx create:NO];
+        if (acc && [acc objectForKey:@"name"]) {
+            id args = [acc objectForKey:@"arguments"];
+            if (![args isKindOfClass:[NSString class]] || [(NSString *)args length] == 0) {
+                [acc setObject:@"{}" forKey:@"arguments"];
+            }
+        }
+        return;
+    }
 
     if ([evtType isEqualToString:@"content_block_delta"]) {
         NSDictionary *delta = [obj objectForKey:@"delta"];
@@ -2635,6 +3433,18 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                     }
                 }
             }
+        } else if ([deltaType isEqualToString:@"input_json_delta"]) {
+            NSInteger idx = [[obj objectForKey:@"index"] integerValue];
+            NSString *partial = [delta objectForKey:@"partial_json"];
+            if ([partial isKindOfClass:[NSString class]] && partial.length > 0) {
+                NSMutableDictionary *acc = [self _anthropicAccumulatorAtIndex:idx create:YES];
+                id cur = [acc objectForKey:@"arguments"];
+                if (![cur isKindOfClass:[NSMutableString class]]) {
+                    cur = [NSMutableString string];
+                    [acc setObject:cur forKey:@"arguments"];
+                }
+                [(NSMutableString *)cur appendString:partial];
+            }
         }
         return;
     }
@@ -2673,10 +3483,46 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 // user saw "⚠️ 服务器返回了空回复". Parse the two plain-JSON shapes here:
 //   OpenAI:    {choices:[{message:{content, reasoning_content}}]}
 //   Anthropic: {content:[{type:"text"|"thinking", text|thinking}]}
-- (void)_tryParseNonStreamJSONBody
+// v261223-1: Parse OpenAI message.tool_calls / function_call and Anthropic
+// tool_use blocks from a non-streaming JSON body into _toolCallAccumulators
+// (same NSMutableDictionary shape the SSE parser builds).
+- (void)_appendNonStreamToolCallWithID:(NSString *)callID
+                                  name:(NSString *)name
+                             arguments:(NSString *)argsString
+                                 index:(NSInteger)index
 {
-    if ([_rawBuffer length] == 0) return;
-    NSString *bodyText = [[[NSString alloc] initWithData:_rawBuffer
+    if (![name isKindOfClass:[NSString class]] || name.length == 0) return;
+    if (![callID isKindOfClass:[NSString class]] || callID.length == 0) {
+        callID = [NSString stringWithFormat:@"call_%ld_%lu", (long)index, (unsigned long)[_toolCallAccumulators count]];
+    }
+    if (![argsString isKindOfClass:[NSString class]] || argsString.length == 0) {
+        argsString = @"{}";
+    }
+    NSInteger idx = index;
+    for (NSMutableDictionary *d in _toolCallAccumulators) {
+        if ([[d objectForKey:@"__index"] integerValue] == idx) {
+            // Already exists (shouldn't happen in non-stream) — append to unique index
+            idx++;
+            break;
+        }
+    }
+    NSMutableDictionary *acc = [NSMutableDictionary dictionary];
+    [acc setObject:[NSNumber numberWithInteger:idx] forKey:@"__index"];
+    [acc setObject:callID forKey:@"id"];
+    [acc setObject:name forKey:@"name"];
+    [acc setObject:[NSMutableString stringWithString:argsString] forKey:@"arguments"];
+    [_toolCallAccumulators addObject:acc];
+    if ([_delegate respondsToSelector:@selector(networkService:didReceiveToolCallForConversationID:toolName:)]) {
+        [_delegate networkService:self
+ didReceiveToolCallForConversationID:_conversationID
+                          toolName:name];
+    }
+}
+
+- (void)_tryParseNonStreamJSONBody:(NSData *)rawData
+{
+    if ([rawData length] == 0) return;
+    NSString *bodyText = [[[NSString alloc] initWithData:rawData
                                                 encoding:NSUTF8StringEncoding] autorelease];
     if (bodyText.length == 0) return;
     NSUInteger brace = [bodyText rangeOfString:@"{"].location;
@@ -2694,9 +3540,16 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         if ([c0 isKindOfClass:[NSDictionary class]]) {
             NSDictionary *message = [c0 objectForKey:@"message"];
             if ([message isKindOfClass:[NSDictionary class]]) {
-                NSString *content = [message objectForKey:@"content"];
-                if ([content isKindOfClass:[NSString class]] && content.length > 0) {
-                    [_accumulated appendString:content];
+                id rawContent = [message objectForKey:@"content"];
+                if ([rawContent isKindOfClass:[NSString class]] && [(NSString *)rawContent length] > 0) {
+                    [_accumulated appendString:rawContent];
+                } else if ([rawContent isKindOfClass:[NSArray class]]) {
+                    for (id part in (NSArray *)rawContent) {
+                        if ([part isKindOfClass:[NSDictionary class]]) {
+                            id t = [(NSDictionary *)part objectForKey:@"text"];
+                            if ([t isKindOfClass:[NSString class]]) [_accumulated appendString:t];
+                        }
+                    }
                 }
                 // v261122-1: 深度思考总闸
                 NSString *reasoning = _requestThinkingAllowed ? [message objectForKey:@"reasoning_content"] : nil;
@@ -2705,6 +3558,29 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                 }
                 if ([reasoning isKindOfClass:[NSString class]] && reasoning.length > 0) {
                     [_thinkingAccumulated appendString:reasoning];
+                }
+                NSArray *tcs = [message objectForKey:@"tool_calls"];
+                if ([tcs isKindOfClass:[NSArray class]]) {
+                    for (NSUInteger i = 0; i < [tcs count]; i++) {
+                        id tcObj = [tcs objectAtIndex:i];
+                        if (![tcObj isKindOfClass:[NSDictionary class]]) continue;
+                        NSDictionary *tc = (NSDictionary *)tcObj;
+                        NSDictionary *fn = [tc objectForKey:@"function"];
+                        NSString *callID = [tc objectForKey:@"id"];
+                        if ([fn isKindOfClass:[NSDictionary class]]) {
+                            [self _appendNonStreamToolCallWithID:callID
+                                                            name:[fn objectForKey:@"name"]
+                                                       arguments:[fn objectForKey:@"arguments"]
+                                                           index:(NSInteger)i];
+                        }
+                    }
+                }
+                NSDictionary *legacyFC = [message objectForKey:@"function_call"];
+                if ([legacyFC isKindOfClass:[NSDictionary class]]) {
+                    [self _appendNonStreamToolCallWithID:nil
+                                                    name:[legacyFC objectForKey:@"name"]
+                                               arguments:[legacyFC objectForKey:@"arguments"]
+                                                   index:0];
                 }
                 [[Logger sharedLogger] info:@"NET ✓ non-stream JSON parsed (openai shape)"];
             }
@@ -2715,17 +3591,29 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     // Anthropic non-stream shape.
     NSArray *contentArr = [obj objectForKey:@"content"];
     if ([contentArr isKindOfClass:[NSArray class]] && [contentArr count] > 0) {
-        for (NSDictionary *block in contentArr) {
-            if (![block isKindOfClass:[NSDictionary class]]) continue;
+        NSInteger toolIdx = 0;
+        for (id blockObj in contentArr) {
+            if (![blockObj isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *block = (NSDictionary *)blockObj;
             NSString *type = [block objectForKey:@"type"];
             if ([type isEqualToString:@"text"]) {
                 NSString *t = [block objectForKey:@"text"];
                 if ([t isKindOfClass:[NSString class]]) [_accumulated appendString:t];
             } else if ([type isEqualToString:@"thinking"]) {
-                // v261122-1: 深度思考总闸
                 if (!_requestThinkingAllowed) continue;
                 NSString *t = [block objectForKey:@"thinking"];
                 if ([t isKindOfClass:[NSString class]]) [_thinkingAccumulated appendString:t];
+            } else if ([type isEqualToString:@"tool_use"]) {
+                id input = [block objectForKey:@"input"];
+                NSString *argsStr = nil;
+                if (input && input != [NSNull null]) {
+                    NSData *inData = [NSJSONSerialization dataWithJSONObject:input options:0 error:NULL];
+                    if (inData) argsStr = [[[NSString alloc] initWithData:inData encoding:NSUTF8StringEncoding] autorelease];
+                }
+                [self _appendNonStreamToolCallWithID:[block objectForKey:@"id"]
+                                                name:[block objectForKey:@"name"]
+                                           arguments:argsStr ?: @"{}"
+                                               index:toolIdx++];
             }
         }
         [[Logger sharedLogger] info:@"NET ✓ non-stream JSON parsed (anthropic shape)"];
@@ -2782,6 +3670,63 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                                   userInfo:@{NSLocalizedDescriptionKey: msg}];
     }
     return YES;
+}
+
+// v261223-1: mbedTLS synchronous helper — pure current-thread socket/TLS,
+// no main-runloop dependency (avoids iOS 6 -1012 / -1200 and runloop hangs).
+- (NSData *)_mbedSyncURLString:(NSString *)urlStr
+                         method:(NSString *)method
+                        headers:(NSDictionary *)headers
+                           body:(NSData *)body
+                        timeout:(NSTimeInterval)timeout
+                       maxBytes:(NSUInteger)maxBytes
+                 responseHeaders:(NSDictionary **)hdrsOut
+                         status:(NSInteger *)statusOut
+                          error:(NSError **)error
+{
+    NSString *clean = [urlStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    clean = [clean stringByReplacingOccurrencesOfString:@" " withString:@"%20"];
+    NSURL *u = [NSURL URLWithString:clean];
+    if (!u) {
+        if (error) *error = [NSError errorWithDomain:@"iOS6AIChat" code:400 userInfo:@{NSLocalizedDescriptionKey:@"无效 URL"}];
+        return nil;
+    }
+    NSInteger st = 0;
+    NSError *netErr = nil;
+    NSData *data = [MbedTLSHTTPClient syncDataWithURL:u
+                                               method:method ?: @"GET"
+                                              headers:headers
+                                                 body:body
+                                              timeout:timeout
+                                             maxBytes:maxBytes
+                                      responseHeaders:hdrsOut
+                                           statusCode:&st
+                                                error:&netErr];
+    if (statusOut) *statusOut = st;
+    if (netErr) {
+        if (error) *error = netErr;
+        return nil;
+    }
+    if (st < 200 || st >= 300) {
+        if (error) *error = [self _httpErrorForStatus:st bodyData:data];
+        return data;
+    }
+    return data;
+}
+
+- (NSError *)_httpErrorForStatus:(NSInteger)code bodyData:(NSData *)data
+{
+    NSString *bodyText = data ? [[[NSString alloc] initWithData:data
+                                                       encoding:NSUTF8StringEncoding] autorelease] : nil;
+    NSString *detail = [self _extractErrorMessageFromBody:bodyText];
+    if (detail.length == 0 && bodyText.length > 0) {
+        detail = ([bodyText length] > 160) ? [bodyText substringToIndex:160] : bodyText;
+    }
+    NSString *msg = [NSString stringWithFormat:@"HTTP %d: %@",
+                     (int)code, detail.length > 0 ? detail : @"请求失败"];
+    return [NSError errorWithDomain:@"iOS6AIChat"
+                                 code:code
+                             userInfo:@{NSLocalizedDescriptionKey: msg}];
 }
 
 #pragma mark - Provider → image API base URL (v261025-8)
@@ -2868,7 +3813,8 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     NSDictionary *body = @{
         @"api_key":     apiKey ?: @"",
         @"query":       query,
-        @"max_results": @(maxResults)
+        @"max_results": @(maxResults),
+        @"include_images": @YES
     };
     NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
     if (!bodyData) return nil;
@@ -2879,39 +3825,25 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         (long)maxResults]];
 
     NSDate *t0 = [NSDate date];
-    NSURLResponse *resp = nil;
+    NSDictionary *hdrs = @{@"Content-Type": @"application/json", @"Accept": @"application/json"};
+    NSInteger st = 0;
     NSError *netErr = nil;
-    NSData *data = nil;
-    // v261103-2: direct connection to api.tavily.com — no retry loop,
-    // no http fallback. The old transit-based retry was removed along
-    // with the transitWebSearch toggle.
-    NSURL *url = [NSURL URLWithString:endpoint];
-    if (url) {
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
-                                                              cachePolicy:NSURLRequestReloadIgnoringCacheData
-                                                          timeoutInterval:30.0];
-        [req setHTTPMethod:@"POST"];
-        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        [req setHTTPBody:bodyData];
-        data = [NetworkService _syncSendRequest:req response:&resp error:&netErr];
-    }
+    NSData *data = [self _mbedSyncURLString:endpoint
+                                     method:@"POST"
+                                    headers:hdrs
+                                       body:bodyData
+                                    timeout:35.0
+                                   maxBytes:10 * 1024 * 1024
+                                     responseHeaders:nil
+                                     status:&st
+                                      error:&netErr];
     NSTimeInterval dur = -[t0 timeIntervalSinceNow];
-    if (netErr) {
-        [[Logger sharedLogger] error:[NSString stringWithFormat:
-            @"SEARCH ✗ %.1fs net code=%ld — %@", dur, (long)netErr.code,
-            netErr.localizedDescription ?: @"(no desc)"]];
-        if (error) *error = netErr;
-        return nil;
-    }
-    // Surface HTTP errors (404 wrong transit route, 401 bad key, 5xx…).
-    if ([self _checkHTTPError:resp data:data error:error]) {
-        [[Logger sharedLogger] error:[NSString stringWithFormat:
-            @"SEARCH ✗ %.1fs HTTP error — see bubble for detail", dur]];
-        return nil;
-    }
-    if (!data || data.length == 0) {
-        [[Logger sharedLogger] error:[NSString stringWithFormat:
-            @"SEARCH ✗ %.1fs — zero-byte response", dur]];
+    if (netErr || st < 200 || st >= 300 || !data || data.length == 0) {
+        NSError *outErr = netErr;
+        if (!outErr && st != 0 && (st < 200 || st >= 300)) outErr = [self _httpErrorForStatus:st bodyData:data];
+        if (!outErr) outErr = [NSError errorWithDomain:@"iOS6AIChat" code:500 userInfo:@{NSLocalizedDescriptionKey:@"搜索返回空响应"}];
+        [[Logger sharedLogger] error:[NSString stringWithFormat:@"SEARCH ✗ %.1fs — %@", dur, outErr.localizedDescription ?: @"error"]];
+        if (error) *error = outErr;
         return nil;
     }
 
@@ -2934,13 +3866,29 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:[results count]];
     for (NSDictionary *r in results) {
         if (![r isKindOfClass:[NSDictionary class]]) continue;
+        id c = [r objectForKey:@"content"];
         NSDictionary *clean = @{
             @"title":   [r objectForKey:@"title"] ?: @"",
             @"url":     [r objectForKey:@"url"] ?: @"",
-            @"content": [r objectForKey:@"content"] ?: @""
+            @"content": [c isKindOfClass:[NSString class]] ? c : @""
         };
         [out addObject:clean];
     }
+    // v261223-1: capture include_images URLs for get_image.
+    id rawImages = [json objectForKey:@"images"];
+    NSMutableArray *imgList = [NSMutableArray array];
+    if ([rawImages isKindOfClass:[NSArray class]]) {
+        for (id im in (NSArray *)rawImages) {
+            NSString *u = nil;
+            if ([im isKindOfClass:[NSString class]]) u = im;
+            else if ([im isKindOfClass:[NSDictionary class]]) {
+                id u2 = [(NSDictionary *)im objectForKey:@"url"];
+                if ([u2 isKindOfClass:[NSString class]]) u = u2;
+            }
+            if (u.length > 0 && ![imgList containsObject:u]) [imgList addObject:u];
+        }
+    }
+    self.lastTavilyImageURLs = imgList.count > 0 ? imgList : nil;
     return out;
 }
 
@@ -2977,38 +3925,26 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         @"MODELS → GET %@", endpoint]];
     NSDate *t0 = [NSDate date];
 
-    NSURLResponse *resp = nil;
+    NSInteger st = 0;
     NSError *netErr = nil;
-    NSData *data = nil;
-    // v261103-2: single direct request — no retry loop.
-    NSURL *url = [NSURL URLWithString:endpoint];
-    if (url) {
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
-                                                              cachePolicy:NSURLRequestReloadIgnoringCacheData
-                                                          timeoutInterval:15.0];
-        [req setHTTPMethod:@"GET"];
-        if (apiKey.length > 0) {
-            [req setValue:[NSString stringWithFormat:@"Bearer %@", apiKey]
-            forHTTPHeaderField:@"Authorization"];
-        }
-        data = [NetworkService _syncSendRequest:req response:&resp error:&netErr];
-    }
+    NSMutableDictionary *mhdr = [NSMutableDictionary dictionaryWithDictionary:@{@"Accept": @"application/json"}];
+    if (apiKey.length > 0) [mhdr setObject:[NSString stringWithFormat:@"Bearer %@", apiKey] forKey:@"Authorization"];
+    NSData *data = [self _mbedSyncURLString:endpoint
+                                     method:@"GET"
+                                    headers:mhdr
+                                       body:nil
+                                    timeout:20.0
+                                   maxBytes:8 * 1024 * 1024
+                                     responseHeaders:nil
+                                     status:&st
+                                      error:&netErr];
     NSTimeInterval dur = -[t0 timeIntervalSinceNow];
-    if (netErr) {
-        [[Logger sharedLogger] error:[NSString stringWithFormat:
-            @"MODELS ✗ %.1fs net code=%ld — %@", dur, (long)netErr.code,
-            netErr.localizedDescription ?: @"(no desc)"]];
-        if (error) *error = netErr;
-        return nil;
-    }
-    // Surface HTTP errors for /v1/models too.
-    if ([self _checkHTTPError:resp data:data error:error]) {
-        [[Logger sharedLogger] error:[NSString stringWithFormat:
-            @"MODELS ✗ %.1fs HTTP error", dur]];
-        return nil;
-    }
-    if (!data || data.length == 0) {
-        [[Logger sharedLogger] error:@"MODELS ✗ zero-byte response"];
+    if (netErr || st < 200 || st >= 300 || !data || data.length == 0) {
+        NSError *outErr = netErr;
+        if (!outErr && st != 0 && (st < 200 || st >= 300)) outErr = [self _httpErrorForStatus:st bodyData:data];
+        if (!outErr) outErr = [NSError errorWithDomain:@"iOS6AIChat" code:500 userInfo:@{NSLocalizedDescriptionKey:@"模型列表返回空响应"}];
+        [[Logger sharedLogger] error:[NSString stringWithFormat:@"MODELS ✗ %.1fs — %@", dur, outErr.localizedDescription ?: @"error"]];
+        if (error) *error = outErr;
         return nil;
     }
     id jsonRaw = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
@@ -3063,49 +3999,24 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         @"TRANSIT-MODELS → GET %@", endpoint]];
     NSDate *t0 = [NSDate date];
 
-    NSURLResponse *resp = nil;
+    NSInteger st = 0;
     NSError *netErr = nil;
-    NSData *data = nil;
-    NSString *attemptEndpoint = endpoint;
-    for (NSInteger attempt = 0; attempt < 2; attempt++) {
-        NSURL *url = [NSURL URLWithString:attemptEndpoint];
-        if (!url) { resp = nil; netErr = nil; data = nil; break; }
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
-                                                              cachePolicy:NSURLRequestReloadIgnoringCacheData
-                                                          timeoutInterval:15.0];
-        [req setHTTPMethod:@"GET"];
-        [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-        resp = nil;
-        netErr = nil;
-        data = [NetworkService _syncSendRequest:req response:&resp error:&netErr];
-        if (!netErr) break;
-        if (attempt == 0 &&
-            (netErr.code == -1012 || netErr.code == -1200)) {
-            NSString *httpEndpoint = [NetworkService _httpFallbackForURLString:attemptEndpoint];
-            if (httpEndpoint) {
-                [[Logger sharedLogger] warn:[NSString stringWithFormat:
-                    @"TRANSIT-MODELS ⚠ https 中转 TLS -1012 — 自动改用 http 重试: %@", httpEndpoint]];
-                attemptEndpoint = httpEndpoint;
-                continue;
-            }
-        }
-        break;
-    }
+    NSData *data = [self _mbedSyncURLString:endpoint
+                                     method:@"GET"
+                                    headers:@{@"Accept": @"application/json"}
+                                       body:nil
+                                    timeout:20.0
+                                   maxBytes:4 * 1024 * 1024
+                                     responseHeaders:nil
+                                     status:&st
+                                      error:&netErr];
     NSTimeInterval dur = -[t0 timeIntervalSinceNow];
-    if (netErr) {
-        [[Logger sharedLogger] error:[NSString stringWithFormat:
-            @"TRANSIT-MODELS ✗ %.1fs net code=%ld — %@", dur, (long)netErr.code,
-            netErr.localizedDescription ?: @"(no desc)"]];
-        if (error) *error = netErr;
-        return nil;
-    }
-    if ([self _checkHTTPError:resp data:data error:error]) {
-        [[Logger sharedLogger] error:[NSString stringWithFormat:
-            @"TRANSIT-MODELS ✗ %.1fs HTTP error", dur]];
-        return nil;
-    }
-    if (!data || data.length == 0) {
-        [[Logger sharedLogger] error:@"TRANSIT-MODELS ✗ zero-byte response"];
+    if (netErr || st < 200 || st >= 300 || !data || data.length == 0) {
+        NSError *outErr = netErr;
+        if (!outErr && st != 0 && (st < 200 || st >= 300)) outErr = [self _httpErrorForStatus:st bodyData:data];
+        if (!outErr) outErr = [NSError errorWithDomain:@"iOS6AIChat" code:500 userInfo:@{NSLocalizedDescriptionKey:@"中转模型列表返回空响应"}];
+        [[Logger sharedLogger] error:[NSString stringWithFormat:@"TRANSIT-MODELS ✗ %.1fs — %@", dur, outErr.localizedDescription ?: @"error"]];
+        if (error) *error = outErr;
         return nil;
     }
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
@@ -3241,59 +4152,69 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
     if (!bodyData) return nil;
 
-    NSURLResponse *resp = nil;
-    NSError *netErr = nil;
-    NSData *data = nil;
-    // v261103-2: single direct request — no retry loop, no http fallback.
-    // The old transit TLS retry was removed along with the transit server.
-    NSURL *url = [NSURL URLWithString:endpoint];
-    if (url) {
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
-                                                              cachePolicy:NSURLRequestReloadIgnoringCacheData
-                                                          timeoutInterval:120.0];  // image gen can be slow
-        [req setHTTPMethod:@"POST"];
-        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        // v261103-3: no X-Target-URL — direct connection, no proxy.
-        if (apiKey.length > 0) {
-            [req setValue:[NSString stringWithFormat:@"Bearer %@", apiKey]
-            forHTTPHeaderField:@"Authorization"];
-        }
-        [req setHTTPBody:bodyData];
-        data = [NetworkService _syncSendRequest:req response:&resp error:&netErr];
+    NSMutableDictionary *mhdr = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"Content-Type": @"application/json",
+        @"Accept": @"application/json"
+    }];
+    if (apiKey.length > 0) {
+        [mhdr setObject:[NSString stringWithFormat:@"Bearer %@", apiKey] forKey:@"Authorization"];
     }
+    NSInteger st = 0;
+    NSError *netErr = nil;
+    NSData *data = [self _mbedSyncURLString:endpoint
+                                     method:@"POST"
+                                    headers:mhdr
+                                       body:bodyData
+                                    timeout:120.0
+                                   maxBytes:60 * 1024 * 1024
+                                     responseHeaders:nil
+                                     status:&st
+                                      error:&netErr];
     if (netErr) {
         if (error) *error = netErr;
         return nil;
     }
-    // Surface HTTP errors from image generation.
-    if ([self _checkHTTPError:resp data:data error:error]) {
+    if (st < 200 || st >= 300) {
+        if (error) *error = [self _httpErrorForStatus:st bodyData:data];
         return nil;
     }
-    if (!data || data.length == 0) return nil;
+    if (!data || data.length == 0) {
+        if (error) *error = [NSError errorWithDomain:@"iOS6AIChat" code:500 userInfo:@{NSLocalizedDescriptionKey:@"生图接口返回空响应"}];
+        return nil;
+    }
 
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    if (![json isKindOfClass:[NSDictionary class]]) {
+        if (error) *error = [NSError errorWithDomain:@"iOS6AIChat" code:500 userInfo:@{NSLocalizedDescriptionKey:@"生图响应不是有效 JSON"}];
+        return nil;
+    }
     NSArray *dataArr = [json objectForKey:@"data"];
     if (![dataArr isKindOfClass:[NSArray class]] || [dataArr count] == 0) {
-        // Check for error response.
         NSDictionary *errDict = [json objectForKey:@"error"];
+        NSString *errMsg = nil;
         if ([errDict isKindOfClass:[NSDictionary class]]) {
-            NSString *errMsg = [errDict objectForKey:@"message"] ?: @"unknown";
-            if (error) {
-                *error = [NSError errorWithDomain:@"iOS6AIChat"
-                                              code:500
-                                          userInfo:@{NSLocalizedDescriptionKey: errMsg}];
-            }
+            id m = [errDict objectForKey:@"message"];
+            if ([m isKindOfClass:[NSString class]]) errMsg = m;
+        } else if ([errDict isKindOfClass:[NSString class]]) {
+            errMsg = (NSString *)errDict;
+        }
+        if (error) {
+            *error = [NSError errorWithDomain:@"iOS6AIChat" code:500
+                                    userInfo:@{NSLocalizedDescriptionKey: errMsg ?: @"生图响应缺少 data 数据"}];
         }
         return nil;
     }
     NSDictionary *firstResult = [dataArr objectAtIndex:0];
+    if (![firstResult isKindOfClass:[NSDictionary class]]) return nil;
     NSString *b64 = [firstResult objectForKey:@"b64_json"];
     if ([b64 isKindOfClass:[NSString class]] && b64.length > 0) {
-        // Got base64 directly.
-        return [NSString stringWithFormat:@"data:image/png;base64,%@", b64];
+        NSData *rawImg = [NSData dataFromBase64String:b64];
+        NSString *mime = @"image/png";
+        if (rawImg.length > 0) AIMimeAndExtForImageData(rawImg, &mime, NULL);
+        return [NSString stringWithFormat:@"data:%@;base64,%@", mime, b64];
     }
-    // Otherwise, fetch the URL via transit.
+    // URL result: try direct download via mbedTLS first (works on iOS 5/6 TLS
+    // and avoids relying on the public transit server).
     NSString *imgURL = [firstResult objectForKey:@"url"];
     if (![imgURL isKindOfClass:[NSString class]] || imgURL.length == 0) {
         if (error) {
@@ -3302,6 +4223,25 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                                       userInfo:@{NSLocalizedDescriptionKey: @"Image gen response missing both b64_json and url"}];
         }
         return nil;
+    }
+    NSInteger imgStatus = 0;
+    NSError *directErr = nil;
+    NSData *directData = [self _mbedSyncURLString:imgURL
+                                           method:@"GET"
+                                          headers:@{@"User-Agent": @"Mozilla/5.0", @"Accept": @"image/*,*/*;q=0.8"}
+                                             body:nil
+                                          timeout:40.0
+                                         maxBytes:40 * 1024 * 1024
+                                           responseHeaders:nil
+                                           status:&imgStatus
+                                            error:&directErr];
+    if (directData.length > 0 && !directErr && imgStatus >= 200 && imgStatus < 300) {
+        NSString *mime = nil;
+        AIMimeAndExtForImageData(directData, &mime, NULL);
+        NSString *b64Direct = [directData base64String];
+        if (b64Direct.length > 0) {
+            return [NSString stringWithFormat:@"data:%@;base64,%@", mime, b64Direct];
+        }
     }
     return [self fetchImageURLViaTransit:imgURL transitURL:transitURL error:error];
 }
@@ -3317,37 +4257,29 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     }
     base = [base stringByTrimmingCharactersInSet:
             [NSCharacterSet characterSetWithCharactersInString:@"/"]];
-    // URL-encode the image URL as a query param.
-    NSString *encodedURL = [imageURL stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    // URL-encode the image URL as a query param (escape ?, &, =, +, # so the
+    // target URL's own query string is not split into separate params).
+    CFStringRef escRef = CFURLCreateStringByAddingPercentEscapes(kCFAllocatorDefault,
+                                                                 (CFStringRef)imageURL,
+                                                                 NULL,
+                                                                 CFSTR("?&=+#"),
+                                                                 kCFStringEncodingUTF8);
+    NSString *encodedURL = escRef ? [(NSString *)escRef autorelease] : imageURL;
+    if (!escRef) encodedURL = [imageURL stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
     NSString *endpoint = [NSString stringWithFormat:@"%@/v1/fetch_image?url=%@", base, encodedURL];
 
-    NSURLResponse *resp = nil;
+    NSInteger st = 0;
     NSError *netErr = nil;
-    NSData *data = nil;
-    // v261025-3: single https→http retry on -1012 (always transit here).
-    NSString *attemptEndpoint = endpoint;
-    for (NSInteger attempt = 0; attempt < 2; attempt++) {
-        NSURL *url = [NSURL URLWithString:attemptEndpoint];
-        if (!url) { resp = nil; netErr = nil; data = nil; break; }
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
-                                                              cachePolicy:NSURLRequestReloadIgnoringCacheData
-                                                          timeoutInterval:60.0];
-        [req setHTTPMethod:@"GET"];
-        resp = nil;
-        netErr = nil;
-        data = [NetworkService _syncSendRequest:req response:&resp error:&netErr];
-        if (!netErr) break;
-        if (attempt == 0 &&
-            (netErr.code == -1012 || netErr.code == -1200)) {
-            NSString *httpEndpoint = [NetworkService _httpFallbackForURLString:attemptEndpoint];
-            if (httpEndpoint) {
-                [[Logger sharedLogger] warn:@"FETCH-IMG ⚠ https 中转 TLS -1012 (iOS6 握手失败) — 自动改用 http 重试"];
-                attemptEndpoint = httpEndpoint;
-                continue;
-            }
-        }
-        break;
-    }
+    NSDictionary *respHdrs = nil;
+    NSData *data = [self _mbedSyncURLString:endpoint
+                                     method:@"GET"
+                                    headers:@{@"Accept": @"image/*,*/*;q=0.8"}
+                                       body:nil
+                                    timeout:40.0
+                                   maxBytes:40 * 1024 * 1024
+                                     responseHeaders:&respHdrs
+                                     status:&st
+                                      error:&netErr];
     if (netErr) {
         if (error) *error = netErr;
         return nil;
@@ -3370,19 +4302,10 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     if (!b64 || b64.length == 0) return nil;
     // v261116-19: 根据 magic bytes 确定 MIME（不再盲目默认 image/png）
     NSString *mimeType = isJPEG ? @"image/jpeg" : (isGIF ? @"image/gif" : @"image/png");
-    NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)resp;
-    if ([httpResp respondsToSelector:@selector(allHeaderFields)]) {
-        NSDictionary *headers = [httpResp allHeaderFields];
-        NSString *ct = [headers objectForKey:@"Content-Type"] ?: [headers objectForKey:@"content-type"];
-        if ([ct isKindOfClass:[NSString class]] && [ct hasPrefix:@"image/"]) {
-            // e.g. "image/jpeg" → use as-is, drop any ;charset suffix.
-            NSRange semi = [ct rangeOfString:@";"];
-            if (semi.location != NSNotFound) {
-                mimeType = [ct substringToIndex:semi.location];
-            } else {
-                mimeType = ct;
-            }
-        }
+    NSString *ct = [respHdrs objectForKey:@"Content-Type"] ?: [respHdrs objectForKey:@"content-type"];
+    if ([ct isKindOfClass:[NSString class]] && [ct hasPrefix:@"image/"]) {
+        NSRange semi = [ct rangeOfString:@";"];
+        mimeType = (semi.location != NSNotFound) ? [ct substringToIndex:semi.location] : ct;
     }
     return [NSString stringWithFormat:@"data:%@;base64,%@", mimeType, b64];
 }
@@ -3511,24 +4434,24 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             userInfo:@{NSLocalizedDescriptionKey: @"自主搜索 URL 无效"}];
         return nil;
     }
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
-                                                          cachePolicy:NSURLRequestReloadIgnoringCacheData
-                                                      timeoutInterval:30.0];
-    [req setHTTPMethod:@"POST"];
-    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    if (apiKey.length > 0) {
-        [req setValue:[NSString stringWithFormat:@"Bearer %@", apiKey]
-        forHTTPHeaderField:@"Authorization"];
-    }
-    [req setHTTPBody:bodyData];
+    NSMutableDictionary *shdr = [NSMutableDictionary dictionaryWithDictionary:@{@"Content-Type": @"application/json"}];
+    if (apiKey.length > 0) [shdr setObject:[NSString stringWithFormat:@"Bearer %@", apiKey] forKey:@"Authorization"];
     [[Logger sharedLogger] info:[NSString stringWithFormat:
         @"AUTO-SEARCH → POST %@ | q=%@…", endpoint,
         ([query length] > 40 ? [NSString stringWithFormat:@"%@…", [query substringToIndex:40]] : query)]];
-    NSURLResponse *resp = nil;
+    NSInteger st = 0;
     NSError *netErr = nil;
-    NSData *data = [NetworkService _syncSendRequest:req response:&resp error:&netErr];
+    NSData *data = [self _mbedSyncURLString:endpoint
+                                     method:@"POST"
+                                    headers:shdr
+                                       body:bodyData
+                                    timeout:30.0
+                                   maxBytes:10 * 1024 * 1024
+                                     responseHeaders:nil
+                                     status:&st
+                                      error:&netErr];
     if (netErr) { if (error) *error = netErr; return nil; }
-    if ([self _checkHTTPError:resp data:data error:error]) return nil;
+    if (st < 200 || st >= 300) { if (error) *error = [self _httpErrorForStatus:st bodyData:data]; return nil; }
     if (!data || data.length == 0) return nil;
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     if (![json isKindOfClass:[NSDictionary class]]) return nil;
@@ -3625,24 +4548,24 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             userInfo:@{NSLocalizedDescriptionKey: @"自主读取 URL 端点无效"}];
         return nil;
     }
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
-                                                          cachePolicy:NSURLRequestReloadIgnoringCacheData
-                                                      timeoutInterval:60.0];
-    [req setHTTPMethod:@"POST"];
-    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    if (apiKey.length > 0) {
-        [req setValue:[NSString stringWithFormat:@"Bearer %@", apiKey]
-        forHTTPHeaderField:@"Authorization"];
-    }
-    [req setHTTPBody:bodyData];
+    NSMutableDictionary *fhdr = [NSMutableDictionary dictionaryWithDictionary:@{@"Content-Type": @"application/json"}];
+    if (apiKey.length > 0) [fhdr setObject:[NSString stringWithFormat:@"Bearer %@", apiKey] forKey:@"Authorization"];
     [[Logger sharedLogger] info:[NSString stringWithFormat:
         @"AUTO-FETCH → POST %@ | url=%@…", endpoint,
         ([urlStr length] > 60 ? [NSString stringWithFormat:@"%@…", [urlStr substringToIndex:60]] : urlStr)]];
-    NSURLResponse *resp = nil;
+    NSInteger st = 0;
     NSError *netErr = nil;
-    NSData *data = [NetworkService _syncSendRequest:req response:&resp error:&netErr];
+    NSData *data = [self _mbedSyncURLString:endpoint
+                                     method:@"POST"
+                                    headers:fhdr
+                                       body:bodyData
+                                    timeout:30.0
+                                   maxBytes:5 * 1024 * 1024
+                                     responseHeaders:nil
+                                     status:&st
+                                      error:&netErr];
     if (netErr) { if (error) *error = netErr; return nil; }
-    if ([self _checkHTTPError:resp data:data error:error]) return nil;
+    if (st < 200 || st >= 300) { if (error) *error = [self _httpErrorForStatus:st bodyData:data]; return nil; }
     if (!data || data.length == 0) return nil;
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     if (![json isKindOfClass:[NSDictionary class]]) {

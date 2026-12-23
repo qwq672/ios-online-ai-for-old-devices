@@ -1649,17 +1649,34 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
                             }
                         }
                     }
-                    // HTTP URL 或解码失败 → 渲染成链接
+                    // v261223-1: HTTP(S) 图片渲染为 [图片: alt] 链接，点击在大图查看器中打开
+                    // （自定义 scheme aichat-img://view?u=<percentEncodedURL>，cell 拦截后
+                    // 弹 ImageViewerViewController 而不是交给 Safari）。
+                    BOOL isWebImg = ([url hasPrefix:@"http://"] || [url hasPrefix:@"https://"]);
+                    NSString *labelText = alt.length > 0
+                        ? [NSString stringWithFormat:@"[图片: %@]", alt]
+                        : @"[图片]";
                     NSMutableAttributedString *linkAttr = [[NSMutableAttributedString alloc]
-                                                            initWithString:alt.length > 0 ? alt : @"图片"];
-                    [linkAttr addAttribute:NSUnderlineStyleAttributeName value:@(1)
-                                      range:NSMakeRange(0, linkAttr.length)];
+                                                            initWithString:labelText];
                     [linkAttr addAttribute:NSForegroundColorAttributeName
-                                       value:[iOS6Theme tintColor]
+                                       value:isWebImg ? [iOS6Theme tintColor] : [iOS6Theme secondaryTextColor]
                                        range:NSMakeRange(0, linkAttr.length)];
-                    [linkAttr addAttribute:NSLinkAttributeName
-                                       value:url
-                                       range:NSMakeRange(0, linkAttr.length)];
+                    if (isWebImg) {
+                        CFStringRef esc = CFURLCreateStringByAddingPercentEscapes(
+                            kCFAllocatorDefault, (CFStringRef)url, NULL,
+                            CFSTR(":/?&=#% "), kCFStringEncodingUTF8);
+                        NSString *enc = [(NSString *)esc autorelease];
+                        if (esc == NULL) enc = url;
+                        NSString *schemeStr = [@"aichat-img://view?u=" stringByAppendingString:enc ?: @""];
+                        NSURL *linkURL = [NSURL URLWithString:schemeStr];
+                        if (linkURL) {
+                            [linkAttr addAttribute:NSUnderlineStyleAttributeName value:@(1)
+                                              range:NSMakeRange(0, linkAttr.length)];
+                            [linkAttr addAttribute:NSLinkAttributeName
+                                               value:linkURL
+                                               range:NSMakeRange(0, linkAttr.length)];
+                        }
+                    }
                     [out appendAttributedString:linkAttr];
                     [linkAttr release];
                     i = endParen.location + 1;
@@ -1702,7 +1719,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
                     // (iOS 6 UITextView calls the delegate even without
                     //  the attribute being officially "supported".)
                     [linkAttr addAttribute:NSLinkAttributeName
-                                       value:url
+                                       value:([NSURL URLWithString:url] ?: url)
                                        range:NSMakeRange(0, label.length)];
                     [out appendAttributedString:linkAttr];
                     [linkAttr release];

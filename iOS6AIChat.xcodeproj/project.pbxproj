@@ -33,6 +33,9 @@
                 0B0000000000000000000010 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0A000000000000000000001E /* UIKit.framework */; };
                 0B0000000000000000000011 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0A000000000000000000001F /* Foundation.framework */; };
                 0B0000000000000000000012 /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0A0000000000000000000020 /* CoreGraphics.framework */; };
+                0B0000000000000000000030 /* LocationService.m in Sources */ = {isa = PBXBuildFile; fileRef = 0A0000000000000000000031 /* LocationService.m */; };
+                0B0000000000000000000031 /* ImageViewerViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 0A0000000000000000000033 /* ImageViewerViewController.m */; };
+                0B0000000000000000000032 /* CoreLocation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0A0000000000000000000034 /* CoreLocation.framework */; };
 
 /* ===== PBXFileReference ===== */
 
@@ -69,6 +72,11 @@
                 0A000000000000000000001F /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
                 0A0000000000000000000020 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
                 0A0000000000000000000021 /* iOS6AIChat.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = iOS6AIChat.app; sourceTree = BUILT_PRODUCTS_DIR; };
+                0A0000000000000000000030 /* LocationService.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = LocationService.h; sourceTree = "<group>"; };
+                0A0000000000000000000031 /* LocationService.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = LocationService.m; sourceTree = "<group>"; };
+                0A0000000000000000000032 /* ImageViewerViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ImageViewerViewController.h; sourceTree = "<group>"; };
+                0A0000000000000000000033 /* ImageViewerViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = ImageViewerViewController.m; sourceTree = "<group>"; };
+                0A0000000000000000000034 /* CoreLocation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreLocation.framework; path = System/Library/Frameworks/CoreLocation.framework; sourceTree = SDKROOT; };
 
 /* ===== PBXGroup (folder hierarchy) ===== */
 
@@ -119,6 +127,8 @@
                                 0A000000000000000000000E /* NetworkService.m */,
                                 0A000000000000000000000F /* MarkdownParser.h */,
                                 0A0000000000000000000010 /* MarkdownParser.m */,
+                                0A0000000000000000000030 /* LocationService.h */,
+                                0A0000000000000000000031 /* LocationService.m */,
                         );
                         path = Services;
                         sourceTree = "<group>";
@@ -145,6 +155,8 @@
                                 0A000000000000000000001A /* HistoryViewController.m */,
                                 0A000000000000000000001B /* SettingsViewController.h */,
                                 0A000000000000000000001C /* SettingsViewController.m */,
+                                0A0000000000000000000032 /* ImageViewerViewController.h */,
+                                0A0000000000000000000033 /* ImageViewerViewController.m */,
                         );
                         path = Controllers;
                         sourceTree = "<group>";
@@ -163,6 +175,7 @@
                                 0A000000000000000000001E /* UIKit.framework */,
                                 0A000000000000000000001F /* Foundation.framework */,
                                 0A0000000000000000000020 /* CoreGraphics.framework */,
+                                0A0000000000000000000034 /* CoreLocation.framework */,
                         );
                         name = Frameworks;
                         sourceTree = "<group>";
@@ -185,6 +198,7 @@
                                 0B0000000000000000000010 /* UIKit.framework in Frameworks */,
                                 0B0000000000000000000011 /* Foundation.framework in Frameworks */,
                                 0B0000000000000000000012 /* CoreGraphics.framework in Frameworks */,
+                                0B0000000000000000000032 /* CoreLocation.framework in Frameworks */,
                         );
                         runOnlyForDeploymentPostprocessing = 0;
                 };
@@ -219,6 +233,8 @@
                                 0B000000000000000000000D /* ChatViewController.m in Sources */,
                                 0B000000000000000000000E /* HistoryViewController.m in Sources */,
                                 0B000000000000000000000F /* SettingsViewController.m in Sources */,
+                                0B0000000000000000000030 /* LocationService.m in Sources */,
+                                0B0000000000000000000031 /* ImageViewerViewController.m in Sources */,
                         );
                         runOnlyForDeploymentPostprocessing = 0;
                 };
@@ -286,7 +302,7 @@
                                 INFOPLIST_FILE = "iOS6AIChat/Resources/iOS6AIChat-Info.plist";
                                 IPHONEOS_DEPLOYMENT_TARGET = 8.0;
                                 ONLY_ACTIVE_ARCH = YES;
-                                OTHER_LDFLAGS = "-ObjC";
+                                OTHER_LDFLAGS = ("-ObjC", "-lz");
                                 PRODUCT_NAME = "$(TARGET_NAME)";
                                 PROVISIONING_PROFILE = "";
                                 SDKROOT = iphoneos;
@@ -308,7 +324,7 @@
                                 GCC_PREFIX_HEADER = "iOS6AIChat/iOS6AIChat-Prefix.pch";
                                 INFOPLIST_FILE = "iOS6AIChat/Resources/iOS6AIChat-Info.plist";
                                 IPHONEOS_DEPLOYMENT_TARGET = 8.0;
-                                OTHER_LDFLAGS = "-ObjC";
+                                OTHER_LDFLAGS = ("-ObjC", "-lz");
                                 PRODUCT_NAME = "$(TARGET_NAME)";
                                 PROVISIONING_PROFILE = "";
                                 SDKROOT = iphoneos;

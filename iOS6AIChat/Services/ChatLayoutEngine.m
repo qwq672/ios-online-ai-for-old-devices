@@ -10,6 +10,7 @@
 #import "ChatTextView.h"
 #import "Message.h"
 #import "iOS6Theme.h"
+#import "ChatImageSupport.h"
 
 static CGFloat const kChatOuterPad        = 8.0f;   // 屏幕边距（气泡）
 static CGFloat const kChatVerticalPad     = 3.0f;   // cell 上下留白
@@ -95,6 +96,7 @@ static NSString *gMemoContent = nil;
 static NSString *gMemoThinking = nil;
 static NSArray *gMemoImages = nil;
 static NSString *gMemoGenPath = nil;
+static NSArray *gMemoGenPaths = nil;
 static NSArray *gMemoVariants = nil;
 static NSInteger gMemoVariantIdx = -1;
 static CGFloat gMemoOuterWidth = 0;
@@ -179,6 +181,7 @@ static ChatLayout *gMemoLayout = nil;
         [gMemoThinking release]; gMemoThinking = nil;
         [gMemoImages release]; gMemoImages = nil;
         [gMemoGenPath release]; gMemoGenPath = nil;
+        [gMemoGenPaths release]; gMemoGenPaths = nil;
         [gMemoVariants release]; gMemoVariants = nil;
         [gMemoLayout release]; gMemoLayout = nil;
         gMemoOuterWidth = 0;
@@ -201,6 +204,7 @@ static ChatLayout *gMemoLayout = nil;
         if (gMemoThinking != message.thinking) return nil;
         if (gMemoImages != message.images) return nil;
         if (gMemoGenPath != message.generatedImagePath) return nil;
+        if (gMemoGenPaths != message.generatedImagePaths) return nil;
         if (gMemoVariants != message.variants) return nil;
         return [[gMemoLayout retain] autorelease];
     }
@@ -222,6 +226,8 @@ static ChatLayout *gMemoLayout = nil;
         gMemoImages = [message.images retain];
         [gMemoGenPath release];
         gMemoGenPath = [message.generatedImagePath retain];
+        [gMemoGenPaths release];
+        gMemoGenPaths = [message.generatedImagePaths retain];
         [gMemoVariants release];
         gMemoVariants = [message.variants retain];
         gMemoVariantIdx = message.currentVariantIndex;
@@ -259,14 +265,20 @@ static ChatLayout *gMemoLayout = nil;
         NSUInteger th = [dispThinking hash];
         NSUInteger imagesCount = [message.images isKindOfClass:[NSArray class]]
             ? [message.images count] : 0;
-        cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%lu_%lu_%lu_%ld_%lu_%lu_S",
+        NSArray *genFilesForKey = [message allGeneratedImageFileNames];
+        NSUInteger genCount = [genFilesForKey count];
+        NSUInteger genFirstHash = genCount > 0 ? [[genFilesForKey objectAtIndex:0] hash] : 0;
+        NSUInteger imgFirstHash = imagesCount > 0 ? [[message.images objectAtIndex:0] hash] : 0;
+        cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%lu_%lu_%lu_%ld_%lu_%lu_%lu_%lu_S",
                     message.messageID ?: @"",
                     (double)outerWidth,
                     (unsigned long)dispContent.length, (unsigned long)ch,
                     (unsigned long)dispThinking.length, (unsigned long)th,
                     (long)message.currentVariantIndex,
                     (unsigned long)imagesCount,
-                    (unsigned long)message.generatedImagePath.length];
+                    (unsigned long)message.generatedImagePath.length,
+                    (unsigned long)genCount,
+                    (unsigned long)(genFirstHash ^ imgFirstHash)];
         ChatLayout *cached = [gLayoutCache objectForKey:cacheKey];
         if (cached) {
             [self _storeMemoLayout:cached forMessage:message
@@ -316,8 +328,9 @@ static ChatLayout *gMemoLayout = nil;
     BOOL contentStarted = NO;
     CGFloat maxContentW = 0.0f;
 
-    // 3) 生图结果图（放在最上方，正文作为图下说明）
-    if (isGenImage) {
+    // 3) 生图结果大图（仅恰好 1 张生成图时放大图；多张走下方缩略图条）
+    NSArray *genFiles = [message allGeneratedImageFileNames];
+    if ([genFiles count] == 1) {
         CGFloat genW = [self genImageDisplayWidthForOuterWidth:outerWidth];
         ChatLayoutItem *it = [[[ChatLayoutItem alloc] init] autorelease];
         it.type = ChatLayoutItemTypeGeneratedImage;
@@ -445,41 +458,29 @@ static ChatLayout *gMemoLayout = nil;
         }
     }
 
-    // 5) 用户图片缩略图条（最多 3 张，宽度不够时等比缩小，保证不溢出气泡）
-    NSUInteger imgCount = 0;
-    if ([message.images isKindOfClass:[NSArray class]] && [message.images count] > 0) {
-        imgCount = MIN([message.images count], (NSUInteger)3);
-    }
-    if (imgCount > 0) {
+    // 5) 图片缩略图条（3 列多行：多张生成图 + 用户图片，同源 ChatImageSupport）
+    NSUInteger userImgCount = [message.images isKindOfClass:[NSArray class]]
+        ? [message.images count] : 0;
+    NSUInteger stripTotal = AIStripTotalCount(genFiles, userImgCount);
+    if (stripTotal > 0) {
         if (contentStarted) y += kChatBlockGap;
-        const CGFloat gap = 6.0f;
-        const CGFloat base = 90.0f;
-        CGFloat avail = MAX(40.0f, MIN(maxBubbleW, textWidth + 2 * kChatContentInset)
-                            - 2 * kChatContentInset);
-        CGFloat thumb = base;
-        if (imgCount > 1) {
-            CGFloat needed = (CGFloat)imgCount * base + (CGFloat)(imgCount - 1) * gap;
-            if (needed > avail) {
-                thumb = floorf((avail - (CGFloat)(imgCount - 1) * gap) / (CGFloat)imgCount);
-                if (thumb < 32.0f) thumb = 32.0f;
-                if (thumb > base) thumb = base;
-            }
-        }
-        CGFloat stripW = (CGFloat)imgCount * thumb + (CGFloat)(imgCount - 1) * gap;
-        NSMutableArray *thumbs = [NSMutableArray arrayWithCapacity:imgCount];
-        for (NSUInteger i = 0; i < imgCount; i++) {
-            CGRect tr = CGRectMake(kChatContentInset + (CGFloat)i * (thumb + gap),
-                                   y, thumb, thumb);
-            [thumbs addObject:[NSValue valueWithCGRect:tr]];
+        CGFloat avail = textWidth;
+        CGSize stripSz = AIStripSizeForCount(stripTotal, avail);
+        NSMutableArray *thumbs = [NSMutableArray arrayWithCapacity:stripTotal];
+        for (NSUInteger i = 0; i < stripTotal; i++) {
+            CGRect r = AIStripRectForIndex(i, stripTotal, avail);
+            [thumbs addObject:[NSValue valueWithCGRect:
+                CGRectMake(kChatContentInset + r.origin.x, y + r.origin.y,
+                           r.size.width, r.size.height)]];
         }
         ChatLayoutItem *it = [[[ChatLayoutItem alloc] init] autorelease];
         it.type = ChatLayoutItemTypeImageStrip;
-        it.frame = CGRectMake(kChatContentInset, y, stripW, thumb);
+        it.frame = CGRectMake(kChatContentInset, y, stripSz.width, stripSz.height);
         it.thumbRects = thumbs;
         [items addObject:it];
-        y += thumb;
+        y += stripSz.height;
         contentStarted = YES;
-        if (stripW > maxContentW) maxContentW = stripW;
+        if (stripSz.width > maxContentW) maxContentW = stripSz.width;
     }
 
     // 6) 气泡尺寸

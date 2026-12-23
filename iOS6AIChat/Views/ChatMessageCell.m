@@ -28,6 +28,7 @@
 #import "IncrementalRenderer.h"
 #import "Logger.h"          // v261213-DIAG: 分层耗时打点写入 App 内日志
 #import "DiagConfig.h"      // v261213-DIAG: 诊断开关（默认全关）
+#import "ChatImageSupport.h"
 #ifdef AICHAT_FLAT_REFACTOR
 #import "ChatRenderPipeline.h"  // 扁平重构测试版：渲染/测高/缓存单一产物入口
 #endif
@@ -68,6 +69,8 @@ static BOOL gLastHeightTextReusable = NO;
 static NSUInteger gLastHeightImages = 0;
 static NSInteger gLastHeightVariant = 0;
 static NSUInteger gLastHeightGenPathLen = 0;
+static NSUInteger gLastHeightGenCount = 0;
+static NSUInteger gLastHeightGenFirstHash = 0;
 
 // v261204/261205: AI 面板顶部铭牌头像 header 高度（用户气泡/错误气泡为 0）。
 // 必须在文件顶部定义 —— measurement(_heightForMessageInternal) 与
@@ -82,7 +85,7 @@ static NSString * const kScrollCardAttr = @"ScrollCard";
 static CGFloat const kScrollCardRowH = 18.0f;   // 每行高度（Courier 13pt + leading）
 static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
 
-@interface ChatMessageCell () {
+@interface ChatMessageCell () <UITextViewDelegate> {
     BOOL _thinkingCollapsed;
     NSMutableArray *_imageViews;
     NSString *_currentMessageKey;
@@ -318,6 +321,21 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
 // 与实际渲染(_generatedImageView.frame)必须同源。旧代码三处各算各的
 // (472 / 592 / 272)，iPad 上图片框与行高严重错配、图片下方 300pt 空白。
 // 统一：内容区内、上限 272pt（与既有渲染值一致），窄屏自适应。
+// 缩略图条可用宽度：只依赖 outerWidth 与 useBubble（不依赖气泡收缩宽度），
+// 保证 heightForMessage 与 _layoutInternal 算出的缩略图边长/条高/条宽完全一致。
++ (CGFloat)_stripAvailWidthForOuterWidth:(CGFloat)outerWidth useBubble:(BOOL)useBubble
+{
+    CGFloat w = 0;
+    if (useBubble) {
+        CGFloat maxBW = MIN(outerWidth - 16.0f, [self userBubbleMaxWidthForOuterWidth:outerWidth]);
+        w = maxBW - 16.0f;
+    } else {
+        w = [self contentMaxWidthForOuterWidth:outerWidth] - 16.0f;
+    }
+    if (w < 120.0f) w = 120.0f;
+    return w;
+}
+
 + (CGFloat)genImageDisplayWidthForOuterWidth:(CGFloat)outerWidth
 {
     CGFloat contentW = [self contentMaxWidthForOuterWidth:outerWidth];
@@ -689,6 +707,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         _textView.textColor = [iOS6Theme textColor];
         _textView.dataDetectorTypes = UIDataDetectorTypeLink;
         _textView.userInteractionEnabled = YES;
+        _textView.delegate = self;
         [_bubble addSubview:_textView];
 
         // v261103-33: sectionsContainer — 穿插思考卡片的容器
@@ -1831,17 +1850,23 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // big rounded image. content (the prompt) renders as the caption
     // BELOW the image; while the request is in flight content is the
     // "正在生成图片…" placeholder so the bubble reads as a loading state.
-    if ([message isImageGenResult]) {
-        NSString *absPath = [Message absolutePathForGeneratedImage:message.generatedImagePath];
+    if ([message isImageGenResult] && [[message allGeneratedImageFileNames] count] == 1) {
+        NSArray *genFiles = [message allGeneratedImageFileNames];
+        NSString *firstFile = [genFiles objectAtIndex:0];
+        NSString *absPath = [Message absolutePathForGeneratedImage:firstFile];
         _generatedImageView.hidden = NO;
+        _generatedImageView.image = nil;
+        _generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
+        NSString *loadKey = [NSString stringWithFormat:@"gen_%@_%@", message.messageID ?: @"", firstFile];
+        NSString *msgKeyCopy = [NSString stringWithString:_currentMessageKey ?: @""];
         [ChatMessageCell decodeImageWithFile:absPath
-                                          key:message.messageID
+                                          key:loadKey
                                       callback:^(UIImage *img) {
-            // Stale callback check (same as vision thumbnails).
             NSString *currentKey = self->_currentMessageKey;
-            if (![currentKey isEqualToString:message.messageID]) return;
+            if (![currentKey isEqualToString:msgKeyCopy] || self->_generatedImageView.hidden) return;
             if (img) {
                 self->_generatedImageView.image = img;
+                self->_generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
             } else {
                 // File missing (e.g. conversation imported from another
                 // device) — gray plate instead of a crash.
@@ -1854,82 +1879,79 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         _generatedImageView.image = nil;
     }
 
-    // === Images ===
-    // Remove old image views before adding new ones.
+    // === Images (strip: generated files when >1, plus user images) ===
     for (UIView *v in _imageViews) {
         [v removeFromSuperview];
     }
     [_imageViews removeAllObjects];
 
-    if (message.images && [message.images count] > 0) {
-        // Append "X images" indicator below the text.
-        // v261025-4: translucent white on the green user bubble.
-        NSMutableAttributedString *withImages = [NSMutableAttributedString new];
-        // v261129-2: nil 防御 —— 有思考卡片时 renderedAttr 可能已被置 nil，
-        // appendAttributedString:nil 会抛 NSInvalidArgumentException。
-        if (_renderedAttr) [withImages appendAttributedString:_renderedAttr];
-        UIColor *imgNoteColor = message.isUser
-            ? [UIColor colorWithWhite:1.0f alpha:0.82f]
-            : [iOS6Theme secondaryTextColor];
-        // v261103-52: 去掉 "\n 张图片" 文字（缩略图本身能看出，文字多余）;
-        self.renderedAttr = [withImages autorelease];
+    {
+        NSArray *genFiles = [message allGeneratedImageFileNames];
+        NSArray *userImages = [message.images isKindOfClass:[NSArray class]] ? message.images : nil;
+        NSUInteger userImgCount = [userImages count];
+        NSUInteger total = AIStripTotalCount(genFiles, userImgCount);
+        if (total > 0) {
+            [_thumbHairlineUIColor release];
+            _thumbHairlineUIColor = [[iOS6Theme hairlineColor] retain];
+            UIColor *borderForThumb = _thumbHairlineUIColor;
+            NSUInteger borderHash = [borderForThumb hash];
+            NSString *msgIDStr = message.messageID ?: @"";
+            for (NSUInteger i = 0; i < total; i++) {
+                NSUInteger itemIndex = 0;
+                NSInteger src = AIStripItemSource(i, genFiles, &itemIndex);
+                UIImageView *iv = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
+                iv.contentMode = UIViewContentModeScaleAspectFill;
+                iv.backgroundColor = [iOS6Theme codeBackgroundColor];
+                iv.tag = 9000 + (NSInteger)i;
+                iv.userInteractionEnabled = YES;
+                UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+                    initWithTarget:self action:@selector(_thumbTapped:)];
+                [iv addGestureRecognizer:tap];
+                [tap release];
+                [_bubble addSubview:iv];
+                [_imageViews addObject:iv];
 
-        // v261208-b85: 圆角/描边在后台烘焙进位图并缓存成图（gThumbCache），
-        // 主线程拿到即赋值、零离屏绘制 —— 根治"每个用户气泡滚到都卡一下"。
-        // 边框宿主色 retain 住 CGColor 以维持 dealloc 平衡（无害）。
-        [_thumbHairlineUIColor release];
-        _thumbHairlineUIColor = [[iOS6Theme hairlineColor] retain];
-        UIColor *borderForThumb = _thumbHairlineUIColor;
-        NSUInteger borderHash = [borderForThumb hash];
-        CGFloat imgW = 90, imgH = 90;
-        NSUInteger imgCount = MIN([message.images count], 3);
-        for (NSUInteger i = 0; i < imgCount; i++) {
-            NSString *dataUrl = [message.images objectAtIndex:i];
-            UIImageView *iv = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
-            iv.contentMode = UIViewContentModeScaleAspectFill;
-            // 圆角+描边已在后台烘焙进位图，主线程不再设 layer.cornerRadius /
-            // clipsToBounds / border（三者叠加每帧离屏渲染）。占位底色等成图回调。
-            iv.backgroundColor = [iOS6Theme codeBackgroundColor];  // placeholder bg
-            iv.tag = 9000 + (NSInteger)i;
-            [_bubble addSubview:iv];
-            [_imageViews addObject:iv];
+                NSString *srcStr = nil;
+                NSString *cacheKey = nil;
+                BOOL isFile = NO;
+                if (src == 1 && itemIndex < [genFiles count]) {
+                    NSString *fileName = [genFiles objectAtIndex:itemIndex];
+                    srcStr = [Message absolutePathForGeneratedImage:fileName];
+                    isFile = YES;
+                    cacheKey = [NSString stringWithFormat:@"genthumb_%@_%lu", fileName, (unsigned long)borderHash];
+                } else if (src == 0 && itemIndex < userImgCount) {
+                    id raw = [userImages objectAtIndex:itemIndex];
+                    if ([raw isKindOfClass:[NSString class]]) {
+                        srcStr = (NSString *)raw;
+                        isFile = NO;
+                        cacheKey = [NSString stringWithFormat:@"%@_%lu_%lu_%lu",
+                                    msgIDStr, (unsigned long)itemIndex,
+                                    (unsigned long)[srcStr hash], (unsigned long)borderHash];
+                    }
+                }
 
-            // v261208-b85: key 加边框色 hash —— 切换深/浅主题时 hairlineColor
-            // 变化，让旧烘焙图自动失效重新烘焙，避免边框色残留。
-            NSString *cacheKey = [NSString stringWithFormat:@"%@_%d_%lu",
-                                  message.messageID, (int)i, (unsigned long)borderHash];
-            // v261129-fix: block 异步回调捕获的 iv 在 cell 复用后可能已归
-            // 另一条消息所有或被释放。__block 显式 retain 保证生命周期，
-            // 回调时校验 messageID + tag 双重匹配，过期直接丢弃。
-            __block UIImageView *capturedIV = [iv retain];
-            NSInteger expectedTag = iv.tag;
-            // MRC: __block 保证 block copy 到堆时不额外 retain，由我们手动配平；
-            // 若用普通局部变量，block copy 会自动 retain，回调里再 release 就过度释放。
-            __block NSString *capturedMsgID = [message.messageID copy];
-            [ChatMessageCell bakedThumbnailForDataURL:dataUrl
-                                                  key:cacheKey
-                                           borderColor:borderForThumb
-                                              callback:^(UIImage *img) {
-                NSString *currentKey = self->_currentMessageKey;
-                BOOL stale = ![currentKey isEqualToString:capturedMsgID]
-                          || capturedIV.tag != expectedTag;
-                if (stale) {
+                __block UIImageView *capturedIV = [iv retain];
+                NSInteger expectedTag = iv.tag;
+                __block NSString *capturedMsgID = [msgIDStr copy];
+                AIRequestBakedThumbnail(gThumbCache, srcStr, isFile, cacheKey, borderForThumb, ^(UIImage *img) {
+                    NSString *currentKey = self->_currentMessageKey;
+                    BOOL stale = ![currentKey isEqualToString:capturedMsgID]
+                              || capturedIV.tag != expectedTag;
+                    if (stale) {
+                        [capturedIV release];
+                        [capturedMsgID release];
+                        return;
+                    }
+                    if (img) {
+                        capturedIV.image = img;
+                        capturedIV.backgroundColor = [UIColor clearColor];
+                    } else {
+                        capturedIV.backgroundColor = [iOS6Theme secondaryTextColor];
+                    }
                     [capturedIV release];
                     [capturedMsgID release];
-                    return;
-                }
-                if (img) {
-                    // v261208-b85: img 已是后台烘焙好的成图（圆角+描边），
-                    // 主线程仅赋值，零离屏绘制。
-                    capturedIV.image = img;
-                } else {
-                    capturedIV.backgroundColor = [iOS6Theme secondaryTextColor];
-                }
-                [capturedIV release];
-                [capturedMsgID release];
-                // 图尺寸固定 90x90、frame 已在 layout 时算好，赋值 image
-                // 后无需重排，直接渲染即可。
-            }];
+                });
+            }
         }
     }
     // v261208-PERF: 仅当这是【另一份】attr 时才真正赋给 UITextView。
@@ -1968,6 +1990,39 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
             @selector(chatCellDidTapGeneratedImage:message:)]) {
         [_delegate chatCellDidTapGeneratedImage:self message:_message];
     }
+}
+
+- (void)_thumbTapped:(UITapGestureRecognizer *)gr
+{
+    UIView *v = gr.view;
+    if (!v || !_message) return;
+    NSInteger tag = v.tag;
+    if (tag < 9000) return;
+    NSUInteger stripIndex = (NSUInteger)(tag - 9000);
+    NSArray *genFiles = [_message allGeneratedImageFileNames];
+    NSUInteger itemIndex = 0;
+    NSInteger source = AIStripItemSource(stripIndex, genFiles, &itemIndex);
+    if (_delegate && [_delegate respondsToSelector:
+            @selector(chatCell:didTapImageAtIndex:source:)]) {
+        [_delegate chatCell:self didTapImageAtIndex:itemIndex source:source];
+    }
+}
+
+#pragma mark - UITextViewDelegate
+
+- (BOOL)textView:(UITextView *)textView shouldInteractWithURL:(NSURL *)URL inRange:(NSRange)characterRange
+{
+    if (!URL) return NO;
+    NSString *scheme = [[URL scheme] lowercaseString];
+    if ([scheme isEqualToString:@"aichat-img"]) {
+        NSString *imgURL = AIImageURLFromLink(URL);
+        if (imgURL.length > 0 && _delegate && [_delegate respondsToSelector:
+                @selector(chatCell:didTapRemoteImageURL:)]) {
+            [_delegate chatCell:self didTapRemoteImageURL:imgURL];
+        }
+        return NO;
+    }
+    return YES;
 }
 
 - (void)layoutSubviews
@@ -2085,29 +2140,19 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // === Image strip sizing (if images present) ===
     CGFloat imagesH = 0;
     NSUInteger imgCount = [_imageViews count];
+    CGFloat stripAvailW = [ChatMessageCell _stripAvailWidthForOuterWidth:self.bounds.size.width useBubble:useBubble];
+    CGSize stripSize = AIStripSizeForCount(imgCount, stripAvailW);
     if (imgCount > 0) {
-        imagesH = 90 + 6;  // v261103-52: 90x90 thumbnails + gap
-        // Lay them out horizontally.
-        // v261103-52: imgW 80→90
-        CGFloat imgW = 90, imgH = 90, imgGap = 6;
-        for (NSUInteger i = 0; i < imgCount; i++) {
-            UIView *iv = [_imageViews objectAtIndex:i];
-            iv.frame = CGRectMake(4 + (CGFloat)i * (imgW + imgGap), 0, imgW, imgH);
-        }
+        imagesH = stripSize.height;
     }
 
     // === v261025-8: generated image sizing ===
-    // Square estimate (we always request 1024x1024); true aspect ratio
-    // applied once the image is decoded (AspectFit inside the square
-    // frame keeps non-square results unclipped).
+    // Big square preview only when there is exactly ONE generated file;
+    // multiple generated files render in the thumbnail strip instead.
     CGFloat genImgH = 0;
-    BOOL isGenImage = [_message isImageGenResult];
+    NSArray *genFilesForLayout = [_message allGeneratedImageFileNames];
+    BOOL isGenImage = ([genFilesForLayout count] == 1);
     if (isGenImage) {
-        // v261203-3: 固定正方形框，与 heightForMessage 的 square estimate 严格同源。
-        // 旧代码这里按解码后的真实宽高比算 genImgH（竖图可达 476pt），但行高
-        // 测量端永远是 gimgW(272) 的方形估算 → 竖图高出 200pt 压到下一条消息、
-        // 底部被输入栏裁。UIImageView.contentMode=AspectFit 已保证非方形图
-        // 在方形框内等比缩放居中、不裁切，所以固定方形是零风险同源方案。
         CGFloat gimgW = [ChatMessageCell genImageDisplayWidthForOuterWidth:self.bounds.size.width];
         genImgH = gimgW;
     }
@@ -2144,7 +2189,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         // 溢出 60pt 气泡被屏幕裁切（用户图一病根）。图片条带宽 =
         // imgCount*90 + (imgCount-1)*6，加左右 padding。
         if (imgCount > 0) {
-            CGFloat imgStripW = imgCount * 90.0f + (imgCount - 1) * 6.0f;
+            CGFloat imgStripW = stripSize.width;
             bubbleWidth = MAX(bubbleWidth, imgStripW + 12.0f);
         }
         bubbleWidth = MIN(bubbleWidth, maxBubbleWidth);
@@ -2409,18 +2454,19 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     }
     _textView.frame = CGRectMake(contentX, textFrameY, contentW, textFrameH);
 
-    // Images: v261203-2 紧随实际文字底，不再钉在气泡底部 —— 修 IMG_0812/0813
-    // 文字与缩略图之间 100+pt 的巨大空隙。
+    // Images: multi-row 3-column strip right below the text (or above bottom edge).
     if (imgCount > 0) {
         CGFloat imgY = (hasVisibleText && !_textView.hidden)
             ? textFrameY + textRect.size.height + 14.0f + 6.0f
-            : bubbleHeight - imagesH - 4;
-        if (imgY + imagesH > bubbleHeight - 4) imgY = bubbleHeight - imagesH - 4;
+            : bubbleHeight - imagesH - 4.0f;
+        if (imgY + imagesH > bubbleHeight - 4.0f) imgY = bubbleHeight - imagesH - 4.0f;
+        CGFloat stripOriginX = contentX;
         for (NSUInteger i = 0; i < imgCount; i++) {
             UIView *iv = [_imageViews objectAtIndex:i];
-            CGRect f = iv.frame;
-            f.origin.y = imgY;
-            iv.frame = f;
+            CGRect r = AIStripRectForIndex(i, imgCount, stripAvailW);
+            iv.frame = CGRectMake(stripOriginX + r.origin.x, imgY + r.origin.y,
+                                  r.size.width, r.size.height);
+            iv.hidden = NO;
         }
     }
 
@@ -2484,6 +2530,9 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     if (!message) return 60;
     BOOL streaming = [ChatMessageCell isMessageStreaming:message.messageID];
     NSUInteger imagesCount = message.images ? [message.images count] : 0;
+    NSArray *genFiles = [message allGeneratedImageFileNames];
+    NSUInteger genCount = [genFiles count];
+    NSUInteger genFirstHash = genCount > 0 ? [[genFiles objectAtIndex:0] hash] : 0;
     if (streaming) {
         @synchronized(self) {
             if (gLastHeightMessage == message && width == gLastHeightWidth &&
@@ -2491,7 +2540,9 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                 message.thinking == gLastHeightThinking &&
                 imagesCount == gLastHeightImages &&
                 message.currentVariantIndex == gLastHeightVariant &&
-                message.generatedImagePath.length == gLastHeightGenPathLen) {
+                message.generatedImagePath.length == gLastHeightGenPathLen &&
+                genCount == gLastHeightGenCount &&
+                genFirstHash == gLastHeightGenFirstHash) {
                 return gLastHeightValue;
             }
         }
@@ -2510,6 +2561,8 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
             gLastHeightImages = imagesCount;
             gLastHeightVariant = message.currentVariantIndex;
             gLastHeightGenPathLen = message.generatedImagePath.length;
+            gLastHeightGenCount = genCount;
+            gLastHeightGenFirstHash = genFirstHash;
         }
     }
     return height;
@@ -2755,12 +2808,12 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         // 只往 message.images 追加图片，content/thinking 长度不变，旧 key 会命中
         // "无图"的缓存高度，但 cell 实际布局为图片多留 90pt → 图片被下一行覆盖。
         NSUInteger imagesCount = message.images ? [message.images count] : 0;
-        // v261202-2: key 加内容 hash —— 旧 key 只用 length，等长改文（如编辑、
-        // 变体切换后字数恰好相同）会命中错误高度，导致文字被裁/留白。hash 让
-        // 内容真正参与 key。长度仍保留（hash 碰撞 + 长度双保险）。
-        // v261206: 完成态保留 hash（等长改文安全），流式态已跳过。
+        NSArray *genFilesForKey = [message allGeneratedImageFileNames];
+        NSUInteger genCount = [genFilesForKey count];
+        NSUInteger genFirstHash = genCount > 0 ? [[genFilesForKey objectAtIndex:0] hash] : 0;
+        NSUInteger imgFirstHash = imagesCount > 0 ? [[message.images objectAtIndex:0] hash] : 0;
         NSUInteger contentHash = message.content ? [message.content hash] : 0;
-        cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%lu_%lu_%ld_%lu_%lu_%@",
+        cacheKey = [NSString stringWithFormat:@"%@_%.0f_%lu_%lu_%lu_%ld_%lu_%lu_%lu_%lu_%lu",
                     message.messageID, (double)width,
                     (unsigned long)message.content.length,
                     (unsigned long)contentHash,
@@ -2768,7 +2821,9 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                     (long)message.currentVariantIndex,
                     (unsigned long)imagesCount,
                     (unsigned long)message.generatedImagePath.length,
-                    @"S"];
+                    (unsigned long)genCount,
+                    (unsigned long)genFirstHash ^ (unsigned long)imgFirstHash,
+                    (unsigned long)genFirstHash];
         NSNumber *cached = [gHeightCache objectForKey:cacheKey];
         if (cached) {
             return [cached floatValue];
@@ -2938,31 +2993,15 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
         thinkingH = yPos + 3;
     }
 
-    // Images section.
-    CGFloat imagesH = 0;
-    if (message.images && [message.images count] > 0) {
-        imagesH = 90 + 6;  // v261103-52
-    }
-
-    // === v261025-8: generated-image messages ===
-    // v261112-4: 用共享核心计算（和 _layoutInternal 一致，消除 12pt 差异）
-    if ([message isImageGenResult]) {
-        // v261202-4: 与 _layoutInternal 渲染/测量同源，修 iPad 行高错配。
-        CGFloat gimgW = [ChatMessageCell genImageDisplayWidthForOuterWidth:width];
-        CGFloat genImgH = gimgW;   // square estimate
-        CGFloat captionH = textRect.size.height;
-        if (captionH < 20) captionH = 20;
-        CGFloat genHeaderH = (!message.isUser && !useBubble) ? kAvatarHeaderH : 0;
-        CGFloat coreH = [self _coreBubbleHeightWithTextHeight:captionH
-                                                  textHidden:NO
-                                                   useBubble:useBubble
-                                                     headerH:genHeaderH];
-        CGFloat genBubbleHeight = coreH + genImgH;
-        CGFloat genResult = genBubbleHeight + 2 * verticalPad + buttonH;
-        if (genResult < 50) genResult = 50;
-        if (cacheKey) [gHeightCache setObject:[NSNumber numberWithFloat:genResult] forKey:cacheKey];
-        return genResult;
-    }
+    // Images section (multi-row strip; single gen file uses big view instead).
+    NSArray *genFilesForMeasure = [message allGeneratedImageFileNames];
+    NSUInteger userImgCountForMeasure = [message.images isKindOfClass:[NSArray class]]
+        ? [message.images count] : 0;
+    NSUInteger stripTotalForMeasure = AIStripTotalCount(genFilesForMeasure, userImgCountForMeasure);
+    CGFloat stripAvailWForMeasure = [ChatMessageCell _stripAvailWidthForOuterWidth:width useBubble:useBubble];
+    CGFloat imagesH = AIStripSizeForCount(stripTotalForMeasure, stripAvailWForMeasure).height;
+    CGFloat genImgH = ([genFilesForMeasure count] == 1)
+        ? [ChatMessageCell genImageDisplayWidthForOuterWidth:width] : 0.0f;
 
     // Match layoutSubviews: text + vpad + tail(6) + safety(12) + thinking + images.
     // Plus 2*verticalPad for cell padding.
@@ -2994,7 +3033,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                                               textHidden:(hasInlineLayout || textIsEmpty)
                                                useBubble:useBubble
                                                 headerH:headerH];
-    CGFloat bubbleHeight = coreH + thinkingH + imagesH + inlineThinkH + inlineScrollH;
+    CGFloat bubbleHeight = coreH + thinkingH + imagesH + genImgH + inlineThinkH + inlineScrollH;
     CGFloat result = bubbleHeight + 2 * verticalPad + buttonH;
     if (result < 50) result = 50;
 
@@ -3029,6 +3068,7 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
 
     UIView *bubble = _bubble;              _bubble = nil;
     UITextView *tv = _textView;             _textView = nil;
+    tv.delegate = nil;
     Message *msg = _message;                _message = nil;
     NSAttributedString *attr = _renderedAttr; _renderedAttr = nil;
     UIView *tb = _thinkingBlock;            _thinkingBlock = nil;

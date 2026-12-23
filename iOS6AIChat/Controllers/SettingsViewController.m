@@ -76,6 +76,7 @@ NSString *const SettingsKeyImageGenFeatureEnabled = @"imageGenFeatureEnabled";
 NSString *const SettingsKeyEnableTimeTool = @"enableTimeTool";
 NSString *const SettingsKeyEnableDeviceInfoTool = @"enableDeviceInfoTool";
 NSString *const SettingsKeyEnableVisionTool = @"settings.enableVisionTool";
+NSString *const SettingsKeyEnableLocationTool = @"settings.enableLocationTool";
 NSString *const SettingsKeyShowSuggestions = @"showSuggestions";
 
 // v261025-11: model-autonomous capability switches (default OFF).
@@ -495,6 +496,7 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                                 SettingsKeyEnableTimeTool,
                                 SettingsKeyEnableDeviceInfoTool,
                                 SettingsKeyEnableVisionTool,
+                                SettingsKeyEnableLocationTool,
                                 // v261103-1: show-suggestions toggle.
                                 SettingsKeyShowSuggestions,
                                 // v261103-2: transitWebSearch is dead code now
@@ -544,7 +546,7 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
         // NetworkService — tool results are never shown inline now).
         // Now 6 rows: enable / Tavily Key / max results / 获取时间工具 /
         // 获取设备信息工具 / 显示工具调用.
-        case kSectionWebSearch:  return 7;  // +1 自主视觉
+        case kSectionWebSearch:  return 8;  // +1 自主视觉 +1 GPS 定位
         case kSectionPrompt:     return 1;
         case kSectionAdvanced:   return 4;  // v261103-47: 流式输出 + 刷新频率 + 导出 + 导入
         case kSectionAbout:      return 5;  // author / email / version / github / license
@@ -559,6 +561,9 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     if (logical == kSectionAbout && indexPath.row == 2) {
         // Version row — taller because the string is longer.
         return kRowH + 10;
+    }
+    if (logical == kSectionWebSearch && (indexPath.row == 6 || indexPath.row == 7)) {
+        return 62.0f;
     }
     return kRowH;
 }
@@ -1073,32 +1078,62 @@ titleForFooterInSection:(NSInteger)section
     // bubble; only the gray :::tool "已..." frame is shown). Row count for
     // kSectionWebSearch is now 6 (was 7). Falls through to row 2 (max
     // results) below — but row 6 is no longer requested by tableView.
-    // v261103-32: 自主视觉工具开关
-    if (row == 6) {
-        [cell.contentView addSubview:[self _labelWithText:NSLocalizedString(@"自主视觉 (beta)", nil)]];
-        // 副标题说明
-        UILabel *subLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        subLabel.text = @"AI 可自行获取网络图片并解析";
+    // v261103-32: 自主视觉工具开关（默认开启）；row 7: GPS 定位（默认关闭）
+    if (row == 6 || row == 7) {
+        CGFloat H = 62.0f;
+        CGFloat W = cell.contentView.bounds.size.width;
+        UISwitch *sw = [[[UISwitch alloc] initWithFrame:CGRectMake(0, 0, 79, 27)] autorelease];
+        CGFloat swW = sw.bounds.size.width;
+        CGFloat swH = sw.bounds.size.height;
+        CGFloat labelW = W - kPad - swW - kPad - 8;
+
+        UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(kPad, 8, labelW, 22)];
+        titleLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
+        titleLabel.textColor = [iOS6Theme textColor];
+        titleLabel.backgroundColor = [UIColor clearColor];
+        titleLabel.adjustsFontSizeToFitWidth = YES;
+        titleLabel.minimumScaleFactor = 0.75f;
+        titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+        UILabel *subLabel = [[UILabel alloc] initWithFrame:CGRectMake(kPad, 31, labelW, 24)];
         subLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:11]];
         subLabel.textColor = [iOS6Theme secondaryTextColor];
         subLabel.backgroundColor = [UIColor clearColor];
         subLabel.numberOfLines = 0;
-        subLabel.frame = CGRectMake(kPad, kRowH - 18, cell.contentView.bounds.size.width - kPad * 2 - 79, 14);
         subLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        [cell.contentView addSubview:subLabel];
-        [subLabel release];
-        UISwitch *sw = [[[UISwitch alloc] initWithFrame:CGRectMake(0, 0, 79, 27)] autorelease];
-        BOOL on = NO;  // 默认关闭
-        if ([[NSUserDefaults standardUserDefaults] objectForKey:SettingsKeyEnableVisionTool]) {
-            on = [[NSUserDefaults standardUserDefaults] boolForKey:SettingsKeyEnableVisionTool];
+
+        BOOL on = NO;
+        if (row == 6) {
+            titleLabel.text = NSLocalizedString(@"自主视觉", nil);
+            subLabel.text = @"AI 可查看图片链接与生成的图片（默认开启）";
+            if ([[NSUserDefaults standardUserDefaults] objectForKey:SettingsKeyEnableVisionTool]) {
+                on = [[NSUserDefaults standardUserDefaults] boolForKey:SettingsKeyEnableVisionTool];
+            } else {
+                on = YES;
+            }
+            [sw addTarget:self action:@selector(_enableVisionToolToggle:)
+         forControlEvents:UIControlEventValueChanged];
+        } else {
+            titleLabel.text = NSLocalizedString(@"GPS 定位", nil);
+            subLabel.text = @"AI 可获取经纬度、海拔与地址（默认关闭）";
+            if ([[NSUserDefaults standardUserDefaults] objectForKey:SettingsKeyEnableLocationTool]) {
+                on = [[NSUserDefaults standardUserDefaults] boolForKey:SettingsKeyEnableLocationTool];
+            } else {
+                on = NO;
+            }
+            [sw addTarget:self action:@selector(_enableLocationToolToggle:)
+         forControlEvents:UIControlEventValueChanged];
         }
         [sw setOn:on animated:NO];
-        [sw addTarget:self action:@selector(_enableVisionToolToggle:)
-         forControlEvents:UIControlEventValueChanged];
         sw.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-        CGRect f = cell.contentView.bounds;
-        sw.frame = CGRectMake(f.size.width - 79 - kPad, (kRowH - 27) / 2, 79, 27);
+        sw.frame = CGRectMake(W - swW - kPad, (H - swH) / 2.0f, swW, swH);
+
+        [cell.contentView addSubview:titleLabel];
+        [cell.contentView addSubview:subLabel];
         [cell.contentView addSubview:sw];
+        [titleLabel release];
+        [subLabel release];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
     // row 2: max results stepper + value label.
@@ -1145,7 +1180,7 @@ titleForFooterInSection:(NSInteger)section
         stepperContainer.backgroundColor = [iOS6Theme controlBackgroundColor];
         stepperContainer.layer.cornerRadius = 6.0f;
         stepperContainer.layer.borderWidth = 1.0f;
-        stepperContainer.layer.borderColor = [[[iOS6Theme hairlineColor] retain] CGColor];
+        stepperContainer.layer.borderColor = [[iOS6Theme hairlineColor] CGColor];
         // v261103-14: retained the UIColor so the CGColor doesn't dangle.
         // The container is autoreleased (released when the cell is recycled),
         // but the layer's CGColor might outlive the UIColor's autorelease.
@@ -1371,7 +1406,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath
         [self resetToDefaults];
     }
     // v261025-8: 模型管理入口行 → push ModelManagementViewController。
-    else if (logical == kSectionModel) {
+    else if (logical == kSectionModel && indexPath.row == 0) {
         ModelManagementViewController *mm = [[[ModelManagementViewController alloc] init] autorelease];
         [self.navigationController pushViewController:mm animated:YES];
     }
@@ -1593,6 +1628,11 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 - (IBAction)_enableVisionToolToggle:(UISwitch *)sw
 {
     [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:SettingsKeyEnableVisionTool];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+- (IBAction)_enableLocationToolToggle:(UISwitch *)sw
+{
+    [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:SettingsKeyEnableLocationTool];
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
 // v261025-13: agent-style tool call display toggles.

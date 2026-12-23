@@ -73,7 +73,9 @@ iOS6AIChat_FILES = \
     iOS6AIChat/Controllers/CharacterManagementViewController.m \
     iOS6AIChat/Controllers/CharacterAddViewController.m \
     iOS6AIChat/Controllers/LogViewController.m \
-    iOS6AIChat/Controllers/DrawerViewController.m
+    iOS6AIChat/Controllers/DrawerViewController.m \
+    iOS6AIChat/Services/LocationService.m \
+    iOS6AIChat/Controllers/ImageViewerViewController.m
 
 # === Info.plist (source — Theos merges in standard fields) ===============
 iOS6AIChat_INFOPLIST_FILE = iOS6AIChat/Resources/iOS6AIChat-Info.plist
@@ -84,7 +86,7 @@ iOS6AIChat_INFOPLIST_FILE = iOS6AIChat/Resources/iOS6AIChat-Info.plist
 iOS6AIChat_PREFIX_HEADER = iOS6AIChat/iOS6AIChat-Prefix.pch
 
 # === Frameworks ==========================================================
-iOS6AIChat_FRAMEWORKS = UIKit Foundation CoreGraphics CoreText CFNetwork
+iOS6AIChat_FRAMEWORKS = UIKit Foundation CoreGraphics CoreText CFNetwork CoreLocation
 # v261103-25: mbedTLS 源文件直接编译（不用静态库）
 # v261113: 共享 C 层（SSE 解析器等）
 iOS6AIChat_C_FILES = $(shell ls mbedtls/src/*.c 2>/dev/null) shared/sse.c shared/openai_api.c shared/tool_call.c shared/markdown_ast.c
@@ -108,7 +110,7 @@ iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fno-objc-exceptions \
         -IiOS6AIChat/Views -IiOS6AIChat/Controllers -IiOS6AIChat/Resources \
         -Ishared \
         -Imbedtls/include -Imbedtls/include/mbedtls -Imbedtls/src
-iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText -framework CFNetwork -framework Security
+iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText -framework CFNetwork -framework Security -framework CoreLocation -lz
 
 # === 扁平重构测试变体 (v261216) ==========================================
 # 默认（不传参）构建 = 正式版，行为与历史版本完全一致（isFlatUI 跟随系统）。

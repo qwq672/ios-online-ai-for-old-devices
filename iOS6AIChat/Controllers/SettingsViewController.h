@@ -61,6 +61,8 @@ extern NSString *const SettingsKeyEnableTimeTool;
 extern NSString *const SettingsKeyEnableDeviceInfoTool;
 // v261103-32: 自主视觉工具 — AI 自行获取网络图片并解析
 extern NSString *const SettingsKeyEnableVisionTool;
+// v261223-1: GPS 定位工具 — AI 调用 get_location 获取经纬度、海拔与地址（默认 OFF）
+extern NSString *const SettingsKeyEnableLocationTool;
 
 // v261103-1: show suggestion chips + welcome greeting on empty new
 // conversations (default ON). When OFF, the empty placeholder still

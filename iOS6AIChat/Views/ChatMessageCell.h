@@ -32,6 +32,11 @@
 - (void)chatCell:(ChatMessageCell *)cell didTapVariantArrow:(Message *)message direction:(NSInteger)direction;  // -1 = prev, +1 = next
 // v261025-8: the user tapped the generated image — open the full-screen viewer.
 - (void)chatCellDidTapGeneratedImage:(ChatMessageCell *)cell message:(Message *)message;
+// v261223-1: tap a thumbnail in the strip. source 0 = message.images (data URLs),
+// source 1 = [message allGeneratedImageFileNames].
+- (void)chatCell:(ChatMessageCell *)cell didTapImageAtIndex:(NSUInteger)index source:(NSInteger)source;
+// v261223-1: tap a markdown image link (remote URL string) to view full-screen.
+- (void)chatCell:(ChatMessageCell *)cell didTapRemoteImageURL:(NSString *)imageURL;
 @end
 
 @interface ChatMessageCell : UITableViewCell

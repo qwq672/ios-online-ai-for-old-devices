@@ -28,6 +28,7 @@
 #import "ChatDocument.h"
 #import "ChatTextView.h"
 #import "Logger.h"
+#import "ChatImageSupport.h"
 #include <math.h>
 
 #pragma mark - Image caches
@@ -811,68 +812,97 @@ static NSDateFormatter *gTimeFormatter = nil;
     }
     [_imageViews removeAllObjects];
 
-    if ([message.images isKindOfClass:[NSArray class]] && [message.images count] > 0) {
-        [_thumbHairlineUIColor release];
-        _thumbHairlineUIColor = [[iOS6Theme hairlineColor] retain];
-        UIColor *borderForThumb = _thumbHairlineUIColor;
-        NSUInteger borderHash = [borderForThumb hash];
-        NSUInteger imgCount = MIN([message.images count], (NSUInteger)3);
-        for (NSUInteger i = 0; i < imgCount; i++) {
-            NSString *dataUrl = [message.images objectAtIndex:i];
-            UIImageView *iv = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
-            iv.contentMode = UIViewContentModeScaleAspectFill;
-            iv.backgroundColor = [iOS6Theme codeBackgroundColor];
-            iv.tag = 9000 + (NSInteger)i;
-            [_bubble addSubview:iv];
-            [_imageViews addObject:iv];
+    {
+        NSArray *genFiles = [message allGeneratedImageFileNames];
+        NSArray *userImages = [message.images isKindOfClass:[NSArray class]] ? message.images : nil;
+        NSUInteger userImgCount = [userImages count];
+        NSUInteger total = AIStripTotalCount(genFiles, userImgCount);
+        if (total > 0) {
+            [_thumbHairlineUIColor release];
+            _thumbHairlineUIColor = [[iOS6Theme hairlineColor] retain];
+            UIColor *borderForThumb = _thumbHairlineUIColor;
+            NSUInteger borderHash = [borderForThumb hash];
+            NSString *msgIDStr = message.messageID ?: @"";
+            for (NSUInteger i = 0; i < total; i++) {
+                NSUInteger itemIndex = 0;
+                NSInteger src = AIStripItemSource(i, genFiles, &itemIndex);
+                UIImageView *iv = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
+                iv.contentMode = UIViewContentModeScaleAspectFill;
+                iv.backgroundColor = [iOS6Theme codeBackgroundColor];
+                iv.tag = 9000 + (NSInteger)i;
+                iv.userInteractionEnabled = YES;
+                UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+                    initWithTarget:self action:@selector(_thumbTapped:)];
+                [iv addGestureRecognizer:tap];
+                [tap release];
+                [_bubble addSubview:iv];
+                [_imageViews addObject:iv];
 
-            NSString *cacheKey = [NSString stringWithFormat:@"%@_%d_%lu",
-                                  message.messageID, (int)i, (unsigned long)borderHash];
-            __block UIImageView *capturedIV = [iv retain];
-            NSInteger expectedTag = iv.tag;
-            __block NSString *capturedMsgID = [message.messageID copy];
-            [ChatMessageCell bakedThumbnailForDataURL:dataUrl
-                                                  key:cacheKey
-                                          borderColor:borderForThumb
-                                             callback:^(UIImage *img) {
-                NSString *currentKey = self->_currentMessageKey;
-                BOOL stale = ![currentKey isEqualToString:capturedMsgID]
-                          || capturedIV.tag != expectedTag;
-                if (stale) {
+                NSString *srcStr = nil;
+                NSString *cacheKey = nil;
+                BOOL isFile = NO;
+                if (src == 1 && itemIndex < [genFiles count]) {
+                    NSString *fileName = [genFiles objectAtIndex:itemIndex];
+                    srcStr = [Message absolutePathForGeneratedImage:fileName];
+                    isFile = YES;
+                    cacheKey = [NSString stringWithFormat:@"genthumb_%@_%lu", fileName, (unsigned long)borderHash];
+                } else if (src == 0 && itemIndex < userImgCount) {
+                    id raw = [userImages objectAtIndex:itemIndex];
+                    if ([raw isKindOfClass:[NSString class]]) {
+                        srcStr = (NSString *)raw;
+                        isFile = NO;
+                        cacheKey = [NSString stringWithFormat:@"%@_%lu_%lu_%lu",
+                                    msgIDStr, (unsigned long)itemIndex,
+                                    (unsigned long)[srcStr hash], (unsigned long)borderHash];
+                    }
+                }
+
+                __block UIImageView *capturedIV = [iv retain];
+                NSInteger expectedTag = iv.tag;
+                __block NSString *capturedMsgID = [msgIDStr copy];
+                AIRequestBakedThumbnail(gThumbCache, srcStr, isFile, cacheKey, borderForThumb, ^(UIImage *img) {
+                    NSString *currentKey = self->_currentMessageKey;
+                    BOOL stale = ![currentKey isEqualToString:capturedMsgID]
+                              || capturedIV.tag != expectedTag;
+                    if (stale) {
+                        [capturedIV release];
+                        [capturedMsgID release];
+                        return;
+                    }
+                    if (img) {
+                        capturedIV.image = img;
+                        capturedIV.backgroundColor = [UIColor clearColor];
+                    } else {
+                        capturedIV.backgroundColor = [iOS6Theme secondaryTextColor];
+                    }
                     [capturedIV release];
                     [capturedMsgID release];
-                    return;
-                }
-                if (img) {
-                    capturedIV.image = img;
-                } else {
-                    capturedIV.backgroundColor = [iOS6Theme secondaryTextColor];
-                }
-                [capturedIV release];
-                [capturedMsgID release];
-            }];
+                });
+            }
         }
     }
 
-    // ---- 生图结果 ----
-    if ([message isImageGenResult]) {
-        NSString *absPath = [Message absolutePathForGeneratedImage:message.generatedImagePath];
+    // ---- 生图结果大图（仅 1 张生成图时显示） ----
+    NSArray *genFilesForBig = [message allGeneratedImageFileNames];
+    if ([genFilesForBig count] == 1) {
+        NSString *firstFile = [genFilesForBig objectAtIndex:0];
+        NSString *absPath = [Message absolutePathForGeneratedImage:firstFile];
         _generatedImageView.hidden = NO;
-        __block NSString *capturedMsgID = [message.messageID copy];
+        _generatedImageView.image = nil;
+        _generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
+        NSString *loadKey = [NSString stringWithFormat:@"gen_%@_%@", message.messageID ?: @"", firstFile];
+        NSString *msgKeyCopy = [NSString stringWithString:_currentMessageKey ?: @""];
         [ChatMessageCell decodeImageWithFile:absPath
-                                         key:message.messageID
+                                         key:loadKey
                                     callback:^(UIImage *img) {
             NSString *currentKey = self->_currentMessageKey;
-            if (![currentKey isEqualToString:capturedMsgID]) {
-                [capturedMsgID release];
-                return;
-            }
+            if (![currentKey isEqualToString:msgKeyCopy] || self->_generatedImageView.hidden) return;
             if (img) {
                 self->_generatedImageView.image = img;
+                self->_generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
             } else {
                 self->_generatedImageView.backgroundColor = [iOS6Theme secondaryTextColor];
             }
-            [capturedMsgID release];
         }];
     } else {
         _generatedImageView.hidden = YES;
@@ -1015,9 +1045,14 @@ static NSDateFormatter *gTimeFormatter = nil;
         } else if (item.type == ChatLayoutItemTypeImageStrip) {
             NSArray *rects = item.thumbRects;
             NSUInteger n = MIN([rects count], [_imageViews count]);
-            for (NSUInteger k = 0; k < n; k++) {
+            for (NSUInteger k = 0; k < [_imageViews count]; k++) {
                 UIView *iv = [_imageViews objectAtIndex:k];
-                iv.frame = [[rects objectAtIndex:k] CGRectValue];
+                if (k < n) {
+                    iv.hidden = NO;
+                    iv.frame = [[rects objectAtIndex:k] CGRectValue];
+                } else {
+                    iv.hidden = YES;
+                }
             }
         }
     }
@@ -1131,6 +1166,14 @@ static NSDateFormatter *gTimeFormatter = nil;
     if (!url) return;
     NSString *scheme = [[url scheme] lowercaseString];
     if (scheme.length == 0) return;
+    if ([scheme isEqualToString:@"aichat-img"]) {
+        NSString *imgURL = AIImageURLFromLink(url);
+        if (imgURL.length > 0 && [_delegate respondsToSelector:
+                @selector(chatCell:didTapRemoteImageURL:)]) {
+            [_delegate chatCell:self didTapRemoteImageURL:imgURL];
+        }
+        return;
+    }
     if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] ||
         [scheme isEqualToString:@"mailto"]) {
         [[UIApplication sharedApplication] openURL:url];
@@ -1205,6 +1248,22 @@ static NSDateFormatter *gTimeFormatter = nil;
     if (_delegate && [_delegate respondsToSelector:
             @selector(chatCellDidTapGeneratedImage:message:)]) {
         [_delegate chatCellDidTapGeneratedImage:self message:_message];
+    }
+}
+
+- (void)_thumbTapped:(UITapGestureRecognizer *)gr
+{
+    UIView *v = gr.view;
+    if (!v || !_message) return;
+    NSInteger tag = v.tag;
+    if (tag < 9000) return;
+    NSUInteger stripIndex = (NSUInteger)(tag - 9000);
+    NSArray *genFiles = [_message allGeneratedImageFileNames];
+    NSUInteger itemIndex = 0;
+    NSInteger source = AIStripItemSource(stripIndex, genFiles, &itemIndex);
+    if (_delegate && [_delegate respondsToSelector:
+            @selector(chatCell:didTapImageAtIndex:source:)]) {
+        [_delegate chatCell:self didTapImageAtIndex:itemIndex source:source];
     }
 }
 

@@ -13,6 +13,7 @@
 #import "Logger.h"
 // v261025-11: SettingsKeyImageGenFeatureEnabled (global image-gen switch).
 #import "SettingsViewController.h"
+#import "ImageViewerViewController.h"
 #import <QuartzCore/QuartzCore.h>
 
 NSString *const ComposerViewSendMessageNotification = @"ComposerViewSendMessageNotification";
@@ -1123,6 +1124,16 @@ typedef struct {
             cell.backgroundColor = [UIColor darkGrayColor];
             cell.layer.cornerRadius = 5.0f;
         }
+        // 透明预览按钮垫在缩略图上方、删除按钮下方（后添加的 del 在更上层，
+        // 点右上角 X 不会误触预览）。
+        UIButton *previewBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        previewBtn.frame = CGRectMake(0, 0, side, side);
+        previewBtn.tag = (NSInteger)i;
+        previewBtn.backgroundColor = [UIColor clearColor];
+        [previewBtn addTarget:self action:@selector(_previewThumbTapped:)
+              forControlEvents:UIControlEventTouchUpInside];
+        [cell addSubview:previewBtn];
+
         // 删除按钮（右上角 X）
         UIButton *del = [UIButton buttonWithType:UIButtonTypeCustom];
         del.frame = CGRectMake(side - 18, -2, 20, 20);
@@ -1141,6 +1152,47 @@ typedef struct {
     }
     [_thumbStrip setContentSize:CGSizeMake(x, kThumbStripH)];
     [self setNeedsLayout];
+}
+
+- (void)_previewThumbTapped:(UIButton *)sender
+{
+    NSUInteger idx = (NSUInteger)sender.tag;
+    NSUInteger count = [_pendingImages count];
+    if (count == 0) return;
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; i++) {
+        id du = [_pendingImages objectAtIndex:i];
+        if ([du isKindOfClass:[NSString class]]) {
+            [items addObject:@{@"dataURL": du}];
+        } else if (i < [_pendingThumbs count]) {
+            id th = [_pendingThumbs objectAtIndex:i];
+            if ([th isKindOfClass:[UIImage class]]) [items addObject:@{@"image": th}];
+        }
+    }
+    if (items.count == 0) return;
+    // Walk up responder chain to the presenting view controller.
+    UIViewController *presenter = nil;
+    UIResponder *r = [self nextResponder];
+    while (r) {
+        if ([r isKindOfClass:[UIViewController class]]) {
+            presenter = (UIViewController *)r;
+            break;
+        }
+        r = [r nextResponder];
+    }
+    if (!presenter) {
+        for (UIWindow *w in [[UIApplication sharedApplication] windows]) {
+            if (w.rootViewController) { presenter = w.rootViewController; break; }
+        }
+    }
+    if (!presenter) return;
+    // Present on top of any currently presented VC so it covers keyboard chrome.
+    UIViewController *top = presenter;
+    while (top.presentedViewController) top = top.presentedViewController;
+    NSInteger startIndex = (NSInteger)MIN(idx, (NSUInteger)(items.count - 1));
+    [ImageViewerViewController presentFromViewController:top
+                                                   items:items
+                                            initialIndex:startIndex];
 }
 
 - (void)_removeThumbTapped:(UIButton *)sender

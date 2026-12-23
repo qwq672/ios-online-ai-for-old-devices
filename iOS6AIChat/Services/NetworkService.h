@@ -61,6 +61,14 @@
 @property (nonatomic, copy)   NSString *autonomousFetchURL;
 @property (nonatomic, copy)   NSString *autonomousFetchKey;
 
+// v261223-1: vision context snapshots for tools (get_image) so the model can
+// look at images generated earlier in this chat or sent by the user earlier.
+// Both arrays are newest-first:
+//   contextGeneratedImagePaths : absolute file paths (Documents/genimg/...)
+//   contextRecentUserImages    : "data:image/...;base64,..." strings
+@property (nonatomic, copy)   NSArray *contextGeneratedImagePaths;
+@property (nonatomic, copy)   NSArray *contextRecentUserImages;
+
 // Kick off a streaming chat completion.
 - (BOOL)streamChatWithUseTransit:(BOOL)useTransit
                        transitURL:(NSString *)transitURL
@@ -245,6 +253,14 @@ didReceiveToolCallForConversationID:(NSString *)conversationID
 - (void)networkService:(NetworkService *)svc
 didGenerateImageForConversationID:(NSString *)conversationID
             imageDataURL:(NSString *)imageDataURL;
+// v261223-1: preferred callback — NetworkService has ALREADY written the
+// image file to Documents/genimg/<fileName>; the delegate only needs to
+// attach `fileName` to the current assistant message's generatedImagePaths
+// (keeping base64 out of persisted message.images).
+- (void)networkService:(NetworkService *)svc
+didGenerateImageForConversationID:(NSString *)conversationID
+           imageDataURL:(NSString *)imageDataURL
+               fileName:(NSString *)fileName;
 // Fired when the service has finished collecting tool_calls and is
 // about to execute them and re-launch the stream. Useful for showing
 // "Running tool..." status.

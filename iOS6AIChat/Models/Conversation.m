@@ -34,9 +34,14 @@
 
     // Derive title from the first user message (first ~20 chars).
     if (message.isUser && (_title == nil || [_title isEqualToString:NSLocalizedString(@"New Chat", nil)])) {
-        NSString *raw = message.content;
-        if ([raw length] > 20) raw = [[raw substringToIndex:20] stringByAppendingString:@"…"];
-        self.title = raw;
+        NSString *raw = [message.content isKindOfClass:[NSString class]] ? message.content : nil;
+        NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length == 0 && [message.images count] > 0) {
+            self.title = NSLocalizedString(@"[图片]", nil);
+        } else {
+            if ([raw length] > 20) raw = [[raw substringToIndex:20] stringByAppendingString:@"…"];
+            self.title = raw.length > 0 ? raw : NSLocalizedString(@"New Chat", nil);
+        }
     }
 }
 

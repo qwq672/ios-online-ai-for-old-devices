@@ -33,6 +33,11 @@ typedef enum {
 // content (if non-empty) renders as a small caption under the image
 // (typically the prompt the user typed).
 @property (nonatomic, copy)   NSString     *generatedImagePath;
+// v261223-1: supports multiple generated images in one assistant message
+// (e.g. LLM called generate_image more than once). Stores bare file names
+// under Documents/genimg/. generatedImagePath is kept as the first file
+// for backwards compatibility with older readers.
+@property (nonatomic, retain) NSArray      *generatedImagePaths;
 
 // v261025-6: variant pager — when the user taps "重新生成", the OLD AI
 // response (content + thinking) is snapshot into a variant dict and pushed
@@ -60,6 +65,10 @@ typedef enum {
 // no image. The file may not exist (e.g. conversation moved between
 // devices via export) — callers must handle a nil UIImage.
 + (NSString *)absolutePathForGeneratedImage:(NSString *)fileName;
+
+// Returns all generated image file names for this message (combines
+// generatedImagePaths and legacy generatedImagePath without duplicates).
+- (NSArray *)allGeneratedImageFileNames;
 
 // v261025-6: variant helpers.
 // Push the current LIVE content+thinking onto variants array (used when

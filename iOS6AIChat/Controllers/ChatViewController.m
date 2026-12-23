@@ -36,6 +36,8 @@
 // in the send guard (model list empty check).
 #import "ModelManagementViewController.h"
 #import "DrawerViewController.h"
+#import "ImageViewerViewController.h"
+#import "ChatImageSupport.h"
 #import "Logger.h"
 #import "DiagConfig.h"      // v261213-DIAG: 诊断开关（默认全关）
 // v261025-8: base64 decode of the image-generation result.
@@ -58,58 +60,11 @@ static NSString *const kCellReuseID = @"ChatMessageCell";
 // "正在执行搜索"被红色角标遮挡）。改为恒定高度，只切 hidden 与 origin.y。
 static CGFloat const kSearchStatusHeight = 24.0f;
 
-#pragma mark - v261025-8: full-screen generated-image viewer
-
-// Minimal tap-to-dismiss image viewer (iOS 6 compatible, MRC). Presented
-// modally when the user taps a generated image bubble.
-@interface GenImageViewerController : UIViewController
-@property (nonatomic, retain) UIImage *image;
-@end
-
-@implementation GenImageViewerController
-@synthesize image=_image;
-
-- (void)loadView
-{
-    CGRect frame = [UIScreen mainScreen].applicationFrame;
-    self.view = [[[UIView alloc] initWithFrame:frame] autorelease];
-    self.view.backgroundColor = [UIColor blackColor];
-    UIImageView *iv = [[[UIImageView alloc] initWithFrame:self.view.bounds] autorelease];
-    iv.contentMode = UIViewContentModeScaleAspectFit;
-    iv.autoresizingMask = (UIViewAutoresizingFlexibleWidth |
-                           UIViewAutoresizingFlexibleHeight);
-    iv.image = _image;
-    iv.backgroundColor = [UIColor blackColor];
-    [self.view addSubview:iv];
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(_dismissTapped)];
-    tap.numberOfTapsRequired = 1;
-    [self.view addGestureRecognizer:tap];
-    [tap release];
-}
-
-- (void)_dismissTapped
-{
-    // iOS 6-safe dismissal.
-    [self dismissModalViewControllerAnimated:YES];
-}
-
-- (BOOL)wantsFullScreenLayout { return YES; }
-
-- (void)dealloc
-{
-    [_image release];
-    [super dealloc];
-}
-
-@end
+#pragma mark - ChatViewController
 
 @interface ChatViewController ()
 @property (nonatomic, retain) ComposerView *composer;
 @property (nonatomic, assign) CGFloat lastKeyboardHeight;
-// v261103-19: -1200 带图重试标志。第一次 -1200 时带图重试一次（应对
-// keep-alive 竞态），第二次 -1200 才剥离图片纯文本重试。
-@property (nonatomic, assign) BOOL imageRetryTried;
 @property (nonatomic, retain) UIView *searchStatusView;
 @property (nonatomic, retain) UILabel *searchStatusLabel;
 // v261025-1: instance-level refresh throttle. It used to be a `static`
@@ -1578,10 +1533,12 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                     CFStringRef _genUuidStr = CFUUIDCreateString(kCFAllocatorDefault, _genUuid);
                     CFRelease(_genUuid);
                     NSString *_genUid = [(NSString *)_genUuidStr autorelease];
-                    NSString *fileName = [NSString stringWithFormat:@"gen-%@.png", _genUid];
+                    NSString *ext = validPNG ? @"png" : (validJPEG ? @"jpg" : @"gif");
+                    NSString *fileName = [NSString stringWithFormat:@"gen-%@.%@", _genUid, ext];
                     NSString *path = [genDir stringByAppendingPathComponent:fileName];
                     if ([pngData writeToFile:path atomically:YES]) {
                         capturedMsg.generatedImagePath = fileName;
+                        capturedMsg.generatedImagePaths = [NSArray arrayWithObject:fileName];
                         // Keep the prompt as the bubble's caption.
                         capturedMsg.content = capturedPrompt;
                         [[Logger sharedLogger] info:[NSString stringWithFormat:
@@ -1989,20 +1946,51 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         if (m.isUser && m.images && [m.images count] > 0 && !isMostRecentImage) {
             Message *slim = [m copy];
             slim.images = nil;
-            slim.content = [NSString stringWithFormat:@"[图片] %@", slim.content ?: @""];
+            slim.content = [NSString stringWithFormat:@"[历史图片 — 可调用 get_image(source=user_images) 查看] %@", slim.content ?: @""];
             [messages addObject:slim];
             [slim release];
         } else {
             [messages addObject:m];
         }
     }
+
+    // v261223-1: snapshot newest-first generated-image paths & user images for
+    // get_image tool (自主视觉). Independent of composer webSearch toggle.
+    NSMutableArray *ctxGenPaths = [NSMutableArray array];
+    NSMutableArray *ctxUserImgs = [NSMutableArray array];
+    for (NSInteger i = (NSInteger)[_conversation.messages count] - 1; i >= 0; i--) {
+        Message *m = [_conversation.messages objectAtIndex:i];
+        if (m == assistantMsg) continue;
+        if (!m.isUser) {
+            NSArray *files = [m allGeneratedImageFileNames];
+            for (NSString *fn in files) {
+                if ([ctxGenPaths count] >= 16) break;
+                NSString *absP = [Message absolutePathForGeneratedImage:fn];
+                if (absP && ![ctxGenPaths containsObject:absP]) {
+                    [ctxGenPaths addObject:absP];
+                }
+            }
+        } else if (m.isUser && [m.images isKindOfClass:[NSArray class]]) {
+            NSArray *uimgs = m.images;
+            for (NSInteger u = (NSInteger)[uimgs count] - 1; u >= 0; u--) {
+                if ([ctxUserImgs count] >= 12) break;
+                id du = [uimgs objectAtIndex:(NSUInteger)u];
+                if ([du isKindOfClass:[NSString class]] && [(NSString *)du length] > 0) {
+                    [ctxUserImgs addObject:du];
+                }
+            }
+        }
+    }
+    _networkService.contextGeneratedImagePaths = ctxGenPaths;
+    _networkService.contextRecentUserImages = ctxUserImgs;
+
     // Tie the `thinking` parameter to BOTH:
     // 1. Deep thinking button ON (user wants reasoning)
     // 2. AND modelSupportsThinking ON (model supports it)
     // Either OFF → don't send `thinking` parameter.
     _networkService.thinkingEnabled = deepThinking;
     if (webSearch) {
-        [self _showSearchStatus:@"AI 可调用搜索工具"];
+        [self _showSearchStatus:@"AI 可调用工具"];
         // New tool_calls entry point.
         [_networkService streamChatWithUseTransit:useTransit
                                         transitURL:transitURL
@@ -2083,26 +2071,86 @@ didReceiveToolCallStartedForConversationID:(NSString *)conversationID
 {
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
     [self _armStreamWatchdog];
-    [self _showSearchStatus:@"正在执行搜索…"];
+    [self _showSearchStatus:@"正在执行工具…"];
 }
 
+- (void)_appendGeneratedImageFileNameToCurrentAssistant:(NSString *)fileName
+{
+    if (![fileName isKindOfClass:[NSString class]] || fileName.length == 0) return;
+    if ([_conversation.messages count] == 0) return;
+    Message *lastMsg = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
+    if (![lastMsg isAssistant]) return;
+    NSMutableArray *paths = [NSMutableArray array];
+    if ([lastMsg.generatedImagePaths isKindOfClass:[NSArray class]]) {
+        for (id obj in lastMsg.generatedImagePaths) {
+            if ([obj isKindOfClass:[NSString class]] && [(NSString *)obj length] > 0
+                && ![paths containsObject:obj]) {
+                [paths addObject:obj];
+            }
+        }
+    }
+    if (![paths containsObject:fileName]) [paths addObject:fileName];
+    lastMsg.generatedImagePaths = paths;
+    lastMsg.generatedImagePath = [paths objectAtIndex:0];
+    [[ConversationStore sharedStore] saveConversation:_conversation];
+    [ChatMessageCell invalidateHeightCache];
+    [self _refreshLastRowForce:YES];
+}
+
+// v261223-1: preferred callback — NetworkService already wrote Documents/genimg/<fileName>.
+- (void)networkService:(NetworkService *)svc
+didGenerateImageForConversationID:(NSString *)conversationID
+            imageDataURL:(NSString *)imageDataURL
+               fileName:(NSString *)fileName
+{
+    [self _armStreamWatchdog];
+    if (![conversationID isEqualToString:_conversation.conversationID]) return;
+    if ([fileName isKindOfClass:[NSString class]] && fileName.length > 0) {
+        [self _appendGeneratedImageFileNameToCurrentAssistant:fileName];
+        return;
+    }
+    // No fileName (unexpected) — fall back to decoding imageDataURL.
+    if ([imageDataURL isKindOfClass:[NSString class]] && imageDataURL.length > 0) {
+        [self networkService:svc didGenerateImageForConversationID:conversationID imageDataURL:imageDataURL];
+    }
+}
+
+// Legacy 3-arg callback fallback: decode base64 → persist to Documents/genimg/<uuid>.<ext>
+// so generated images are NEVER stuffed into persisted Message.images as base64.
 - (void)networkService:(NetworkService *)svc
 didGenerateImageForConversationID:(NSString *)conversationID
             imageDataURL:(NSString *)imageDataURL
 {
     [self _armStreamWatchdog];
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
-    if (!imageDataURL || imageDataURL.length == 0) return;
+    if (![imageDataURL isKindOfClass:[NSString class]] || imageDataURL.length == 0) return;
     if ([_conversation.messages count] == 0) return;
-    // Append the generated image to the last assistant message so it
-    // displays in the chat bubble.
-    Message *lastMsg = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
-    if ([lastMsg isAssistant]) {
-        NSMutableArray *images = [NSMutableArray arrayWithArray:lastMsg.images ?: @[]];
-        [images addObject:imageDataURL];
-        lastMsg.images = images;
-        [[ConversationStore sharedStore] saveConversation:_conversation];
-        [self _refreshLastRowForce:YES];
+
+    NSRange comma = [imageDataURL rangeOfString:@","];
+    if (comma.location == NSNotFound) return;
+    NSString *header = [imageDataURL substringToIndex:comma.location];
+    NSString *b64 = [imageDataURL substringFromIndex:comma.location + 1];
+    NSData *imgData = [NSData dataFromBase64String:b64];
+    if (imgData.length == 0) return;
+    NSString *ext = ([header rangeOfString:@"jpeg" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                     [header rangeOfString:@"jpg" options:NSCaseInsensitiveSearch].location != NSNotFound)
+                    ? @"jpg" : (([header rangeOfString:@"gif" options:NSCaseInsensitiveSearch].location != NSNotFound) ? @"gif" : @"png");
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if ([dirs count] == 0) return;
+    NSString *genDir = [[dirs objectAtIndex:0] stringByAppendingPathComponent:@"genimg"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:genDir
+                             withIntermediateDirectories:YES
+                                                attributes:nil
+                                                     error:nil];
+    CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
+    CFStringRef uuidStr = uuid ? CFUUIDCreateString(kCFAllocatorDefault, uuid) : NULL;
+    NSString *fileName = uuidStr ? [NSString stringWithFormat:@"gen-%@.%@", (NSString *)uuidStr, ext] : nil;
+    if (uuidStr) CFRelease(uuidStr);
+    if (uuid) CFRelease(uuid);
+    if (fileName.length == 0) return;
+    NSString *fullPath = [genDir stringByAppendingPathComponent:fileName];
+    if ([imgData writeToFile:fullPath atomically:YES]) {
+        [self _appendGeneratedImageFileNameToCurrentAssistant:fileName];
     }
 }
 
@@ -2244,58 +2292,13 @@ didFailForConversationID:(NSString *)conversationID
         @"networkService didFail conv=%@ code=%ld desc=%@",
         conversationID, (long)error.code,
         error.localizedDescription ?: @"(no desc)"]];
-    // v261103-10: if the error is -1200 (NSURLErrorSecureConnectionFailed)
-    // and the last user message has images, retry WITHOUT images. The -1200
-    // is caused by iOS 6's TLS negotiation failing on large request bodies
-    // (base64 image data makes the JSON body too big). Retrying without
-    // images lets the user at least get a text response.
+    // v261223-1: NEVER strip user images from history on failure — doing so
+    // silently destroyed the user's uploaded photos on transient TLS/network
+    // errors (and -1200 strip-retry discarded the user's image message).
+    // Keep images intact so the user can retry / regenerate / edit with them.
     if (error.code == -1200 || error.code == -1012) {
-        for (NSInteger i = [_conversation.messages count] - 1; i >= 0; i--) {
-            Message *m = [_conversation.messages objectAtIndex:i];
-            if ([m isUser] && m.images && [m.images count] > 0) {
-                [[Logger sharedLogger] info:[NSString stringWithFormat:
-                    @"NET ⚠ -1200 on image upload — retrying WITHOUT images (TLS can't handle large body on iOS 6)"]];
-                m.images = nil;
-                // Update the error text to explain what happened.
-                [_conversation updateLastAssistantMessageContent:
-                    @"⚠️ 图片上传失败（iOS 6 TLS 限制）— 已自动转为纯文本重试…"];
-                // Re-send the conversation (without the image).
-                _composer.isStreaming = NO;  // reset for retry
-                // Find the last user message and re-send
-                for (NSInteger j = [_conversation.messages count] - 1; j >= 0; j--) {
-                    Message *userMsg = [_conversation.messages objectAtIndex:j];
-                    if ([userMsg isUser]) {
-                        // v261129-fix: 先 copy 内容再 removeLastMessage ——
-                        // 若 userMsg 恰是被移除的最后一条，之后访问其 content
-                        // 就是 use-after-free。
-                        NSString *retryText = [userMsg.content copy] ?: @"";
-                        [_conversation removeLastMessage];
-                        [self _sendUserMessage:retryText];
-                        [retryText release];
-                        return;
-                    }
-                }
-                break;
-            }
-        }
-    }
-    // v261025-12: clear images from the last user message on failure.
-    // Root cause of "图片发送后所有后续消息都报同样错误，只能新建对话" bug:
-    // the image (base64) was appended to the conversation history BEFORE
-    // the send. On failure the message stays — so the NEXT send's context
-    // (built from _conversation.messages) still contains the large image
-    // base64, re-triggering the same connection failure. Only a new
-    // conversation (empty messages) cleared it. Fix: strip the images so
-    // subsequent text-only sends don't carry the failed image into context.
-    for (NSInteger i = [_conversation.messages count] - 1; i >= 0; i--) {
-        Message *m = [_conversation.messages objectAtIndex:i];
-        if ([m isUser] && m.images && [m.images count] > 0) {
-            [[Logger sharedLogger] info:[NSString stringWithFormat:
-                @"NET ✗ clearing %lu image(s) from failed user message to prevent context poison",
-                (unsigned long)[m.images count]]];
-            m.images = nil;
-            break;
-        }
+        errText = [errText stringByAppendingString:
+            NSLocalizedString(@"\n（图片已保留在消息中，可稍后重试、重新生成或编辑重发）", nil)];
     }
     self.pendingChunkText = nil;
     self.pendingThinkingText = nil;
@@ -2635,41 +2638,94 @@ didFailForConversationID:(NSString *)conversationID
     Message *userMsg = [_conversation.messages objectAtIndex:idx - 1];
     if (!userMsg.isUser) return;
     // Remove the current AI reply + everything after it.
+    BOOL wasImageGenReply = [message isImageGenResult];
     NSMutableArray *msgs = [NSMutableArray arrayWithArray:_conversation.messages];
     [_conversation.messages removeAllObjects];
     for (NSInteger i = 0; i < idx; i++) {
         [_conversation.messages addObject:[msgs objectAtIndex:i]];
     }
-    // Re-send the user message.
-    [self _sendUserMessage:userMsg.content
+    // Re-send the user message — only use image-gen mode if the reply being
+    // regenerated was itself an image-gen result (not whatever the composer
+    // toggle happens to be right now).
+    [self _sendUserMessage:userMsg.content ?: @""
                     images:userMsg.images
               deepThinking:[ComposerView deepThinkingEnabled]
                 webSearch:[ComposerView webSearchEnabled]
-                  imageGen:[ComposerView imageGenEnabled]];
+                  imageGen:wasImageGenReply];
 }
 
-// v261025-8: tap a generated image → full-screen viewer.
+// v261025-8 / v261223-1: tap generated image → full-screen ImageViewerViewController
+// (async load, pinch/double-tap zoom, swipe paging, save to album, share).
 - (void)chatCellDidTapGeneratedImage:(ChatMessageCell *)cell message:(Message *)message
 {
-    if (!message || ![message isImageGenResult]) return;
-    NSString *path = [Message absolutePathForGeneratedImage:message.generatedImagePath];
-    if (!path) {
-        [[Logger sharedLogger] warn:@"ChatVC gen-image viewer — path is nil (generatedImagePath empty?)"];
-        return;
+    NSArray *files = [message allGeneratedImageFileNames];
+    if ([files count] == 0) return;
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:[files count]];
+    for (NSString *fn in files) {
+        NSString *absPath = [Message absolutePathForGeneratedImage:fn];
+        if (absPath) [items addObject:@{@"path": absPath}];
     }
-    // v261116-18: 记录读取路径 + 文件是否存在
-    BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:path];
-    [[Logger sharedLogger] info:[NSString stringWithFormat:
-        @"ChatVC gen-image viewer — path=%@ exists=%d generatedImagePath=%@",
-        path, (int)exists, message.generatedImagePath]];
-    UIImage *img = [UIImage imageWithContentsOfFile:path];
-    if (!img) {
-        [[Logger sharedLogger] warn:@"ChatVC gen-image viewer — image file missing (or undecodable)"];
-        return;
+    if ([items count] == 0) return;
+    [ImageViewerViewController presentFromViewController:self
+                                                   items:items
+                                            initialIndex:0];
+}
+
+// v261223-1: tap a strip thumbnail. Rebuilds items in exact strip order so the
+// tapped thumbnail maps 1:1 to initialIndex and swiping browses all strip images.
+- (void)chatCell:(ChatMessageCell *)cell
+didTapImageAtIndex:(NSUInteger)index
+          source:(NSInteger)source
+{
+    Message *message = cell.message;
+    if (!message && cell) {
+        NSIndexPath *ip = [_tableView indexPathForCell:cell];
+        if (ip && ip.row >= 0 && ip.row < (NSInteger)[_conversation.messages count]) {
+            message = [_conversation.messages objectAtIndex:ip.row];
+        }
     }
-    GenImageViewerController *viewer = [[[GenImageViewerController alloc] init] autorelease];
-    viewer.image = img;
-    [self presentModalViewController:viewer animated:YES];
+    if (!message) return;
+
+    NSArray *genFiles = [message allGeneratedImageFileNames];
+    NSArray *userImages = [message.images isKindOfClass:[NSArray class]] ? message.images : nil;
+    NSUInteger total = AIStripTotalCount(genFiles, [userImages count]);
+    if (total == 0) return;
+
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:total];
+    NSInteger targetPos = -1;
+    for (NSUInteger s = 0; s < total; s++) {
+        NSUInteger itemIdx = 0;
+        NSInteger src = AIStripItemSource(s, genFiles, &itemIdx);
+        if (src == 1) {
+            if (itemIdx >= [genFiles count]) continue;
+            NSString *absPath = [Message absolutePathForGeneratedImage:[genFiles objectAtIndex:itemIdx]];
+            if (!absPath) continue;
+            if (source == 1 && itemIdx == index) targetPos = (NSInteger)[items count];
+            [items addObject:@{@"path": absPath}];
+        } else {
+            if (itemIdx >= [userImages count]) continue;
+            id du = [userImages objectAtIndex:itemIdx];
+            if (![du isKindOfClass:[NSString class]]) continue;
+            if (source == 0 && itemIdx == index) targetPos = (NSInteger)[items count];
+            [items addObject:@{@"dataURL": du}];
+        }
+    }
+    if ([items count] == 0) return;
+    if (targetPos < 0 || targetPos >= (NSInteger)[items count]) targetPos = 0;
+    [ImageViewerViewController presentFromViewController:self
+                                                   items:items
+                                            initialIndex:targetPos];
+}
+
+// v261223-1: tap markdown image link ([图片: ...] or image link) → view full-screen.
+- (void)chatCell:(ChatMessageCell *)cell didTapRemoteImageURL:(NSString *)imageURL
+{
+    (void)cell;
+    if (![imageURL isKindOfClass:[NSString class]] || imageURL.length == 0) return;
+    NSArray *items = @[@{@"url": imageURL}];
+    [ImageViewerViewController presentFromViewController:self
+                                                   items:items
+                                            initialIndex:0];
 }
 
 // v261025-6: user-message edit — pops an alert pre-filled with the user's
@@ -2824,6 +2880,14 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     // （若其仅被 messages 数组持有），之后读 targetMsg.images 就是 use-after-free，
     // 靠可见 cell 偶然 retain 才没崩。copy 一份 autorelease 快照，安全。
     NSArray *editImages = targetMsg.images ? [[targetMsg.images copy] autorelease] : nil;
+    // Preserve image-gen mode ONLY if the reply after this user message was a
+    // generated image (capture before removeAllObjects releases targetMsg/next).
+    BOOL editWasImageGen = NO;
+    if (targetIdx + 1 < (NSInteger)[_conversation.messages count]) {
+        Message *nextMsg = [_conversation.messages objectAtIndex:(NSUInteger)(targetIdx + 1)];
+        editWasImageGen = [nextMsg isImageGenResult];
+    }
+    NSString *safeEditedText = [editedText copy];
     // Truncate the conversation from targetIdx onward (drop the user msg + AI
     // reply + everything after).
     NSMutableArray *kept = [NSMutableArray array];
@@ -2839,11 +2903,12 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     // on next launch.
     [[ConversationStore sharedStore] saveConversation:_conversation];
     // Re-send the edited text as a fresh user message + AI placeholder.
-    [self _sendUserMessage:editedText
+    [self _sendUserMessage:safeEditedText
                    images:editImages
              deepThinking:[ComposerView deepThinkingEnabled]
                webSearch:[ComposerView webSearchEnabled]
-                 imageGen:[ComposerView imageGenEnabled]];
+                 imageGen:editWasImageGen];
+    [safeEditedText release];
     // Clear pending state.
     self.pendingEditMessageID = nil;
     self.pendingEditOriginalText = nil;

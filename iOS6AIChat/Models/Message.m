@@ -10,7 +10,8 @@
 @synthesize role=_role, content=_content, contentHTML=_contentHTML,
             createdAt=_createdAt, messageID=_messageID,
             variants=_variants, currentVariantIndex=_currentVariantIndex,
-            generatedImagePath=_generatedImagePath;
+            generatedImagePath=_generatedImagePath,
+            generatedImagePaths=_generatedImagePaths;
 
 + (Message *)messageWithRole:(MessageRole)role content:(NSString *)content
 {
@@ -21,8 +22,11 @@
     // v261204: NSUUID 是 iOS6+ 类，iOS5 验证版首次发消息即崩溃。CFUUIDCreate 全版本可用。
     CFUUIDRef _uuid = CFUUIDCreate(kCFAllocatorDefault);
     CFStringRef _uuidStr = CFUUIDCreateString(kCFAllocatorDefault, _uuid);
-    CFRelease(_uuid);
-    m.messageID = [(NSString *)_uuidStr autorelease];
+    if (_uuid) CFRelease(_uuid);
+    if (_uuidStr) {
+        m.messageID = (NSString *)_uuidStr;
+        CFRelease(_uuidStr);
+    }
     // v261025-6: default — no variants, live (currentVariantIndex = -1).
     m.variants = @[];
     m.currentVariantIndex = -1;
@@ -35,8 +39,28 @@
 // v261025-8: image-gen result message?
 - (BOOL)isImageGenResult
 {
-    return [_generatedImagePath isKindOfClass:[NSString class]]
-           && _generatedImagePath.length > 0;
+    return ([_generatedImagePath isKindOfClass:[NSString class]]
+            && _generatedImagePath.length > 0)
+           || [_generatedImagePaths count] > 0;
+}
+
+- (NSArray *)allGeneratedImageFileNames
+{
+    NSMutableArray *out = [NSMutableArray array];
+    if ([_generatedImagePaths isKindOfClass:[NSArray class]]) {
+        for (id obj in _generatedImagePaths) {
+            if ([obj isKindOfClass:[NSString class]] && [(NSString *)obj length] > 0
+                && ![out containsObject:obj]) {
+                [out addObject:obj];
+            }
+        }
+    }
+    if ([_generatedImagePath isKindOfClass:[NSString class]]
+        && _generatedImagePath.length > 0
+        && ![out containsObject:_generatedImagePath]) {
+        [out addObject:_generatedImagePath];
+    }
+    return out;
 }
 
 // v261025-8: sandbox-stable absolute path for a generated image file.
@@ -72,6 +96,7 @@
         // v261025-8: generated image file name (back-compat: nil on old
         // conversation files — the message then renders as plain text).
         _generatedImagePath = [[coder decodeObjectForKey:@"generatedImagePath"] copy];
+        _generatedImagePaths = [[coder decodeObjectForKey:@"generatedImagePaths"] retain];
         // v261025-6: variants + currentVariantIndex. Back-compat: if the
         // keys are missing (old conv file), default to empty + -1.
         NSArray *decodedVariants = [coder decodeObjectForKey:@"variants"];
@@ -105,6 +130,9 @@
     if (_generatedImagePath) {
         [coder encodeObject:_generatedImagePath    forKey:@"generatedImagePath"];
     }
+    if (_generatedImagePaths) {
+        [coder encodeObject:_generatedImagePaths   forKey:@"generatedImagePaths"];
+    }
     // v261025-6: variants + currentVariantIndex.
     [coder encodeObject:_variants                    forKey:@"variants"];
     [coder encodeInteger:(NSInteger)_currentVariantIndex
@@ -133,6 +161,7 @@
     copy.variants = _variants;
     copy.currentVariantIndex = _currentVariantIndex;
     copy.generatedImagePath = _generatedImagePath;
+    copy.generatedImagePaths = _generatedImagePaths;
     return copy;
 }
 
@@ -148,6 +177,7 @@
     [_images      release];
     [_variants    release];
     [_generatedImagePath release];
+    [_generatedImagePaths release];
     [super dealloc];
 }
 
