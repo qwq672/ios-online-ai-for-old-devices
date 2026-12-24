@@ -110,7 +110,7 @@ iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fno-objc-exceptions \
         -IiOS6AIChat/Views -IiOS6AIChat/Controllers -IiOS6AIChat/Resources \
         -Ishared \
         -Imbedtls/include -Imbedtls/include/mbedtls -Imbedtls/src
-iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText -framework CFNetwork -framework Security -framework CoreLocation -lz
+iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText -framework CFNetwork -framework Security -framework CoreLocation -framework ImageIO -lz
 
 # === 扁平重构测试变体 (v261216) ==========================================
 # 默认（不传参）构建 = 正式版，行为与历史版本完全一致（isFlatUI 跟随系统）。

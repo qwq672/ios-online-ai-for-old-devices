@@ -69,9 +69,11 @@ extern NSString *const ComposerViewSendMessageImagesKey;
 
 + (BOOL)deepThinkingEnabled;
 + (void)setDeepThinkingEnabled:(BOOL)enabled;
-// v261103-7: 分段推理 — controls agent-style multi-turn behavior.
-// ON: AI can call tools, see results, think, and answer in multiple
-// rounds (agent mode). OFF: single response only (simple chat mode).
+// 分段推理 — controls tool-loop depth (v261223-2: no longer a tool master switch).
+// ON: multi-turn agent — AI can call tools, inspect results and think across
+// up to 8 tool rounds before answering.
+// OFF: single-round tool mode — enabled tools (GPS / 看图 / 搜索等) still work
+// for 1 tool round, then the model must answer directly without tools.
 + (BOOL)segmentedReasoningEnabled;
 + (void)setSegmentedReasoningEnabled:(BOOL)enabled;
 + (BOOL)webSearchEnabled;

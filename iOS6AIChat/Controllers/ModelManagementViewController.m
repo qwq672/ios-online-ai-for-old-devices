@@ -985,7 +985,9 @@ enum {
     // tap-to-collapse / DetailDisclosure work without rebuilding from
     // scratch on every reload (and so we can find the disclosure button
     // reliably for hit-testing).
-    [_tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:kCellReuseID];
+    if ([_tableView respondsToSelector:@selector(registerClass:forCellReuseIdentifier:)]) {
+        [_tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:kCellReuseID];
+    }
     [self.view addSubview:_tableView];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(_themeChanged)
@@ -1121,7 +1123,11 @@ enum {
         l.backgroundColor = [UIColor clearColor];
         l.opaque = NO;
         l.adjustsFontSizeToFitWidth = YES;
-        l.minimumScaleFactor = 0.7f;
+        if ([l respondsToSelector:@selector(setMinimumScaleFactor:)]) {
+            l.minimumScaleFactor = 0.7f;
+        } else {
+            l.minimumFontSize = l.font.pointSize * 0.7f;
+        }
         [hv addSubview:l];
         // 编辑 button (right side).
         UIButton *edit = [UIButton buttonWithType:UIButtonTypeDetailDisclosure];

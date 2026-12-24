@@ -635,7 +635,7 @@ titleForFooterInSection:(NSInteger)section
         case kSectionModel:
             return NSLocalizedString(@"对话模型与生图模型都在「模型管理」里添加、分组、切换和测试（支持 智谱 / DeepSeek / Kimi / OpenAI / Anthropic / Ollama）。", nil);
         case kSectionWebSearch:
-            return NSLocalizedString(@"开关后 AI 自主决定是否调用 Tavily 搜索（tool_calls 模式）。结果数 1-8。", nil);
+            return NSLocalizedString(@"Tavily 搜索由输入框「联网搜索」开关控制（需填写上方 Key），结果数 1-8。「自主视觉」默认开启，AI 可查看图片链接、生成的图片与你发送的图片（需模型支持看图）。「GPS 定位」默认关闭，开启后 AI 可获取经纬度、海拔与地址。", nil);
         case kSectionAdvanced:
             return NSLocalizedString(@"流式输出关闭后等 AI 全部回复完才显示。", nil);
         default: return @"";
@@ -714,7 +714,11 @@ titleForFooterInSection:(NSInteger)section
     // stays 1 so a single line is enforced.
     l.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
     l.adjustsFontSizeToFitWidth = YES;
-    l.minimumScaleFactor = 0.7f;
+    if ([l respondsToSelector:@selector(setMinimumScaleFactor:)]) {
+        l.minimumScaleFactor = 0.7f;
+    } else {
+        l.minimumFontSize = l.font.pointSize * 0.7f;
+    }
     l.numberOfLines = 1;
     l.textColor = [iOS6Theme textColor];
     l.autoresizingMask = UIViewAutoresizingFlexibleRightMargin;
@@ -1073,29 +1077,31 @@ titleForFooterInSection:(NSInteger)section
         [cell.contentView addSubview:sw];
         return cell;
     }
-    // v261103-1: removed row 6 "显示搜索结果" toggle (feature removed from
-    // NetworkService — tool results are now NEVER shown inline in the chat
-    // bubble; only the gray :::tool "已..." frame is shown). Row count for
-    // kSectionWebSearch is now 6 (was 7). Falls through to row 2 (max
-    // results) below — but row 6 is no longer requested by tableView.
-    // v261103-32: 自主视觉工具开关（默认开启）；row 7: GPS 定位（默认关闭）
+    // v261223-1: row 6 自主视觉（默认开）、row 7 GPS 定位（默认关）；本组共 8 行。
     if (row == 6 || row == 7) {
         CGFloat H = 62.0f;
         CGFloat W = cell.contentView.bounds.size.width;
+        if (W < 200.0f) W = self.view.bounds.size.width;
+        if (W < 200.0f) W = 320.0f;
         UISwitch *sw = [[[UISwitch alloc] initWithFrame:CGRectMake(0, 0, 79, 27)] autorelease];
         CGFloat swW = sw.bounds.size.width;
         CGFloat swH = sw.bounds.size.height;
         CGFloat labelW = W - kPad - swW - kPad - 8;
+        if (labelW < 80.0f) labelW = 80.0f;
 
-        UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(kPad, 8, labelW, 22)];
+        UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(kPad, 7, labelW, 21)];
         titleLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
         titleLabel.textColor = [iOS6Theme textColor];
         titleLabel.backgroundColor = [UIColor clearColor];
         titleLabel.adjustsFontSizeToFitWidth = YES;
-        titleLabel.minimumScaleFactor = 0.75f;
+        if ([titleLabel respondsToSelector:@selector(setMinimumScaleFactor:)]) {
+            titleLabel.minimumScaleFactor = 0.75f;
+        } else {
+            titleLabel.minimumFontSize = titleLabel.font.pointSize * 0.75f;
+        }
         titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
 
-        UILabel *subLabel = [[UILabel alloc] initWithFrame:CGRectMake(kPad, 31, labelW, 24)];
+        UILabel *subLabel = [[UILabel alloc] initWithFrame:CGRectMake(kPad, 29, labelW, 29)];
         subLabel.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:11]];
         subLabel.textColor = [iOS6Theme secondaryTextColor];
         subLabel.backgroundColor = [UIColor clearColor];

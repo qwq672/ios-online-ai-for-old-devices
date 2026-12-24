@@ -1956,16 +1956,19 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 
     // v261223-1: snapshot newest-first generated-image paths & user images for
     // get_image tool (自主视觉). Independent of composer webSearch toggle.
+    // v261223-2: within one message files are appended oldest→newest, so walk
+    // them backwards too — tool contract is strictly index 1 = newest.
     NSMutableArray *ctxGenPaths = [NSMutableArray array];
     NSMutableArray *ctxUserImgs = [NSMutableArray array];
     for (NSInteger i = (NSInteger)[_conversation.messages count] - 1; i >= 0; i--) {
+        if ([ctxGenPaths count] >= 16 && [ctxUserImgs count] >= 12) break;
         Message *m = [_conversation.messages objectAtIndex:i];
         if (m == assistantMsg) continue;
         if (!m.isUser) {
             NSArray *files = [m allGeneratedImageFileNames];
-            for (NSString *fn in files) {
+            for (NSInteger fi = (NSInteger)[files count] - 1; fi >= 0; fi--) {
                 if ([ctxGenPaths count] >= 16) break;
-                NSString *absP = [Message absolutePathForGeneratedImage:fn];
+                NSString *absP = [Message absolutePathForGeneratedImage:[files objectAtIndex:(NSUInteger)fi]];
                 if (absP && ![ctxGenPaths containsObject:absP]) {
                     [ctxGenPaths addObject:absP];
                 }

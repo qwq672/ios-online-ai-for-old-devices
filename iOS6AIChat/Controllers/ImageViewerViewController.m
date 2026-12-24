@@ -94,11 +94,11 @@
 
     _pager = [[UIScrollView alloc] initWithFrame:b];
     _pager.pagingEnabled = YES;
+    _pager.bounces = NO;
     _pager.showsHorizontalScrollIndicator = NO;
     _pager.showsVerticalScrollIndicator = NO;
     _pager.delegate = self;
     _pager.backgroundColor = [UIColor blackColor];
-    if ([_pager respondsToSelector:@selector(setBouncesZoom:)]) _pager.bounces = NO;
     _pager.contentSize = CGSizeMake(b.size.width * [self.items count], b.size.height);
     [self.view addSubview:_pager];
 
@@ -123,7 +123,7 @@
         iv.userInteractionEnabled = YES;
         iv.backgroundColor = [UIColor clearColor];
 
-        UITapGestureRecognizer *oneTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(_toggleBars)];
+        UITapGestureRecognizer *oneTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(_toggleBars:)];
         oneTap.numberOfTapsRequired = 1;
         [iv addGestureRecognizer:oneTap];
         [oneTap release];
@@ -309,24 +309,22 @@
     if (self.shareButton) self.shareButton.frame = CGRectMake(bw - 216, 10, 76, 32);
 }
 
+// PhotoScroller-style fit: keep imageView's untransformed bounds equal to the
+// scroll view bounds (contentMode=ScaleAspectFit draws the image centered inside
+// it) and position purely via center. Never assign imageView.frame while a zoom
+// transform is applied — that corrupts bounds/center and causes pinch jitter.
 - (void)_fitImageViewInPage:(AIImageViewerPage *)page
 {
     CGSize boundsSize = page.zoomScroll.bounds.size;
     if (boundsSize.width <= 0 || boundsSize.height <= 0) return;
-    UIImage *img = page.image;
-    if (!img) {
-        page.imageView.frame = CGRectMake(0, 0, boundsSize.width, boundsSize.height);
-        page.zoomScroll.contentSize = boundsSize;
-        return;
+    if (page.zoomScroll.zoomScale != 1.0f) {
+        page.zoomScroll.zoomScale = 1.0f;
     }
-    CGFloat scale = MIN(boundsSize.width / img.size.width, boundsSize.height / img.size.height);
-    if (scale <= 0) scale = 1.0;
-    CGFloat w = floor(img.size.width * scale);
-    CGFloat h = floor(img.size.height * scale);
-    CGFloat x = floor((boundsSize.width - w) / 2.0);
-    CGFloat y = floor((boundsSize.height - h) / 2.0);
-    page.imageView.frame = CGRectMake(x, y, w, h);
-    page.zoomScroll.contentSize = CGSizeMake(boundsSize.width, boundsSize.height);
+    page.imageView.transform = CGAffineTransformIdentity;
+    page.imageView.bounds = CGRectMake(0, 0, boundsSize.width, boundsSize.height);
+    page.imageView.center = CGPointMake(boundsSize.width * 0.5f, boundsSize.height * 0.5f);
+    page.zoomScroll.contentSize = boundsSize;
+    page.zoomScroll.contentOffset = CGPointZero;
 }
 
 - (void)_updateTitle
@@ -347,8 +345,17 @@
     }
 }
 
-- (void)_toggleBars
+- (void)_toggleBars:(UITapGestureRecognizer *)gr
 {
+    // Tap on a failed image retries loading that page instead of toggling bars.
+    for (NSUInteger i = 0; i < [_pages count]; i++) {
+        AIImageViewerPage *p = [_pages objectAtIndex:i];
+        if (p.imageView == gr.view && p.loadFailed && !p.loading && !p.image) {
+            p.loadFailed = NO;
+            [self _loadPageAtIndex:(NSInteger)i];
+            return;
+        }
+    }
     BOOL hide = !self.topBar.hidden;
     self.topBar.hidden = hide;
     self.bottomBar.hidden = hide;
@@ -435,23 +442,35 @@
             data = [vcRef _decodeDataURLSync:dataURL];
             if (data) img = [[UIImage imageWithData:data] retain];
         } else if ([urlStr isKindOfClass:[NSString class]] && urlStr.length > 0) {
-            NSURL *u = [NSURL URLWithString:urlStr];
-            if (u) {
-                NSDictionary *hdrs = @{@"Accept": @"image/*,*/*;q=0.8", @"User-Agent": @"Mozilla/5.0 (iPhone)"};
-                NSError *err = nil;
-                NSInteger code = 0;
-                NSData *dl = [MbedTLSHTTPClient syncDataWithURL:u
-                                                        method:@"GET"
-                                                       headers:hdrs
-                                                          body:nil
-                                                       timeout:25.0
-                                                      maxBytes:30 * 1024 * 1024
-                                               responseHeaders:nil
-                                                    statusCode:&code
-                                                         error:&err];
-                if (dl && code >= 200 && code < 300) {
-                    data = dl;
-                    img = [[UIImage imageWithData:dl] retain];
+            NSString *uStr = [urlStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([uStr hasPrefix:@"data:"]) {
+                data = [vcRef _decodeDataURLSync:uStr];
+                if (data) img = [[UIImage imageWithData:data] retain];
+            } else {
+                NSString *uLower = [uStr lowercaseString];
+                if ([uLower hasPrefix:@"//"]) uStr = [NSString stringWithFormat:@"https:%@", uStr];
+                else if (![uLower hasPrefix:@"http://"] && ![uLower hasPrefix:@"https://"]) {
+                    uStr = [NSString stringWithFormat:@"https://%@", uStr];
+                }
+                NSString *esc = [uStr stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+                NSURL *u = esc ? [NSURL URLWithString:esc] : nil;
+                if (u) {
+                    NSDictionary *hdrs = @{@"Accept": @"image/*,*/*;q=0.8", @"User-Agent": @"Mozilla/5.0 (iPhone)"};
+                    NSError *err = nil;
+                    NSInteger code = 0;
+                    NSData *dl = [MbedTLSHTTPClient syncDataWithURL:u
+                                                            method:@"GET"
+                                                           headers:hdrs
+                                                              body:nil
+                                                           timeout:25.0
+                                                          maxBytes:30 * 1024 * 1024
+                                                   responseHeaders:nil
+                                                        statusCode:&code
+                                                             error:&err];
+                    if (dl && code >= 200 && code < 300) {
+                        data = dl;
+                        img = [[UIImage imageWithData:dl] retain];
+                    }
                 }
             }
         }
@@ -464,7 +483,7 @@
                 pageRef.loading = NO;
                 pageRef.loadFailed = YES;
                 [pageRef.spinner stopAnimating];
-                [vcRef _showToast:@"图片加载失败"];
+                [vcRef _showToast:@"图片加载失败，点按图片可重试"];
             }
             [pageRef release];
             [vcRef release];
@@ -599,13 +618,14 @@
     if (scrollView == self.pager) return;
     for (AIImageViewerPage *page in self.pages) {
         if (page.zoomScroll == scrollView) {
-            CGRect f = page.imageView.frame;
+            // Adjust ONLY center (never frame — frame is undefined under a
+            // non-identity transform and causes zoom jumps/drift).
             CGSize bw = scrollView.bounds.size;
-            if (f.size.width < bw.width) f.origin.x = floor((bw.width - f.size.width) / 2.0);
-            else f.origin.x = 0;
-            if (f.size.height < bw.height) f.origin.y = floor((bw.height - f.size.height) / 2.0);
-            else f.origin.y = 0;
-            page.imageView.frame = f;
+            CGSize cs = scrollView.contentSize;
+            CGFloat offsetX = MAX((bw.width - cs.width) * 0.5f, 0.0f);
+            CGFloat offsetY = MAX((bw.height - cs.height) * 0.5f, 0.0f);
+            page.imageView.center = CGPointMake(cs.width * 0.5f + offsetX,
+                                                cs.height * 0.5f + offsetY);
             break;
         }
     }

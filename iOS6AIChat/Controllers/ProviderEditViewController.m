@@ -139,7 +139,9 @@ static NSInteger const kPESheetQuickPick = 481;
     tv.backgroundColor = [UIColor clearColor];
     tv.backgroundView = nil;
     tv.opaque = NO;
-    [tv registerClass:[UITableViewCell class] forCellReuseIdentifier:kCellID];
+    if ([tv respondsToSelector:@selector(registerClass:forCellReuseIdentifier:)]) {
+        [tv registerClass:[UITableViewCell class] forCellReuseIdentifier:kCellID];
+    }
     [self.view addSubview:tv];
     self.tableView = tv;
     [tv release];
@@ -436,7 +438,11 @@ static NSInteger const kPESheetQuickPick = 481;
         l.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
         l.textColor = [iOS6Theme textColor];
         l.adjustsFontSizeToFitWidth = YES;
-        l.minimumScaleFactor = 0.7f;
+        if ([l respondsToSelector:@selector(setMinimumScaleFactor:)]) {
+            l.minimumScaleFactor = 0.7f;
+        } else {
+            l.minimumFontSize = l.font.pointSize * 0.7f;
+        }
         l.autoresizingMask = UIViewAutoresizingFlexibleRightMargin;
         [cell.contentView addSubview:l];
         [l release];
@@ -609,7 +615,11 @@ static NSInteger const kPESheetQuickPick = 481;
         l.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:14]];
         l.textColor = [iOS6Theme textColor];
         l.adjustsFontSizeToFitWidth = YES;
-        l.minimumScaleFactor = 0.7f;
+        if ([l respondsToSelector:@selector(setMinimumScaleFactor:)]) {
+            l.minimumScaleFactor = 0.7f;
+        } else {
+            l.minimumFontSize = l.font.pointSize * 0.7f;
+        }
         l.autoresizingMask = UIViewAutoresizingFlexibleRightMargin;
         [cell.contentView addSubview:l];
         [l release];

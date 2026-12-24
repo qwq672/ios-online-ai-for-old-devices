@@ -139,8 +139,10 @@ static NSInteger const kAASheetQuickPick = 461;
     _formTable.backgroundColor = [UIColor clearColor];
     _formTable.backgroundView = nil;
     _formTable.opaque = NO;
-    [_formTable registerClass:[UITableViewCell class] forCellReuseIdentifier:kCellID];
-    [_formTable registerClass:[UITableViewCell class] forCellReuseIdentifier:kSegCellID];
+    if ([_formTable respondsToSelector:@selector(registerClass:forCellReuseIdentifier:)]) {
+        [_formTable registerClass:[UITableViewCell class] forCellReuseIdentifier:kCellID];
+        [_formTable registerClass:[UITableViewCell class] forCellReuseIdentifier:kSegCellID];
+    }
     [self.view addSubview:_formTable];
 
     // Pre-fill the BaseURL field with the template's default (matches the
@@ -476,7 +478,11 @@ static NSInteger const kAASheetQuickPick = 461;
         l.font = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
         l.textColor = [iOS6Theme textColor];
         l.adjustsFontSizeToFitWidth = YES;
-        l.minimumScaleFactor = 0.7f;
+        if ([l respondsToSelector:@selector(setMinimumScaleFactor:)]) {
+            l.minimumScaleFactor = 0.7f;
+        } else {
+            l.minimumFontSize = l.font.pointSize * 0.7f;
+        }
         l.autoresizingMask = UIViewAutoresizingFlexibleRightMargin;
         [cell.contentView addSubview:l];
         [l release];

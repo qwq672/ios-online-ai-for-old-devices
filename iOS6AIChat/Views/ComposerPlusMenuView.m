@@ -391,11 +391,10 @@ enum {
             on = [ComposerView deepThinkingEnabled];
             tag = 200;
         } else if (indexPath.row == 1) {
-            // v261103-7: 分段推理 toggle — controls agent-style multi-turn
-            // behavior (multiple tool calls + thinking + answering rounds).
-            // When ON: AI can call tools, see results, think, and answer
-            // in multiple rounds (agent mode). When OFF: single response
-            // only, no tool-call loops (simple chat mode).
+            // 分段推理 toggle — controls tool-loop depth (v261223-2).
+            // ON: multi-turn agent (up to 8 tool rounds + thinking + answer).
+            // OFF: single-round tool mode (tools still available for 1 round,
+            // then the request omits tools so the model answers directly).
             label = NSLocalizedString(@"分段推理", nil);
             on = [ComposerView segmentedReasoningEnabled];
             tag = 203;

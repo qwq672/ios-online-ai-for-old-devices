@@ -122,7 +122,7 @@ iOS6AIChat_CFLAGS  = -fno-objc-arc -fobjc-legacy-dispatch -fno-objc-exceptions \
 # TARGET deployment 5.0 (above) drives ld64 to emit LC_UNIXTHREAD + crt `start`
 # directly. No LDFLAGS minos override: an override that disagrees with -target
 # makes clang link without crt -> "Undefined symbols: start".
-iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText -framework CFNetwork -framework Security -framework CoreLocation -lz
+iOS6AIChat_LDFLAGS = -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText -framework CFNetwork -framework Security -framework CoreLocation -framework ImageIO -lz
 
 # === 扁平重构测试变体 (v261216) ==========================================
 # 与 Makefile 一致：默认正式版；FLAT_REFACTOR=1 才启用扁平 UI + 同源渲染管线 +
