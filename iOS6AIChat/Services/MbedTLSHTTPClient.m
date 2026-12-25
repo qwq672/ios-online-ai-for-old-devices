@@ -13,15 +13,39 @@
 //
 
 #import "MbedTLSHTTPClient.h"
+
+@interface MbedTLSHTTPClient ()
+@property (nonatomic, retain) NSThread *networkThread;
+@property (nonatomic, assign) volatile BOOL cancelled;
+@property (nonatomic, assign) volatile int socketFd;
+@property (nonatomic, retain) NSURL *requestURL;
+@property (nonatomic, copy) NSString *requestMethod;
+@property (nonatomic, retain) NSDictionary *requestHeaders;
+@property (nonatomic, retain) NSData *requestBody;
++ (NSError *)_makeError:(NSString *)desc;
+@end
+
 #include <mbedtls/ssl.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/error.h>
 #include <sys/socket.h>
+#include <sys/select.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <unistd.h>
 #include <string.h>
+#include <math.h>
 #include <zlib.h>
+
+#define AI_BIO_ERR_CANCEL  (-0x7001)
+#define AI_BIO_ERR_TIMEOUT (-0x7002)
 
 typedef int (*AIHTTPSendFn)(void *ctx, const unsigned char *buf, size_t len);
 typedef int (*AIHTTPRecvTimeoutFn)(void *ctx, unsigned char *buf, size_t len, uint32_t timeout);
@@ -37,9 +61,10 @@ static int ai_ssl_recv_wrap(void *ctx, unsigned char *buf, size_t len, uint32_t 
     return mbedtls_ssl_read((mbedtls_ssl_context *)ctx, buf, len);
 }
 
-static NSData *ai_inflate_data(NSData *data, BOOL gzip)
+static NSData *ai_inflate_data(NSData *data, BOOL gzip, NSUInteger limitBytes)
 {
     if (!data || [data length] == 0) return data;
+    NSUInteger cap = limitBytes > 0 ? limitBytes : (8 * 1024 * 1024);
     z_stream strm;
     memset(&strm, 0, sizeof(strm));
     if (inflateInit2(&strm, gzip ? (15 + 16) : (15 + 32)) != Z_OK) return nil;
@@ -53,14 +78,226 @@ static NSData *ai_inflate_data(NSData *data, BOOL gzip)
         strm.avail_out = sizeof(outBuf);
         ret = inflate(&strm, Z_NO_FLUSH);
         NSUInteger produced = sizeof(outBuf) - strm.avail_out;
-        if (produced > 0) [out appendBytes:outBuf length:produced];
+        if (produced > 0) {
+            if ([out length] + produced > cap) {
+                inflateEnd(&strm);
+                return nil;
+            }
+            [out appendBytes:outBuf length:produced];
+        }
         if (ret == Z_STREAM_END) break;
         if (ret != Z_OK) break;
-        if ([out length] > 64 * 1024 * 1024) break;
     }
     inflateEnd(&strm);
     if (ret != Z_STREAM_END) return nil;
     return out;
+}
+
+typedef struct {
+    int fd;
+    MbedTLSHTTPClient *owner;
+    NSTimeInterval idleTimeout;
+    NSTimeInterval hardDeadline;
+    NSTimeInterval lastProgress;
+} AIBioCtx;
+
+static int ai_bio_wait_fd(AIBioCtx *ctx, BOOL wantWrite)
+{
+    if (!ctx || ctx->fd < 0) return MBEDTLS_ERR_NET_INVALID_CONTEXT;
+    while (1) {
+        if (ctx->owner && ctx->owner.cancelled) return AI_BIO_ERR_CANCEL;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        NSTimeInterval remain = 0.25;
+        if (ctx->hardDeadline > 0) {
+            NSTimeInterval r = ctx->hardDeadline - now;
+            if (r <= 0) return AI_BIO_ERR_TIMEOUT;
+            if (r < remain) remain = r;
+        }
+        if (ctx->idleTimeout > 0) {
+            NSTimeInterval r = ctx->idleTimeout - (now - ctx->lastProgress);
+            if (r <= 0) return AI_BIO_ERR_TIMEOUT;
+            if (r < remain) remain = r;
+        }
+        if (remain < 0.005) remain = 0.005;
+
+        fd_set rfds, wfds;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_SET(ctx->fd, wantWrite ? &wfds : &rfds);
+        struct timeval tv;
+        tv.tv_sec = (time_t)remain;
+        tv.tv_usec = (suseconds_t)((remain - (NSTimeInterval)tv.tv_sec) * 1000000.0);
+        int sr = select(ctx->fd + 1, wantWrite ? NULL : &rfds, wantWrite ? &wfds : NULL, NULL, &tv);
+        if (sr > 0) return 0;
+        if (sr < 0 && errno != EINTR && errno != EAGAIN) {
+            if (ctx->owner && ctx->owner.cancelled) return AI_BIO_ERR_CANCEL;
+            return MBEDTLS_ERR_NET_POLL_FAILED;
+        }
+    }
+}
+
+static int ai_bio_send(void *vctx, const unsigned char *buf, size_t len)
+{
+    AIBioCtx *ctx = (AIBioCtx *)vctx;
+    while (1) {
+        int w = ai_bio_wait_fd(ctx, YES);
+        if (w != 0) return w;
+        size_t chunk = len > 16384 ? 16384 : len;
+#ifdef MSG_NOSIGNAL
+        int flags = MSG_NOSIGNAL;
+#else
+        int flags = 0;
+#endif
+        ssize_t n = send(ctx->fd, buf, chunk, flags);
+        if (n > 0) {
+            ctx->lastProgress = [NSDate timeIntervalSinceReferenceDate];
+            return (int)n;
+        }
+        if (n == 0) return MBEDTLS_ERR_NET_SEND_FAILED;
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        if (ctx->owner && ctx->owner.cancelled) return AI_BIO_ERR_CANCEL;
+        if (errno == EPIPE || errno == ECONNRESET) return MBEDTLS_ERR_NET_CONN_RESET;
+        return MBEDTLS_ERR_NET_SEND_FAILED;
+    }
+}
+
+static int ai_bio_recv_timeout(void *vctx, unsigned char *buf, size_t len, uint32_t timeoutMs)
+{
+    (void)timeoutMs;
+    AIBioCtx *ctx = (AIBioCtx *)vctx;
+    while (1) {
+        int w = ai_bio_wait_fd(ctx, NO);
+        if (w != 0) return w;
+        ssize_t n = recv(ctx->fd, buf, len, 0);
+        if (n > 0) {
+            ctx->lastProgress = [NSDate timeIntervalSinceReferenceDate];
+            return (int)n;
+        }
+        if (n == 0) return 0;
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        if (ctx->owner && ctx->owner.cancelled) return AI_BIO_ERR_CANCEL;
+        return MBEDTLS_ERR_NET_CONN_RESET;
+    }
+}
+
+static int ai_bio_recv_3(void *vctx, unsigned char *buf, size_t len)
+{
+    return ai_bio_recv_timeout(vctx, buf, len, 0);
+}
+
+static int ai_plain_recv_wrap(void *ctx, unsigned char *buf, size_t len, uint32_t timeoutMs)
+{
+    return ai_bio_recv_timeout(ctx, buf, len, timeoutMs);
+}
+
+static int ai_set_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+static int ai_connect_nonblocking(const char *host, int port, NSTimeInterval budget,
+                                  MbedTLSHTTPClient *owner, int *outFd, NSError **errOut)
+{
+    *outFd = -1;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char portStr[16];
+    snprintf(portStr, sizeof(portStr), "%d", port);
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, portStr, &hints, &res);
+    if (gai != 0 || !res) {
+        if (errOut) *errOut = [MbedTLSHTTPClient _makeError:[NSString stringWithFormat:@"DNS resolve failed (%d) for %@", gai, [NSString stringWithUTF8String:host] ?: @""]];
+        if (res) freeaddrinfo(res);
+        return AI_BIO_ERR_TIMEOUT;
+    }
+
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval hardEnd = start + budget;
+    int lastErr = 0;
+
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        if (owner && owner.cancelled) { lastErr = AI_BIO_ERR_CANCEL; break; }
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now >= hardEnd) { lastErr = AI_BIO_ERR_TIMEOUT; break; }
+
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) { lastErr = MBEDTLS_ERR_NET_SOCKET_FAILED; continue; }
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        if (ai_set_nonblock(fd) != 0) {
+            close(fd);
+            continue;
+        }
+
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) {
+            *outFd = fd;
+            break;
+        }
+        if (errno != EINPROGRESS && errno != EWOULDBLOCK) {
+            lastErr = errno;
+            close(fd);
+            continue;
+        }
+
+        NSTimeInterval addrEnd = now + MIN(10.0, hardEnd - now);
+        BOOL connected = NO;
+        while (1) {
+            if (owner && owner.cancelled) { lastErr = AI_BIO_ERR_CANCEL; break; }
+            NSTimeInterval t = [NSDate timeIntervalSinceReferenceDate];
+            if (t >= addrEnd || t >= hardEnd) { lastErr = AI_BIO_ERR_TIMEOUT; break; }
+            NSTimeInterval slice = MIN(0.25, MIN(addrEnd, hardEnd) - t);
+            if (slice < 0.005) slice = 0.005;
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(fd, &wfds);
+            struct timeval tv;
+            tv.tv_sec = (time_t)slice;
+            tv.tv_usec = (suseconds_t)((slice - (NSTimeInterval)tv.tv_sec) * 1000000.0);
+            int sr = select(fd + 1, NULL, &wfds, NULL, &tv);
+            if (sr < 0) {
+                if (errno == EINTR) continue;
+                lastErr = errno;
+                break;
+            }
+            if (sr == 0) continue;
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0) {
+                lastErr = errno;
+                break;
+            }
+            if (soerr == 0) connected = YES;
+            else lastErr = soerr;
+            break;
+        }
+        if (connected) {
+            *outFd = fd;
+            break;
+        }
+        close(fd);
+        if (lastErr == AI_BIO_ERR_CANCEL || (owner && owner.cancelled)) {
+            lastErr = AI_BIO_ERR_CANCEL;
+            break;
+        }
+    }
+
+    freeaddrinfo(res);
+    if (*outFd >= 0) return 0;
+    if (owner && owner.cancelled) lastErr = AI_BIO_ERR_CANCEL;
+    if (errOut) {
+        NSString *msg = (lastErr == AI_BIO_ERR_CANCEL) ? @"connect cancelled" :
+                        ([NSString stringWithFormat:@"connect failed/timed out (host=%s err=%d)", host, lastErr]);
+        *errOut = [MbedTLSHTTPClient _makeError:msg];
+    }
+    return lastErr != 0 ? lastErr : -1;
 }
 
 static NSString *ai_percent_encode_path(NSString *path)
@@ -253,16 +490,6 @@ static NSString *ai_percent_encode_path(NSString *path)
 
 #pragma mark - MbedTLSHTTPClient
 
-@interface MbedTLSHTTPClient ()
-@property (nonatomic, retain) NSThread *networkThread;
-@property (nonatomic, assign) volatile BOOL cancelled;
-@property (nonatomic, assign) volatile int socketFd;
-@property (nonatomic, retain) NSURL *requestURL;
-@property (nonatomic, copy) NSString *requestMethod;
-@property (nonatomic, retain) NSDictionary *requestHeaders;
-@property (nonatomic, retain) NSData *requestBody;
-@end
-
 @implementation MbedTLSHTTPClient
 
 - (id)init
@@ -294,23 +521,17 @@ static NSString *ai_percent_encode_path(NSString *path)
 
 - (void)cancel
 {
+    // Only flip the atomic flag. Never shutdown/close the fd from another thread:
+    // the network thread owns the fd and closes it in its own cleanup, so cross-thread
+    // shutdown cannot hit a recycled fd belonging to an unrelated socket.
     self.cancelled = YES;
-    int fd = -1;
-    @synchronized(self) {
-        fd = (int)self.socketFd;
-        self.socketFd = 0;
-    }
-    if (fd > 0) shutdown(fd, SHUT_RDWR);
 }
 
 - (void)_setActiveSocketFd:(int)fd
 {
-    BOOL cancelledNow = NO;
     @synchronized(self) {
         self.socketFd = fd;
-        cancelledNow = self.cancelled;
     }
-    if (fd > 0 && cancelledNow) shutdown(fd, SHUT_RDWR);
 }
 
 - (void)_runRequest
@@ -340,7 +561,12 @@ static NSString *ai_percent_encode_path(NSString *path)
                                                            maxBytes:0
                                                              owner:self
                                                     statusCallback:^(NSInteger code) {
-            [self _deliverStatusCode:[NSNumber numberWithInteger:code]];
+            // Must hop to main thread: data/finish/error callbacks all arrive on main.
+            // Calling delegate status directly here raced on the network thread against
+            // main-thread data parsing (caller mutates shared buffers -> EXC_BAD_ACCESS).
+            [self performSelectorOnMainThread:@selector(_deliverStatusCode:)
+                                   withObject:[NSNumber numberWithInteger:code]
+                                waitUntilDone:NO];
         }
                                                       dataCallback:^(NSData *chunk) {
             [self _queueDataForMainThread:chunk];
@@ -508,7 +734,7 @@ static NSString *ai_percent_encode_path(NSString *path)
     NSString *encoding = [finalHeaders objectForKey:@"content-encoding"];
     if ([encoding isKindOfClass:[NSString class]] &&
         [encoding rangeOfString:@"gzip" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-        NSData *inflated = ai_inflate_data(finalBody, YES);
+        NSData *inflated = ai_inflate_data(finalBody, YES, maxBytes > 0 ? maxBytes : (8 * 1024 * 1024));
         [finalBody release];
         if (!inflated) {
             if (error) *error = [NSError errorWithDomain:@"MbedTLSHTTP" code:-5 userInfo:@{NSLocalizedDescriptionKey: @"gzip decode failed"}];
@@ -552,7 +778,10 @@ static NSString *ai_percent_encode_path(NSString *path)
 {
     if (errorOut) *errorOut = nil;
     if (timeout <= 0) timeout = 60.0;
-    NSTimeInterval deadline = [NSDate timeIntervalSinceReferenceDate] + timeout;
+    // Idle (no-progress) timeout is decoupled from total stream duration so a long,
+    // active SSE stream is never killed merely for lasting a long time.
+    NSTimeInterval idleLimit = owner ? MIN(timeout, 90.0) : MIN(timeout, 150.0);
+    if (idleLimit < 20.0) idleLimit = 20.0;
 
     NSString *urlStr = [rawURLString isKindOfClass:[NSString class]]
         ? [rawURLString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
@@ -683,6 +912,7 @@ static NSString *ai_percent_encode_path(NSString *path)
     BOOL fdRegistered = NO;
     NSError *failErr = nil;
     int ret = 0;
+    NSTimeInterval nowStart = [NSDate timeIntervalSinceReferenceDate];
 
     if (useTLS) {
         const char *pers = "iOS6AIChat";
@@ -695,74 +925,97 @@ static NSString *ai_percent_encode_path(NSString *path)
         if (ret != 0) { failErr = [self _makeError:[NSString stringWithFormat:@"ssl_config_defaults failed: %d", ret]]; goto cleanup; }
         mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
         mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &ctr_drbg);
-        mbedtls_ssl_conf_read_timeout(&conf, 10000);
+        mbedtls_ssl_conf_read_timeout(&conf, 0);
         ret = mbedtls_ssl_setup(&ssl, &conf);
         if (ret != 0) { failErr = [self _makeError:[NSString stringWithFormat:@"ssl_setup failed: %d", ret]]; goto cleanup; }
         ret = mbedtls_ssl_set_hostname(&ssl, [host UTF8String]);
         if (ret != 0) { failErr = [self _makeError:[NSString stringWithFormat:@"set_hostname failed: %d", ret]]; goto cleanup; }
     }
 
+    AIBioCtx bioCtx;
+    memset(&bioCtx, 0, sizeof(bioCtx));
+    bioCtx.fd = -1;
+    bioCtx.owner = owner;
+    bioCtx.idleTimeout = idleLimit;
+    bioCtx.lastProgress = nowStart;
+
     {
-        char portStr[16];
-        snprintf(portStr, sizeof(portStr), "%ld", (long)port);
-        ret = mbedtls_net_connect(&server_fd, [host UTF8String], portStr, MBEDTLS_NET_PROTO_TCP);
+        int connectedFd = -1;
+        NSError *connErr = nil;
+        NSTimeInterval connectBudget = MIN(timeout, 20.0);
+        if (connectBudget < 8.0) connectBudget = 8.0;
+        ret = ai_connect_nonblocking([host UTF8String], (int)port, connectBudget,
+                                     owner, &connectedFd, &connErr);
+        if (ret != 0 || connectedFd < 0) {
+            failErr = (owner && owner.cancelled) ? nil :
+                      (connErr ?: [self _makeError:[NSString stringWithFormat:@"connect failed (%d)", ret]]);
+            goto cleanup;
+        }
+        server_fd.fd = connectedFd;
+        bioCtx.fd = connectedFd;
+        fdRegistered = YES;
+        if (owner) [owner _setActiveSocketFd:server_fd.fd];
     }
-    if (ret != 0) {
-        failErr = [self _makeError:[NSString stringWithFormat:@"connect failed: %d (host=%@ port=%ld)", ret, host, (long)port]];
-        goto cleanup;
-    }
-    fdRegistered = YES;
-    if (owner) [owner _setActiveSocketFd:server_fd.fd];
 
     if (useTLS) {
-        mbedtls_ssl_set_bio(&ssl, &server_fd, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
+        bioCtx.idleTimeout = 25.0;
+        bioCtx.hardDeadline = [NSDate timeIntervalSinceReferenceDate] + 25.0;
+        bioCtx.lastProgress = [NSDate timeIntervalSinceReferenceDate];
+        mbedtls_ssl_set_bio(&ssl, &bioCtx, ai_bio_send, ai_bio_recv_3, ai_bio_recv_timeout);
         while ((ret = mbedtls_ssl_handshake(&ssl)) != 0) {
-            if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
-                failErr = [self _makeError:[NSString stringWithFormat:@"TLS handshake failed: %d", ret]];
-                goto cleanup;
-            }
-            if (owner && owner.cancelled) goto cleanup;
-            if ([NSDate timeIntervalSinceReferenceDate] > deadline) {
+            if (ret == AI_BIO_ERR_CANCEL || (owner && owner.cancelled)) goto cleanup;
+            if (ret == AI_BIO_ERR_TIMEOUT) {
                 failErr = [self _makeError:@"TLS handshake timeout"];
                 goto cleanup;
             }
-            usleep(2000);
+            if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE && ret != MBEDTLS_ERR_SSL_TIMEOUT) {
+                failErr = [self _makeError:[NSString stringWithFormat:@"TLS handshake failed: %d", ret]];
+                goto cleanup;
+            }
+            if ([NSDate timeIntervalSinceReferenceDate] > bioCtx.hardDeadline) {
+                failErr = [self _makeError:@"TLS handshake timeout"];
+                goto cleanup;
+            }
         }
     }
 
     {
-        AIHTTPSendFn sendFn = useTLS ? ai_ssl_send_wrap : (AIHTTPSendFn)mbedtls_net_send;
-        AIHTTPRecvTimeoutFn recvFn = useTLS ? ai_ssl_recv_wrap : (AIHTTPRecvTimeoutFn)mbedtls_net_recv_timeout;
-        void *ioCtx = useTLS ? (void *)&ssl : (void *)&server_fd;
+        AIHTTPSendFn sendFn = useTLS ? ai_ssl_send_wrap : ai_bio_send;
+        AIHTTPRecvTimeoutFn recvFn = useTLS ? ai_ssl_recv_wrap : ai_plain_recv_wrap;
+        void *ioCtx = useTLS ? (void *)&ssl : (void *)&bioCtx;
+
+        bioCtx.idleTimeout = MIN(idleLimit, 60.0);
+        bioCtx.hardDeadline = [NSDate timeIntervalSinceReferenceDate] + 60.0;
+        bioCtx.lastProgress = [NSDate timeIntervalSinceReferenceDate];
 
         size_t written = 0;
-        int stallCount = 0;
         while (written < [fullRequest length]) {
             if (owner && owner.cancelled) goto cleanup;
-            if ([NSDate timeIntervalSinceReferenceDate] > deadline) {
+            ret = sendFn(ioCtx, (const unsigned char *)[fullRequest bytes] + written, [fullRequest length] - written);
+            if (ret == AI_BIO_ERR_CANCEL) goto cleanup;
+            if (ret == AI_BIO_ERR_TIMEOUT) {
                 failErr = [self _makeError:@"request write timeout"];
                 goto cleanup;
             }
-            ret = sendFn(ioCtx, (const unsigned char *)[fullRequest bytes] + written, [fullRequest length] - written);
             if (ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_TIMEOUT) {
-                if (++stallCount > 600) { failErr = [self _makeError:@"request write stalled"]; goto cleanup; }
-                usleep(10000);
                 continue;
             }
-            if (ret <= 0) { failErr = [self _makeError:[NSString stringWithFormat:@"write failed: %d", ret]]; goto cleanup; }
+            if (ret <= 0) {
+                if (owner && owner.cancelled) goto cleanup;
+                failErr = [self _makeError:[NSString stringWithFormat:@"write failed: %d", ret]];
+                goto cleanup;
+            }
             written += ret;
-            stallCount = 0;
         }
 
         unsigned char readBuf[16384];
         BOOL headersParsed = NO;
+        bioCtx.idleTimeout = idleLimit;
+        bioCtx.hardDeadline = [NSDate timeIntervalSinceReferenceDate] + MIN(idleLimit, 90.0);
+        bioCtx.lastProgress = [NSDate timeIntervalSinceReferenceDate];
 
         while (1) {
             if (owner && owner.cancelled) goto cleanup;
-            if ([NSDate timeIntervalSinceReferenceDate] > deadline) {
-                failErr = [self _makeError:[NSString stringWithFormat:@"response timeout (%.0fs)", timeout]];
-                goto cleanup;
-            }
 
             if (headersParsed && [decoder isComplete]) {
                 if (collectedBody) [result setObject:collectedBody forKey:@"bodyData"];
@@ -792,6 +1045,11 @@ static NSString *ai_percent_encode_path(NSString *path)
                             goto cleanup;
                         }
                         continue;
+                    }
+                    if (ret == AI_BIO_ERR_CANCEL) goto cleanup;
+                    if (ret == AI_BIO_ERR_TIMEOUT) {
+                        failErr = [self _makeError:[NSString stringWithFormat:@"response header timeout (%.0fs idle)", idleLimit]];
+                        goto cleanup;
                     }
                     if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_TIMEOUT) {
                         continue;
@@ -846,6 +1104,10 @@ static NSString *ai_percent_encode_path(NSString *path)
                 [decoder release];
                 decoder = [[AIBodyDecoder alloc] initWithHeaders:respHeaders status:sc];
                 headersParsed = YES;
+                // Headers received: active body stream is bounded by idle timeout only.
+                bioCtx.hardDeadline = 0;
+                bioCtx.idleTimeout = idleLimit;
+                bioCtx.lastProgress = [NSDate timeIntervalSinceReferenceDate];
 
                 if (statusCallback) statusCallback(sc);
 
@@ -887,6 +1149,11 @@ static NSString *ai_percent_encode_path(NSString *path)
                     goto cleanup;
                 }
                 continue;
+            }
+            if (ret == AI_BIO_ERR_CANCEL) goto cleanup;
+            if (ret == AI_BIO_ERR_TIMEOUT) {
+                failErr = [self _makeError:[NSString stringWithFormat:@"response idle timeout (%.0fs)", idleLimit]];
+                goto cleanup;
             }
             if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_TIMEOUT) {
                 continue;

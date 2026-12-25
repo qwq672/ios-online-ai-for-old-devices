@@ -25,7 +25,7 @@ static CGFloat const kChatScrollCardRowHeight = 18.0f;
             index=_index, inlineThinking=_inlineThinking, liveSegment=_liveSegment,
             charCount=_charCount, cardType=_cardType, cardRows=_cardRows,
             displayLines=_displayLines, cardContentWidth=_cardContentWidth,
-            cardTextHeight=_cardTextHeight;
+            cardTextHeight=_cardTextHeight, sourceSlice=_sourceSlice;
 
 - (void)dealloc
 {
@@ -35,6 +35,7 @@ static CGFloat const kChatScrollCardRowHeight = 18.0f;
     [_cardType release];
     [_cardRows release];
     [_displayLines release];
+    [_sourceSlice release];
     [super dealloc];
 }
 
@@ -102,16 +103,47 @@ static NSRange ChatTrimBlockRange(NSAttributedString *attr, NSRange r)
     return NSMakeRange(start, end - start);
 }
 
-static void ChatAddTextBlock(NSMutableArray *blocks, NSAttributedString *attr, NSRange range)
+static ChatBlock *ChatFindReusableBlock(NSArray *prevBlocks, NSUInteger *cursor,
+                                        ChatBlockType type, NSAttributedString *slice)
+{
+    if (!prevBlocks || !cursor) return nil;
+    NSUInteger count = prevBlocks.count;
+    if (*cursor >= count) return nil;
+    NSUInteger limit = MIN(count, *cursor + 96);
+    for (NSUInteger i = *cursor; i < limit; i++) {
+        ChatBlock *cand = [prevBlocks objectAtIndex:i];
+        if (![cand isKindOfClass:[ChatBlock class]] || cand.type != type) continue;
+        if (slice) {
+            if (cand.sourceSlice && [cand.sourceSlice isEqualToAttributedString:slice]) {
+                *cursor = i + 1;
+                return cand;
+            }
+        } else {
+            // scroll card：无 sourceSlice 时由调用方自行比对 cardRows/cardType
+            return nil;
+        }
+    }
+    return nil;
+}
+
+static void ChatAddTextBlock(NSMutableArray *blocks, NSAttributedString *attr, NSRange range,
+                             NSArray *prevBlocks, NSUInteger *prevCursor)
 {
     NSRange r = ChatTrimBlockRange(attr, range);
     if (r.length == 0) return;
     NSAttributedString *slice = [attr attributedSubstringFromRange:r];
     if (!slice || slice.length == 0) return;
 
+    ChatBlock *reused = ChatFindReusableBlock(prevBlocks, prevCursor, ChatBlockTypeText, slice);
+    if (reused) {
+        [blocks addObject:reused];
+        return;
+    }
+
     ChatBlock *b = [[ChatBlock alloc] init];
     b.type = ChatBlockTypeText;
     b.ctText = [[[ChatCTText alloc] initWithAttributedString:slice] autorelease];
+    b.sourceSlice = slice;
     [blocks addObject:b];
     [b release];
 }
@@ -169,7 +201,9 @@ static ChatBlock *ChatScrollCardBlock(NSDictionary *card)
 // 按 ScrollCard 属性把 [range] 切成若干文字块 / 横滑卡片块。
 static void ChatAddContentBlocks(NSMutableArray *blocks,
                                  NSAttributedString *attr,
-                                 NSRange range)
+                                 NSRange range,
+                                 NSArray *prevBlocks,
+                                 NSUInteger *prevCursor)
 {
     if (!attr || range.length == 0) return;
     NSUInteger len = attr.length;
@@ -185,6 +219,29 @@ static void ChatAddContentBlocks(NSMutableArray *blocks,
                                               inRange:NSMakeRange(p, end - p)];
         id card = [attrs objectForKey:kChatScrollCardAttributeName];
         if (card) {
+            if ([card isKindOfClass:[NSDictionary class]] && prevBlocks && prevCursor && *prevCursor < prevBlocks.count) {
+                id ctype = [card objectForKey:@"type"];
+                id crows = [card objectForKey:@"lines"];
+                if (![ctype isKindOfClass:[NSString class]]) ctype = @"T";
+                NSUInteger limit = MIN(prevBlocks.count, *prevCursor + 96);
+                BOOL found = NO;
+                for (NSUInteger i = *prevCursor; i < limit; i++) {
+                    ChatBlock *cand = [prevBlocks objectAtIndex:i];
+                    if (![cand isKindOfClass:[ChatBlock class]] || cand.type != ChatBlockTypeScrollCard) continue;
+                    if ([cand.cardType isEqualToString:ctype] && [cand.cardRows isEqualToArray:crows]) {
+                        [blocks addObject:cand];
+                        *prevCursor = i + 1;
+                        found = YES;
+                        break;
+                    }
+                }
+                if (found) {
+                    NSUInteger next = NSMaxRange(eff);
+                    if (next <= p) next = p + 1;
+                    p = MIN(next, end);
+                    continue;
+                }
+            }
             ChatBlock *cb = ChatScrollCardBlock(card);
             if (cb) [blocks addObject:cb];
             NSUInteger next = NSMaxRange(eff);
@@ -207,7 +264,7 @@ static void ChatAddContentBlocks(NSMutableArray *blocks,
             if (nq > end) nq = end;
             q = nq;
         }
-        ChatAddTextBlock(blocks, attr, NSMakeRange(p, q - p));
+        ChatAddTextBlock(blocks, attr, NSMakeRange(p, q - p), prevBlocks, prevCursor);
         p = q;
     }
 }
@@ -278,10 +335,14 @@ static NSAttributedString *ChatTransformThinkingMarkers(NSAttributedString *rend
     NSString *removeTags[3] = { kChatThinkStartTag, kChatThinkEndTag, kChatThinkSep };
     for (int t = 0; t < 3; t++) {
         NSString *tag = removeTags[t];
-        NSRange r = [m.string rangeOfString:tag];
-        while (r.location != NSNotFound) {
+        NSUInteger cursor = 0;
+        while (cursor < m.length) {
+            NSRange r = [m.string rangeOfString:tag
+                                        options:0
+                                          range:NSMakeRange(cursor, m.length - cursor)];
+            if (r.location == NSNotFound) break;
             [m deleteCharactersInRange:r];
-            r = [m.string rangeOfString:tag];
+            cursor = r.location;
         }
     }
     return m;
@@ -296,6 +357,23 @@ static NSAttributedString *ChatTransformThinkingMarkers(NSAttributedString *rend
                                     isUser:(BOOL)isUser
                                    isError:(BOOL)isError
 {
+    return [self documentWithRenderedAttr:rendered
+                         displayedContent:displayedContent
+                        displayedThinking:displayedThinking
+                                messageID:messageID
+                                   isUser:isUser
+                                  isError:isError
+                          previousBlocks:nil];
+}
+
++ (ChatDocument *)documentWithRenderedAttr:(NSAttributedString *)rendered
+                          displayedContent:(NSString *)displayedContent
+                         displayedThinking:(NSString *)displayedThinking
+                                 messageID:(NSString *)messageID
+                                    isUser:(BOOL)isUser
+                                   isError:(BOOL)isError
+                          previousBlocks:(NSArray *)previousBlocks
+{
     ChatDocument *doc = [[[ChatDocument alloc] init] autorelease];
     doc.messageID = messageID ?: @"";
     doc.isUser = isUser;
@@ -303,6 +381,7 @@ static NSAttributedString *ChatTransformThinkingMarkers(NSAttributedString *rend
     doc.displayedContent = displayedContent ?: @"";
 
     NSMutableArray *blocks = [NSMutableArray array];
+    NSUInteger prevCursor = 0;
     UIFont *baseFont = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:15]];
     (void)baseFont;
     UIFont *thinkFont = [UIFont systemFontOfSize:[iOS6Theme fontPointSizeForBase:12]];
@@ -329,15 +408,38 @@ static NSAttributedString *ChatTransformThinkingMarkers(NSAttributedString *rend
                 segIdx++;
                 continue;
             }
-            ChatBlock *b = [[[ChatBlock alloc] init] autorelease];
-            b.type = ChatBlockTypeThinking;
-            b.inlineThinking = NO;
-            b.index = segIdx;
-            b.stateKey = [NSString stringWithFormat:@"%@_%ld", doc.messageID, (long)segIdx];
-            b.charCount = (NSInteger)trimmed.length;
-            b.liveSegment = (thinkingLive && segIdx == (NSInteger)[segments count] - 1);
-            b.ctText = [ChatCTText textWithString:trimmed font:thinkFont color:thinkColor];
-            [blocks addObject:b];
+            NSString *sKey = [NSString stringWithFormat:@"%@_%ld", doc.messageID, (long)segIdx];
+            NSInteger cCount = (NSInteger)trimmed.length;
+            BOOL liveSeg = (thinkingLive && segIdx == (NSInteger)[segments count] - 1);
+            ChatBlock *reusedT = nil;
+            if (previousBlocks && prevCursor < previousBlocks.count) {
+                NSUInteger limit = MIN(previousBlocks.count, prevCursor + 64);
+                for (NSUInteger ti = prevCursor; ti < limit; ti++) {
+                    ChatBlock *cand = [previousBlocks objectAtIndex:ti];
+                    if (![cand isKindOfClass:[ChatBlock class]] || cand.type != ChatBlockTypeThinking) continue;
+                    if (!cand.inlineThinking && cand.liveSegment == liveSeg && cand.charCount == cCount &&
+                        [cand.stateKey isEqualToString:sKey] &&
+                        cand.sourceSlice.string && [cand.sourceSlice.string isEqualToString:trimmed]) {
+                        reusedT = cand;
+                        prevCursor = ti + 1;
+                        break;
+                    }
+                }
+            }
+            if (reusedT) {
+                [blocks addObject:reusedT];
+            } else {
+                ChatBlock *b = [[[ChatBlock alloc] init] autorelease];
+                b.type = ChatBlockTypeThinking;
+                b.inlineThinking = NO;
+                b.index = segIdx;
+                b.stateKey = sKey;
+                b.charCount = cCount;
+                b.liveSegment = liveSeg;
+                b.ctText = [ChatCTText textWithString:trimmed font:thinkFont color:thinkColor];
+                b.sourceSlice = [[[NSAttributedString alloc] initWithString:trimmed] autorelease];
+                [blocks addObject:b];
+            }
             segIdx++;
         }
     }
@@ -346,7 +448,7 @@ static NSAttributedString *ChatTransformThinkingMarkers(NSAttributedString *rend
     if (!attr) attr = [[[NSAttributedString alloc] initWithString:@""] autorelease];
 
     if (isUser || isError) {
-        ChatAddContentBlocks(blocks, attr, NSMakeRange(0, attr.length));
+        ChatAddContentBlocks(blocks, attr, NSMakeRange(0, attr.length), previousBlocks, &prevCursor);
     } else {
         NSString *s = attr.string ?: @"";
         NSUInteger len = s.length;
@@ -390,12 +492,12 @@ static NSAttributedString *ChatTransformThinkingMarkers(NSAttributedString *rend
                                         range:NSMakeRange(searchStart, len - searchStart)];
                 if (tr.location == NSNotFound) {
                     ChatAddContentBlocks(blocks, attr,
-                        NSMakeRange(searchStart, len - searchStart));
+                        NSMakeRange(searchStart, len - searchStart), previousBlocks, &prevCursor);
                     break;
                 }
                 if (tr.location > searchStart) {
                     ChatAddContentBlocks(blocks, attr,
-                        NSMakeRange(searchStart, tr.location - searchStart));
+                        NSMakeRange(searchStart, tr.location - searchStart), previousBlocks, &prevCursor);
                 }
                 NSUInteger contentStart = NSMaxRange(tr);
                 NSRange er = [s rangeOfString:kChatThinkEndTag
@@ -404,7 +506,7 @@ static NSAttributedString *ChatTransformThinkingMarkers(NSAttributedString *rend
                 if (er.location == NSNotFound) {
                     // 防御：计数闭合但此处找不到，剩余按普通文字处理。
                     ChatAddContentBlocks(blocks, attr,
-                        NSMakeRange(contentStart, len - contentStart));
+                        NSMakeRange(contentStart, len - contentStart), previousBlocks, &prevCursor);
                     break;
                 }
                 NSString *thinkContent = [s substringWithRange:
@@ -417,20 +519,42 @@ static NSAttributedString *ChatTransformThinkingMarkers(NSAttributedString *rend
                     : thinkContent;
                 if (title.length == 0) title = @"思考";
 
-                ChatBlock *b = [[[ChatBlock alloc] init] autorelease];
-                b.type = ChatBlockTypeThinking;
-                b.inlineThinking = YES;
-                b.index = thinkIdx;
-                b.title = title;
-                b.charCount = (NSInteger)thinkText.length;
-                b.stateKey = [NSString stringWithFormat:@"%@_inline_%ld",
-                              doc.messageID, (long)thinkIdx];
-                if (thinkText.length > 0) {
-                    b.ctText = [ChatCTText textWithString:thinkText
-                                                     font:thinkFont
-                                                    color:thinkColor];
+                NSString *sKey = [NSString stringWithFormat:@"%@_inline_%ld", doc.messageID, (long)thinkIdx];
+                NSInteger cCount = (NSInteger)thinkText.length;
+                ChatBlock *reusedT = nil;
+                if (previousBlocks && prevCursor < previousBlocks.count) {
+                    NSUInteger limit = MIN(previousBlocks.count, prevCursor + 64);
+                    for (NSUInteger ti = prevCursor; ti < limit; ti++) {
+                        ChatBlock *cand = [previousBlocks objectAtIndex:ti];
+                        if (![cand isKindOfClass:[ChatBlock class]] || cand.type != ChatBlockTypeThinking) continue;
+                        if (cand.inlineThinking && cand.charCount == cCount &&
+                            [cand.stateKey isEqualToString:sKey] &&
+                            [cand.title isEqualToString:title] &&
+                            cand.sourceSlice.string && [cand.sourceSlice.string isEqualToString:thinkText]) {
+                            reusedT = cand;
+                            prevCursor = ti + 1;
+                            break;
+                        }
+                    }
                 }
-                [blocks addObject:b];
+                if (reusedT) {
+                    [blocks addObject:reusedT];
+                } else {
+                    ChatBlock *b = [[[ChatBlock alloc] init] autorelease];
+                    b.type = ChatBlockTypeThinking;
+                    b.inlineThinking = YES;
+                    b.index = thinkIdx;
+                    b.title = title;
+                    b.charCount = cCount;
+                    b.stateKey = sKey;
+                    if (thinkText.length > 0) {
+                        b.ctText = [ChatCTText textWithString:thinkText
+                                                         font:thinkFont
+                                                        color:thinkColor];
+                    }
+                    b.sourceSlice = [[[NSAttributedString alloc] initWithString:thinkText] autorelease];
+                    [blocks addObject:b];
+                }
                 thinkIdx++;
                 searchStart = NSMaxRange(er);
             }
@@ -438,11 +562,11 @@ static NSAttributedString *ChatTransformThinkingMarkers(NSAttributedString *rend
             // 流式中 / 被中断的未闭合思考标记：转成可见文本再按卡片切分。
             NSAttributedString *transformed = ChatTransformThinkingMarkers(attr);
             ChatAddContentBlocks(blocks, transformed,
-                                 NSMakeRange(0, transformed.length));
+                                 NSMakeRange(0, transformed.length), previousBlocks, &prevCursor);
         } else if (hasScroll) {
-            ChatAddContentBlocks(blocks, attr, NSMakeRange(0, attr.length));
+            ChatAddContentBlocks(blocks, attr, NSMakeRange(0, attr.length), previousBlocks, &prevCursor);
         } else {
-            ChatAddContentBlocks(blocks, attr, NSMakeRange(0, attr.length));
+            ChatAddContentBlocks(blocks, attr, NSMakeRange(0, attr.length), previousBlocks, &prevCursor);
         }
     }
 

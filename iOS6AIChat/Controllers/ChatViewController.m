@@ -131,6 +131,13 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 // 每 50ms 被 copy 属性整段复制一次）。
 @property (nonatomic, retain) NSString *pendingChunkText;
 @property (nonatomic, retain) NSString *pendingThinkingText;
+// v261225-1: 流式会话/代次/目标消息绑定 + 单 repeating 看门狗状态。
+@property (nonatomic, assign) NSTimeInterval lastStreamActivityTs;
+@property (nonatomic, assign) BOOL streamToolRunning;
+@property (nonatomic, assign) NSUInteger activeNetworkGeneration;
+@property (nonatomic, retain) NSString *activeStreamAssistantID;
+@property (nonatomic, assign) BOOL expectingStopFinish;
+@property (nonatomic, assign) BOOL pendingStreamFlushScheduled;
 - (void)_rememberCurrentConversation;
 @end
 
@@ -156,6 +163,12 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             scrollToBottomButton=_scrollToBottomButton,
             pendingChunkText=_pendingChunkText,
             pendingThinkingText=_pendingThinkingText,
+            lastStreamActivityTs=_lastStreamActivityTs,
+            streamToolRunning=_streamToolRunning,
+            activeNetworkGeneration=_activeNetworkGeneration,
+            activeStreamAssistantID=_activeStreamAssistantID,
+            expectingStopFinish=_expectingStopFinish,
+            pendingStreamFlushScheduled=_pendingStreamFlushScheduled,
             imageGenInProgress=_imageGenInProgress,
             imageGenCancelled=_imageGenCancelled,
             imageGenAssistantMessage=_imageGenAssistantMessage,
@@ -211,6 +224,8 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // 否则 timer 会持有已释放的 self（iOS 6 无弱引用）→ 野指针崩溃。
     [_streamWatchdog invalidate];
     _streamWatchdog = nil;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [_activeStreamAssistantID release];
     [_tableView release];
     [_conversation release];
     [_networkService release];
@@ -529,10 +544,39 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     [self _scrollToBottomAnimated:NO];
 }
 
+// 当前流绑定的 assistant 消息：优先按 messageID 精确匹配（从尾部找通常 1 次命中），
+// 找不到再回退最后一条 assistant，避免切会话/编辑后把回调写进错误消息。
+- (Message *)_activeStreamTargetMessage
+{
+    NSArray *msgs = _conversation.messages;
+    if (msgs.count == 0) return nil;
+    NSString *aid = _activeStreamAssistantID;
+    if (aid.length > 0) {
+        for (NSInteger i = (NSInteger)msgs.count - 1; i >= 0; i--) {
+            Message *m = [msgs objectAtIndex:i];
+            if ([m.messageID isEqualToString:aid]) return m;
+        }
+    }
+    for (NSInteger i = (NSInteger)msgs.count - 1; i >= 0; i--) {
+        Message *m = [msgs objectAtIndex:i];
+        if ([m isAssistant]) return m;
+    }
+    return nil;
+}
+
 // Cancel the in-flight stream (if any) and put the composer back into
 // the interactive state. Safe to call any time.
 - (void)_teardownActiveStream
 {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(_onScheduledStreamFlush) object:nil];
+    self.pendingStreamFlushScheduled = NO;
+    [self _disarmStreamWatchdog];
+    self.expectingStopFinish = NO;
+    Message *activeMsg = [self _activeStreamTargetMessage];
+    self.activeStreamAssistantID = nil;
+    if (activeMsg && [activeMsg isAssistant]) {
+        [ChatMessageCell markMessageDone:activeMsg.messageID];
+    }
     self.pendingChunkText = nil;
     self.pendingThinkingText = nil;
     if (_networkService) {
@@ -1149,6 +1193,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
         // v261202-4: 立即复位发送按钮 —— 后台生图最长 240s 才回调 cleanup，
         // 旧逻辑点停止后"停止"形态会卡住数分钟且无法再发消息。幂等复位安全。
         _composer.isStreaming = NO;
+        [self _disarmStreamWatchdog];
         [_composer refreshPlusButtonVisuals];
         return;
     }
@@ -1162,7 +1207,15 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // dispatch_async) — it will fire didFinish on this same (main)
     // thread before returning. That guarantees _composer.isStreaming
     // is cleared by the time this method returns.
+    // stopGenerating 内部先递增 streamGeneration 再同步回调 didFinish，
+    // 因此用 expectingStopFinish 标识这次主动停止的收尾属于当前流。
+    self.expectingStopFinish = YES;
     [_networkService stopGenerating];
+    if (self.expectingStopFinish) {
+        self.expectingStopFinish = NO;
+        self.activeStreamAssistantID = nil;
+        [self _forceUnlockComposer];
+    }
 }
 
 - (void)composerDidChangeHeight:(ComposerView *)composer
@@ -1198,16 +1251,22 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 
 - (void)_armStreamWatchdog
 {
-    [self _disarmStreamWatchdog];
-    self.streamWatchdog = [NSTimer scheduledTimerWithTimeInterval:90.0
-                                                           target:self
-                                                         selector:@selector(_streamWatchdogFired:)
-                                                         userInfo:nil
-                                                          repeats:NO];
+    self.lastStreamActivityTs = [NSDate timeIntervalSinceReferenceDate];
+    // 只创建一次 repeating timer：旧实现每次 chunk 都 invalidate+新建 NSTimer，
+    // 高频流式下每秒制造数十个 timer/runloop 对象，且 chunk 停止时计时漂移。
+    if (_streamWatchdog) return;
+    NSTimer *t = [NSTimer timerWithTimeInterval:5.0
+                                         target:self
+                                       selector:@selector(_streamWatchdogFired:)
+                                       userInfo:nil
+                                        repeats:YES];
+    self.streamWatchdog = t;
+    if (t) [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
 }
 
 - (void)_disarmStreamWatchdog
 {
+    self.streamToolRunning = NO;
     if (_streamWatchdog) {
         [_streamWatchdog invalidate];
         self.streamWatchdog = nil;
@@ -1216,23 +1275,54 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 
 - (void)_streamWatchdogFired:(NSTimer *)timer
 {
-    self.streamWatchdog = nil;
-    if (!_composer.isStreaming) return;
+    (void)timer;
+    if (!_composer.isStreaming) {
+        [self _disarmStreamWatchdog];
+        return;
+    }
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval idle = now - self.lastStreamActivityTs;
+    // 普通流 90s 无数据判死；工具执行/生图阶段无 chunk 属正常，放宽到 300s。
+    NSTimeInterval limit = self.streamToolRunning ? 300.0 : 90.0;
+    if (idle < limit) return;
+
+    [[Logger sharedLogger] error:[NSString stringWithFormat:
+        @"WATCHDOG: %.0fs 无任何数据（tool=%d），判定流僵死，强制解锁",
+        idle, (int)self.streamToolRunning]];
+
+    if (_imageGenInProgress) {
+        _imageGenCancelled = YES;
+        _imageGenInProgress = NO;
+        self.imageGenAssistantMessage = nil;
+    }
+
+    // 先落暂存文本，尽量保留已产出的半截回复。
+    Message *target = [self _activeStreamTargetMessage];
+    if (self.pendingChunkText && target) {
+        target.content = self.pendingChunkText;
+    }
+    if (self.pendingThinkingText.length > 0 && target) {
+        target.thinking = self.pendingThinkingText;
+    }
     self.pendingChunkText = nil;
     self.pendingThinkingText = nil;
-    [[Logger sharedLogger] error:@"WATCHDOG: 90s 无任何数据，判定流僵死，强制解锁"];
+
     [_networkService cancelStream];
-    if ([_conversation.messages count] > 0) {
-        Message *last = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
-        if ([last isAssistant]) {
-            [ChatMessageCell markMessageDone:last.messageID];
-            if (last.content.length == 0) {
-                [_conversation updateLastAssistantMessageContent:
-                    @"⚠️ 响应超时（长时间没有任何数据），已自动解除锁定。可点「重新生成」重试。"];
-            }
-            [[ConversationStore sharedStore] saveConversation:_conversation];
+
+    if (target && [target isAssistant]) {
+        [ChatMessageCell markMessageDone:target.messageID];
+        if (target.content.length == 0 || [target.content isEqualToString:@"…"]) {
+            target.content = NSLocalizedString(@"⚠️ 响应超时（长时间没有任何数据），已自动解除锁定。可点「重新生成」重试。", nil);
+        } else {
+            target.content = [target.content stringByAppendingString:
+                NSLocalizedString(@"\n\n⚠️ 响应超时，已自动停止并保留以上内容。", nil)];
         }
+        _conversation.updatedAt = [NSDate date];
+        [[ConversationStore sharedStore] saveConversation:_conversation];
     }
+
+    self.activeStreamAssistantID = nil;
+    self.expectingStopFinish = NO;
     [self _forceUnlockComposer];
     [self _refreshLastRowForce:YES];
 }
@@ -1360,6 +1450,9 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     [self _updateEmptyPlaceholder];
 
     _composer.isStreaming = YES;
+    self.activeStreamAssistantID = assistantMsg.messageID;
+    self.streamToolRunning = YES;  // 生图同步请求无 chunk，按长任务看门狗 300s 档计时
+    self.expectingStopFinish = NO;
     [self _armStreamWatchdog];
     _imageGenInProgress = YES;
     _imageGenCancelled = NO;
@@ -1381,16 +1474,16 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 
     // v261025-2 lesson: capture everything the block needs as values —
     // never read self->_conversation at execution time.
-    NSString *capturedPrompt = [prompt copy];
-    NSString *capturedModel = [imgModel copy];
-    NSString *capturedProvider = [provider copy];
-    NSString *capturedBaseURL = [baseURL copy];
-    NSString *capturedAPIKey = [apiKey copy];
-    NSString *capturedTransitURL = [transitURL copy];
+    // 普通局部别名：外层 dispatch_async 块在拷贝到堆时自动 retain、销毁时自动
+    // release（MRC + Blocks 标准语义），绝不手动 retain/release，杜绝嵌套块重复释放。
+    NSString *capturedPrompt = prompt;
+    NSString *capturedModel = imgModel;
+    NSString *capturedProvider = provider;
+    NSString *capturedBaseURL = baseURL;
+    NSString *capturedAPIKey = apiKey;
+    NSString *capturedTransitURL = transitURL;
     BOOL capturedUseTransit = useTransit;
-    // assistantMsg is owned by _conversation.messages; retain so a
-    // conversation switch mid-request can't free it under the block.
-    Message *capturedMsg = [assistantMsg retain];
+    Message *capturedMsg = assistantMsg;
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         // The synchronous generate call (120s timeout inside) — safe on a
@@ -1426,30 +1519,6 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             // 用户在生图A飞行中发的文本流会被迟到的 cleanup 强行解锁。
             BOOL stillCurrent = (!self->_imageGenCancelled &&
                                  self->_imageGenAssistantMessage == capturedMsg);
-            // v261129-fix: 统一的 captured* 释放 + 进度复位块。所有早退
-            // 路径（取消 / 非法格式 / 正常完成）都必须走这里，避免泄漏或
-            // 卡在"正在生成图片…"永久转圈。用 __block bool 防重复执行。
-            __block BOOL cleanedUp = NO;
-            void (^cleanup)(void) = ^{
-                if (cleanedUp) return;
-                cleanedUp = YES;
-                [capturedPrompt release];
-                [capturedModel release];
-                [capturedProvider release];
-                [capturedBaseURL release];
-                [capturedAPIKey release];
-                [capturedTransitURL release];
-                [capturedMsg release];
-                // v261205: 仅"当前请求"才复位全局状态。过期回调（停止/切会话/
-                // 被取代）不得触碰 isStreaming —— 用户可能已经开始了新的文本流。
-                if (stillCurrent) {
-                    self->_imageGenInProgress = NO;
-                    self->_composer.isStreaming = NO;
-                    // v261202-4: 清空生图消息指针，让下一次生图的 superseded
-                    // 判断不因残留旧指针而错乱。
-                    self.imageGenAssistantMessage = nil;
-                }
-            };
             // USER-CANCELLED (stop button) → discard the result entirely.
             // SUPERSEDED (user switched conversations / new chat while the
             // request was in flight) → still WRITE the result into the
@@ -1458,7 +1527,7 @@ static CGFloat const kSearchStatusHeight = 24.0f;
             // (the "正在生成图片…" placeholder becomes the image on reload)
             // instead of a forever-loading bubble.
             if (self->_imageGenCancelled) {
-                cleanup();
+                [self _resetImageGenStateIfCurrent:stillCurrent];
                 self->_imageGenCancelled = NO;
                 return;
             }
@@ -1504,16 +1573,11 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                         if ([ec.messages containsObject:capturedMsg]) { [errStore saveConversation:ec]; break; }
                     }
                     [ChatMessageCell invalidateHeightCache];
-                    [self->_tableView reloadData];
-                    [self _scrollToBottomAnimated:YES];
-                    // v261204-2-FIX6: 与 :1357 正常成功分支同源 —— 过期回调
-                    // (superseded) 不得清空"当前"请求的 imageGenAssistantMessage，
-                    // 否则 A 被 B 取代后 A 返回畸形数据会把 B 的指针抹掉 → B
-                    // 完成时 stillCurrent=NO → cleanup 不复位 isStreaming → 卡死。
                     if (!superseded) {
-                        self.imageGenAssistantMessage = nil;
+                        [self->_tableView reloadData];
+                        [self _scrollToBottomAnimated:YES];
                     }
-                    cleanup();
+                    [self _resetImageGenStateIfCurrent:stillCurrent];
                     return;
                 }
                 // Write the PNG under Documents/genimg/<uuid>.png.
@@ -1591,13 +1655,24 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                 [ChatMessageCell invalidateHeightCache];
                 [self->_tableView reloadData];
                 [self _scrollToBottomAnimated:YES];
-                self.imageGenAssistantMessage = nil;
             } else {
                 [[Logger sharedLogger] info:@"imggen ✓ result saved to background conversation (superseded)"];
             }
-            cleanup();
+            [self _resetImageGenStateIfCurrent:stillCurrent];
         });
     });
+}
+
+- (void)_resetImageGenStateIfCurrent:(BOOL)stillCurrent
+{
+    // 仅当前生图请求才复位全局 UI 状态；过期回调（停止/切会话/被新请求取代）
+    // 不得触碰 isStreaming —— 用户可能已经开始了新的文本流。
+    if (!stillCurrent) return;
+    _imageGenInProgress = NO;
+    self.imageGenAssistantMessage = nil;
+    [self _disarmStreamWatchdog];
+    _composer.isStreaming = NO;
+    [_composer refreshPlusButtonVisuals];
 }
 
 - (void)_sendUserMessage:(NSString *)text
@@ -1728,14 +1803,16 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 
     // Disable composer while streaming.
     _composer.isStreaming = YES;
+    self.activeStreamAssistantID = assistantMsg.messageID;
+    self.streamToolRunning = NO;
+    self.expectingStopFinish = NO;
+    self.lastRefreshCost = 0;
+    self.lastRowReloadTime = 0;
     [self _armStreamWatchdog];
     // v261103-1: mark the assistant message as "streaming" so the cell
     // uses the FAST render path (no emoji-font / color-remap / table /
     // math passes). Cleared in didFinish/didFail/didGenerateImage.
     [ChatMessageCell markMessageStreaming:assistantMsg.messageID];
-    // v261207-B82: 新一轮流式从最快节奏起步，不继承上一条回复的耗时/时间戳。
-    self.lastRefreshCost = 0;
-    self.lastRowReloadTime = 0;
     NSDictionary *settings = [SettingsViewController loadSettings];
     BOOL useTransit       = [[settings objectForKey:SettingsKeyUseTransit] boolValue];
     NSString *transitURL  = [settings objectForKey:SettingsKeyTransitURL];
@@ -1992,13 +2069,14 @@ static CGFloat const kSearchStatusHeight = 24.0f;
     // 2. AND modelSupportsThinking ON (model supports it)
     // Either OFF → don't send `thinking` parameter.
     _networkService.thinkingEnabled = deepThinking;
+    self.lastStreamActivityTs = [NSDate timeIntervalSinceReferenceDate];
+    BOOL started = NO;
     if (webSearch) {
         [self _showSearchStatus:@"AI 可调用工具"];
-        // New tool_calls entry point.
-        [_networkService streamChatWithUseTransit:useTransit
+        started = [_networkService streamChatWithUseTransit:useTransit
                                         transitURL:transitURL
                                           baseURL:baseURL
-                                          provider:provider
+                                         provider:provider
                                            apiKey:apiKey
                                             model:model
                                       temperature:temperature
@@ -2007,26 +2085,34 @@ static CGFloat const kSearchStatusHeight = 24.0f;
                                    enableWebSearchTools:YES
                                        tavilyKey:tavilyKey
                                  tavilyMaxResults:tavilyMaxResults];
-        // v261129-8: 请求已发出，此刻再做主线程深拷贝持久化（与网络往返重叠）
-        [[ConversationStore sharedStore] saveConversation:_conversation];
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:ChatViewControllerConversationListDidChangeNotification
-                          object:nil];
     } else {
-        [_networkService streamChatWithUseTransit:useTransit
+        started = [_networkService streamChatWithUseTransit:useTransit
                                         transitURL:transitURL
                                           baseURL:baseURL
-                                          provider:provider
+                                         provider:provider
                                            apiKey:apiKey
                                             model:model
                                       temperature:temperature
                                          messages:messages
                                    conversationID:conversationID];
-        // v261129-8: 同上 —— 请求发出后再持久化，降低首字延迟
+    }
+    if (started) {
+        self.activeNetworkGeneration = _networkService.streamGeneration;
+        // v261129-8: 请求已发出，此刻再做持久化与列表变更通知。
         [[ConversationStore sharedStore] saveConversation:_conversation];
         [[NSNotificationCenter defaultCenter]
             postNotificationName:ChatViewControllerConversationListDidChangeNotification
                           object:nil];
+    } else if (_composer.isStreaming) {
+        // streamChat 同步失败（如非法 BaseURL）通常已在内部触发 didFail 解锁；
+        // 若仍未解锁则兜底收尾，绝不把发送按钮留在停止态。
+        [[Logger sharedLogger] warn:@"ChatVC stream launch returned NO — unlocking composer"];
+        Message *target = [self _activeStreamTargetMessage];
+        if (target && (target.content.length == 0 || [target.content isEqualToString:@"…"])) {
+            target.content = NSLocalizedString(@"⚠️ 请求未能启动（请检查 BaseURL 与网络设置）", nil);
+        }
+        [self _forceUnlockComposer];
+        [self _refreshLastRowForce:YES];
     }
 }
 
@@ -2036,12 +2122,18 @@ static CGFloat const kSearchStatusHeight = 24.0f;
 didReceiveChunkForConversationID:(NSString *)conversationID
                    fullText:(NSString *)fullText
 {
-    [self _armStreamWatchdog];   // 有数据 → 重置看门狗
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self networkService:svc didReceiveChunkForConversationID:conversationID fullText:fullText];
+        });
+        return;
+    }
+    if (!_composer.isStreaming) return;
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
-    // v261217-PERF: 先暂存，等 _refreshLastRowForce 真正刷新时再写入
-    // Message.content（copy 属性），避免每个 50ms chunk 都整段复制一次。
+    if (svc.streamGeneration != self.activeNetworkGeneration) return;
+    self.lastStreamActivityTs = [NSDate timeIntervalSinceReferenceDate];
+    self.streamToolRunning = NO;
     self.pendingChunkText = fullText;
-    // Don't save to disk on every chunk — only on finish/thinking-change.
     [self _refreshLastRow];
 }
 
@@ -2049,12 +2141,19 @@ didReceiveChunkForConversationID:(NSString *)conversationID
 didReceiveThinkingForConversationID:(NSString *)conversationID
                   thinkingText:(NSString *)thinkingText
 {
-    [self _armStreamWatchdog];
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self networkService:svc didReceiveThinkingForConversationID:conversationID thinkingText:thinkingText];
+        });
+        return;
+    }
+    if (!_composer.isStreaming) return;
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
+    if (svc.streamGeneration != self.activeNetworkGeneration) return;
     if ([_conversation.messages count] == 0) return;
-    // v261217-PERF: 同上，思考文本也等刷新节拍再写入（thinking 也是 copy 属性）。
+    self.lastStreamActivityTs = [NSDate timeIntervalSinceReferenceDate];
+    self.streamToolRunning = NO;
     self.pendingThinkingText = thinkingText;
-    // Don't save to disk on every chunk — only on finish.
     [self _refreshLastRow];
 }
 
@@ -2062,9 +2161,16 @@ didReceiveThinkingForConversationID:(NSString *)conversationID
 didReceiveToolCallForConversationID:(NSString *)conversationID
                           toolName:(NSString *)toolName
 {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self networkService:svc didReceiveToolCallForConversationID:conversationID toolName:toolName];
+        });
+        return;
+    }
+    if (!_composer.isStreaming) return;
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
-    [self _armStreamWatchdog];
-    // Show status banner indicating the AI is calling a search tool.
+    if (svc.streamGeneration != self.activeNetworkGeneration) return;
+    self.lastStreamActivityTs = [NSDate timeIntervalSinceReferenceDate];
     NSString *status = [NSString stringWithFormat:@"调用工具: %@", toolName ?: @"unknown"];
     [self _showSearchStatus:status];
 }
@@ -2072,20 +2178,28 @@ didReceiveToolCallForConversationID:(NSString *)conversationID
 - (void)networkService:(NetworkService *)svc
 didReceiveToolCallStartedForConversationID:(NSString *)conversationID
 {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self networkService:svc didReceiveToolCallStartedForConversationID:conversationID];
+        });
+        return;
+    }
+    if (!_composer.isStreaming) return;
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
-    [self _armStreamWatchdog];
+    if (svc.streamGeneration != self.activeNetworkGeneration) return;
+    self.streamToolRunning = YES;
+    self.lastStreamActivityTs = [NSDate timeIntervalSinceReferenceDate];
     [self _showSearchStatus:@"正在执行工具…"];
 }
 
 - (void)_appendGeneratedImageFileNameToCurrentAssistant:(NSString *)fileName
 {
     if (![fileName isKindOfClass:[NSString class]] || fileName.length == 0) return;
-    if ([_conversation.messages count] == 0) return;
-    Message *lastMsg = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
-    if (![lastMsg isAssistant]) return;
+    Message *target = [self _activeStreamTargetMessage];
+    if (!target || ![target isAssistant]) return;
     NSMutableArray *paths = [NSMutableArray array];
-    if ([lastMsg.generatedImagePaths isKindOfClass:[NSArray class]]) {
-        for (id obj in lastMsg.generatedImagePaths) {
+    if ([target.generatedImagePaths isKindOfClass:[NSArray class]]) {
+        for (id obj in target.generatedImagePaths) {
             if ([obj isKindOfClass:[NSString class]] && [(NSString *)obj length] > 0
                 && ![paths containsObject:obj]) {
                 [paths addObject:obj];
@@ -2093,8 +2207,9 @@ didReceiveToolCallStartedForConversationID:(NSString *)conversationID
         }
     }
     if (![paths containsObject:fileName]) [paths addObject:fileName];
-    lastMsg.generatedImagePaths = paths;
-    lastMsg.generatedImagePath = [paths objectAtIndex:0];
+    target.generatedImagePaths = paths;
+    target.generatedImagePath = [paths objectAtIndex:0];
+    _conversation.updatedAt = [NSDate date];
     [[ConversationStore sharedStore] saveConversation:_conversation];
     [ChatMessageCell invalidateHeightCache];
     [self _refreshLastRowForce:YES];
@@ -2106,140 +2221,179 @@ didGenerateImageForConversationID:(NSString *)conversationID
             imageDataURL:(NSString *)imageDataURL
                fileName:(NSString *)fileName
 {
-    [self _armStreamWatchdog];
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self networkService:svc didGenerateImageForConversationID:conversationID imageDataURL:imageDataURL fileName:fileName];
+        });
+        return;
+    }
     if (![conversationID isEqualToString:_conversation.conversationID]) return;
+    if (svc.streamGeneration != self.activeNetworkGeneration) return;
+    self.lastStreamActivityTs = [NSDate timeIntervalSinceReferenceDate];
     if ([fileName isKindOfClass:[NSString class]] && fileName.length > 0) {
         [self _appendGeneratedImageFileNameToCurrentAssistant:fileName];
         return;
     }
-    // No fileName (unexpected) — fall back to decoding imageDataURL.
     if ([imageDataURL isKindOfClass:[NSString class]] && imageDataURL.length > 0) {
         [self networkService:svc didGenerateImageForConversationID:conversationID imageDataURL:imageDataURL];
     }
 }
 
 // Legacy 3-arg callback fallback: decode base64 → persist to Documents/genimg/<uuid>.<ext>
-// so generated images are NEVER stuffed into persisted Message.images as base64.
+// 放到 LOW 后台队列解码+写盘，避免大图 base64 解码与磁盘写入阻塞主线程卡死 UI。
 - (void)networkService:(NetworkService *)svc
 didGenerateImageForConversationID:(NSString *)conversationID
             imageDataURL:(NSString *)imageDataURL
 {
-    [self _armStreamWatchdog];
-    if (![conversationID isEqualToString:_conversation.conversationID]) return;
-    if (![imageDataURL isKindOfClass:[NSString class]] || imageDataURL.length == 0) return;
-    if ([_conversation.messages count] == 0) return;
-
-    NSRange comma = [imageDataURL rangeOfString:@","];
-    if (comma.location == NSNotFound) return;
-    NSString *header = [imageDataURL substringToIndex:comma.location];
-    NSString *b64 = [imageDataURL substringFromIndex:comma.location + 1];
-    NSData *imgData = [NSData dataFromBase64String:b64];
-    if (imgData.length == 0) return;
-    NSString *ext = ([header rangeOfString:@"jpeg" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                     [header rangeOfString:@"jpg" options:NSCaseInsensitiveSearch].location != NSNotFound)
-                    ? @"jpg" : (([header rangeOfString:@"gif" options:NSCaseInsensitiveSearch].location != NSNotFound) ? @"gif" : @"png");
-    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    if ([dirs count] == 0) return;
-    NSString *genDir = [[dirs objectAtIndex:0] stringByAppendingPathComponent:@"genimg"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:genDir
-                             withIntermediateDirectories:YES
-                                                attributes:nil
-                                                     error:nil];
-    CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
-    CFStringRef uuidStr = uuid ? CFUUIDCreateString(kCFAllocatorDefault, uuid) : NULL;
-    NSString *fileName = uuidStr ? [NSString stringWithFormat:@"gen-%@.%@", (NSString *)uuidStr, ext] : nil;
-    if (uuidStr) CFRelease(uuidStr);
-    if (uuid) CFRelease(uuid);
-    if (fileName.length == 0) return;
-    NSString *fullPath = [genDir stringByAppendingPathComponent:fileName];
-    if ([imgData writeToFile:fullPath atomically:YES]) {
-        [self _appendGeneratedImageFileNameToCurrentAssistant:fileName];
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self networkService:svc didGenerateImageForConversationID:conversationID imageDataURL:imageDataURL];
+        });
+        return;
     }
+    if (![conversationID isEqualToString:_conversation.conversationID]) return;
+    if (svc.streamGeneration != self.activeNetworkGeneration) return;
+    if (![imageDataURL isKindOfClass:[NSString class]] || imageDataURL.length == 0) return;
+    if (imageDataURL.length > 32 * 1024 * 1024) return;
+    self.lastStreamActivityTs = [NSDate timeIntervalSinceReferenceDate];
+
+    NSString *cidSnap = conversationID;
+    NSString *dataURLSnap = imageDataURL;
+    NSUInteger genSnap = self.activeNetworkGeneration;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSRange comma = [dataURLSnap rangeOfString:@","];
+        NSString *writtenName = nil;
+        if (comma.location != NSNotFound && comma.location + 1 < dataURLSnap.length) {
+            NSString *header = [dataURLSnap substringToIndex:comma.location];
+            NSString *b64 = [dataURLSnap substringFromIndex:comma.location + 1];
+            NSData *imgData = [NSData dataFromBase64String:b64];
+            if (imgData.length > 0) {
+                NSString *ext = ([header rangeOfString:@"jpeg" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                 [header rangeOfString:@"jpg" options:NSCaseInsensitiveSearch].location != NSNotFound)
+                                ? @"jpg" : (([header rangeOfString:@"gif" options:NSCaseInsensitiveSearch].location != NSNotFound) ? @"gif" : @"png");
+                NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+                if ([dirs count] > 0) {
+                    NSString *genDir = [[dirs objectAtIndex:0] stringByAppendingPathComponent:@"genimg"];
+                    [[NSFileManager defaultManager] createDirectoryAtPath:genDir
+                                             withIntermediateDirectories:YES
+                                                                attributes:nil
+                                                                     error:nil];
+                    CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
+                    CFStringRef uuidStr = uuid ? CFUUIDCreateString(kCFAllocatorDefault, uuid) : NULL;
+                    NSString *candidate = uuidStr ? [NSString stringWithFormat:@"gen-%@.%@", (NSString *)uuidStr, ext] : nil;
+                    if (uuidStr) CFRelease(uuidStr);
+                    if (uuid) CFRelease(uuid);
+                    if (candidate.length > 0) {
+                        NSString *fullPath = [genDir stringByAppendingPathComponent:candidate];
+                        if ([imgData writeToFile:fullPath atomically:YES]) {
+                            writtenName = candidate;
+                        }
+                    }
+                }
+            }
+        }
+        if (writtenName) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_composer.isStreaming &&
+                    self->_networkService.streamGeneration == genSnap &&
+                    [cidSnap isEqualToString:self->_conversation.conversationID]) {
+                    self.lastStreamActivityTs = [NSDate timeIntervalSinceReferenceDate];
+                    [self _appendGeneratedImageFileNameToCurrentAssistant:writtenName];
+                }
+            });
+        }
+        [pool drain];
+    });
 }
 
 - (void)networkService:(NetworkService *)svc
 didFinishForConversationID:(NSString *)conversationID
                 fullText:(NSString *)fullText
 {
-    if (![conversationID isEqualToString:_conversation.conversationID]) return;
-    // v261025-1: EMPTY-REPLY guard — a 200 OK with zero content chars is
-    // NOT a usable answer. Surface it clearly in the bubble (NetworkService
-    // already logged the raw body head for diagnosis) instead of silently
-    // showing a blank/“…” bubble.
-    if (fullText.length == 0) {
-        // v261103-5: if the AI produced thinking content but no answer
-        // (common after tool calls — the AI "thought" but didn't respond),
-        // show the thinking content instead of the generic "空回复" error.
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self networkService:svc didFinishForConversationID:conversationID fullText:fullText];
+        });
+        return;
+    }
+    if (![conversationID isEqualToString:_conversation.conversationID]) {
+        self.expectingStopFinish = NO;
+        return;
+    }
+    BOOL wasUserStop = self.expectingStopFinish;
+    BOOL genMatch = (svc.streamGeneration == self.activeNetworkGeneration);
+    if (!wasUserStop && (!genMatch || !_composer.isStreaming)) return;
+
+    // 立即清除流身份与锁标志，防止收尾期间重入回调二次写入。
+    self.expectingStopFinish = NO;
+    self.pendingChunkText = nil;
+
+    Message *target = [self _activeStreamTargetMessage];
+    self.activeStreamAssistantID = nil;
+
+    // 先 flush 暂存的 thinking（用户点停止时 stopGenerating 会先清 _thinkingAccumulated，
+    // 再通过 didReceiveThinking 投递 capturedThinking 到 pendingThinkingText）。
+    if (self.pendingThinkingText.length > 0 && target && [target isAssistant]) {
+        target.thinking = self.pendingThinkingText;
+    }
+    self.pendingThinkingText = nil;
+
+    NSString *finalText = fullText ?: @"";
+    if (finalText.length == 0) {
         NSString *thinking = [svc accumulatedThinking];
-        if (thinking && thinking.length > 0) {
-            fullText = [NSString stringWithFormat:@"（AI 完成了推理但未生成回复。推理内容：）\n\n%@", thinking];
+        if (thinking.length == 0) thinking = target.thinking;
+        if (thinking.length > 0) {
+            finalText = [NSString stringWithFormat:@"（AI 完成了推理但未生成回复。推理内容：）\n\n%@", thinking];
+        } else if (wasUserStop) {
+            finalText = NSLocalizedString(@"（已停止生成）", nil);
         } else {
-            fullText = NSLocalizedString(@"⚠️ 服务器返回了空回复（详见日志——可能为上游异常）", nil);
+            finalText = NSLocalizedString(@"⚠️ 服务器返回了空回复（详见日志——可能为上游异常）", nil);
         }
     }
-    // v261217-PERF: 最终全文直接落消息，丢弃暂存的中间态。
-    self.pendingChunkText = nil;
-    self.pendingThinkingText = nil;
-    [_conversation updateLastAssistantMessageContent:fullText ?: @""];
-    // Attach accumulated thinking text to the message — preserves it
-    // across launches / conversation switches.
-    if ([_conversation.messages count] > 0) {
-        Message *last = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
-        if ([last isAssistant]) {
-            // v261126-6: 只在 accumulatedThinking 非空时覆盖。用户点"停止"
-            // 时 NetworkService 已清空 _thinkingAccumulated 并同步送达
-            // capturedThinking（last.thinking 已被设置）；此处若无条件覆盖
-            // 会用空串抹掉思考内容 → 停止后思考卡片变空。
-            NSString *finalThinking = [svc accumulatedThinking];
-            if (finalThinking.length > 0) {
-                last.thinking = finalThinking;
-            }
-        }
+
+    if (target && [target isAssistant]) {
+        target.content = finalText;
+        NSString *finalThinking = [svc accumulatedThinking];
+        if (finalThinking.length > 0) target.thinking = finalThinking;
+        _conversation.updatedAt = [NSDate date];
+        [ChatMessageCell markMessageDone:target.messageID];
     }
     [[ConversationStore sharedStore] saveConversation:_conversation];
-    // v261103-1: streaming finished → clear the fast-path flag. The next
-    // render uses the FULL MarkdownParser path (restores emoji font,
-    // color remap, tables, math blocks).
-    if ([_conversation.messages count] > 0) {
-        Message *last = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
-        if ([last isAssistant]) {
-            [ChatMessageCell markMessageDone:last.messageID];
-            // v261103-1: fire a local notification when the app is in the
-            // background so the user is alerted that the AI reply finished.
-            // iOS 6: UILocalNotification (deprecated in iOS 10 but the only
-            // option for our deployment target 6.0). The notification body
-            // is the first ~80 chars of the reply (enough for the user to
-            // decide whether to switch back to the app).
-            UIApplicationState appState = [[UIApplication sharedApplication] applicationState];
-            if (appState != UIApplicationStateActive) {
-                NSString *preview = fullText ?: @"";
-                // Strip markdown markers + newlines for a cleaner preview.
-                preview = [preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-                preview = [preview stringByReplacingOccurrencesOfString:@"**" withString:@""];
-                preview = [preview stringByReplacingOccurrencesOfString:@"`" withString:@""];
-                preview = [preview stringByReplacingOccurrencesOfString:@":::tool" withString:@""];
-                preview = [preview stringByReplacingOccurrencesOfString:@":::" withString:@""];
-                if (preview.length > 80) {
-                    preview = [NSString stringWithFormat:@"%@…", [preview substringToIndex:80]];
-                }
-                UILocalNotification *notif = [[[UILocalNotification alloc] init] autorelease];
-                if (notif) {
-                    notif.fireDate = [NSDate date];
-                    notif.timeZone = [NSTimeZone defaultTimeZone];
-                    notif.alertBody = preview.length > 0 ? preview : @"AI 回复完成";
-                    notif.alertAction = NSLocalizedString(@"查看", nil);
-                    notif.applicationIconBadgeNumber = 1;
-                    [[UIApplication sharedApplication] scheduleLocalNotification:notif];
-                }
+
+    // iOS 6 本地完成通知（后台时提醒用户）。
+    if (target) {
+        UIApplicationState appState = [[UIApplication sharedApplication] applicationState];
+        if (appState != UIApplicationStateActive) {
+            NSString *preview = finalText ?: @"";
+            preview = [preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            preview = [preview stringByReplacingOccurrencesOfString:@"**" withString:@""];
+            preview = [preview stringByReplacingOccurrencesOfString:@"`" withString:@""];
+            preview = [preview stringByReplacingOccurrencesOfString:@":::tool" withString:@""];
+            preview = [preview stringByReplacingOccurrencesOfString:@":::" withString:@""];
+            if (preview.length > 80) {
+                preview = [NSString stringWithFormat:@"%@…", [preview substringToIndex:80]];
+            }
+            UILocalNotification *notif = [[[UILocalNotification alloc] init] autorelease];
+            if (notif) {
+                notif.fireDate = [NSDate date];
+                notif.timeZone = [NSTimeZone defaultTimeZone];
+                notif.alertBody = preview.length > 0 ? preview : @"AI 回复完成";
+                notif.alertAction = NSLocalizedString(@"查看", nil);
+                notif.applicationIconBadgeNumber = 1;
+                [[UIApplication sharedApplication] scheduleLocalNotification:notif];
             }
         }
     }
+
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(_onScheduledStreamFlush) object:nil];
+    self.pendingStreamFlushScheduled = NO;
     [self _disarmStreamWatchdog];
+    _composer.isStreaming = NO;
+    [self _hideSearchStatus];
+    [_composer refreshPlusButtonVisuals];
     [self _refreshLastRowForce:YES];
-    // v261215-b94（反馈"回复完到了用户气泡顶就划不动"）：这类滚动死锁无法
-    // 静态确定是 contentSize 不足、autoFollow 卡 NO、还是 dragging 标志未复位；
-    // 贸然强制回底会打断用户看历史（违反本项目"尊重用户滚动位置"的一贯设计）。
-    // 改为完成时记一条诊断日志，记录真实状态，下一轮据真机日志定点修，不猜。
+
     if (DiagOn(kDiagTiming)) {
         CGFloat cH = _tableView.contentSize.height;
         CGFloat vH = _tableView.bounds.size.height;
@@ -2253,71 +2407,57 @@ didFinishForConversationID:(NSString *)conversationID
             cH, vH, offY, (cH - vH - offY), (unsigned long)rows, lastH,
             self.autoFollowStream ? 1 : 0, self.tableViewUserDragging ? 1 : 0]];
     }
-    _composer.isStreaming = NO;
-    [self _hideSearchStatus];
 }
 
 - (void)networkService:(NetworkService *)svc
 didFailForConversationID:(NSString *)conversationID
                 error:(NSError *)error
 {
-    // Only the stream belonging to the visible conversation may change
-    // the composer. A late failure from an abandoned conversation must
-    // not unlock a newer stream that happens to be running now.
-    if (![conversationID isEqualToString:_conversation.conversationID]) return;
-    NSUInteger failedGeneration = svc.streamGeneration;
-    // v261213-b91 (MRC 野指针修复): 本工程 MRC，block 捕获的 ObjC 对象不会自动
-    // retain。didFail 可能从后台网络线程回调（NetworkService 连接失败路径），此时
-    // 走 dispatch_async 把 block 拷到堆，方法随即返回。conversationID 是 autoreleased
-    // 参数、svc/self 也无强引用保证 —— block 在主队列执行时它们可能已释放 →
-    // bad memory access (iOS5 实测崩溃)。显式 copy/retain 捕获对象，block 末尾释放。
-    NSString *cid = [conversationID copy];
-    NetworkService *svcRef = [svc retain];   // 即 self.networkService
-    ChatViewController *selfRef = [self retain];
-    void (^unlockIfCurrent)(void) = ^{
-        BOOL stillCurrent = (svcRef.streamGeneration == failedGeneration &&
-                             [cid isEqualToString:selfRef.conversation.conversationID]);
-        if (stillCurrent) {
-            [selfRef _forceUnlockComposer];
-        }
-        [cid release];
-        [svcRef release];
-        [selfRef release];
-    };
-    if ([NSThread isMainThread]) {
-        unlockIfCurrent();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), unlockIfCurrent);
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self networkService:svc didFailForConversationID:conversationID error:error];
+        });
+        return;
     }
+    // 只校验会话与「仍在流式中」：_abortStreamWithError 内部已先递增 _streamGeneration
+    // 再回调 didFail，绝不能因 streamGeneration != activeNetworkGeneration 而丢弃失败收尾。
+    if (![conversationID isEqualToString:_conversation.conversationID]) return;
+    if (!_composer.isStreaming && !self.expectingStopFinish) return;
+
     NSString *errText = [NSString stringWithFormat:@"⚠️ %@",
                          error.localizedDescription ?: @"网络错误"];
     [[Logger sharedLogger] error:[NSString stringWithFormat:
         @"networkService didFail conv=%@ code=%ld desc=%@",
         conversationID, (long)error.code,
         error.localizedDescription ?: @"(no desc)"]];
-    // v261223-1: NEVER strip user images from history on failure — doing so
-    // silently destroyed the user's uploaded photos on transient TLS/network
-    // errors (and -1200 strip-retry discarded the user's image message).
-    // Keep images intact so the user can retry / regenerate / edit with them.
     if (error.code == -1200 || error.code == -1012) {
         errText = [errText stringByAppendingString:
             NSLocalizedString(@"\n（图片已保留在消息中，可稍后重试、重新生成或编辑重发）", nil)];
     }
+
+    Message *target = [self _activeStreamTargetMessage];
+    // 先落已收到的部分正文：网络中途断开时保留已生成内容并追加错误提示，而非整段抹掉。
+    if (self.pendingChunkText.length > 0 && target) {
+        target.content = self.pendingChunkText;
+    }
     self.pendingChunkText = nil;
     self.pendingThinkingText = nil;
-    [_conversation updateLastAssistantMessageContent:errText];
-    [[ConversationStore sharedStore] saveConversation:_conversation];
-    // v261103-1: clear streaming flag on failure too — the message is
-    // now stable (error text), so render it through the FULL path.
-    if ([_conversation.messages count] > 0) {
-        Message *last = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
-        if ([last isAssistant]) {
-            [ChatMessageCell markMessageDone:last.messageID];
-        }
+
+    if (target && [target isAssistant]) {
+        NSString *base = (target.content.length > 0 && ![target.content isEqualToString:@"…"])
+            ? target.content : nil;
+        target.content = base ? [base stringByAppendingFormat:@"\n\n%@", errText] : errText;
+        _conversation.updatedAt = [NSDate date];
+        [ChatMessageCell markMessageDone:target.messageID];
     }
+    self.activeStreamAssistantID = nil;
+    self.expectingStopFinish = NO;
+    [[ConversationStore sharedStore] saveConversation:_conversation];
+
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(_onScheduledStreamFlush) object:nil];
+    self.pendingStreamFlushScheduled = NO;
+    [self _forceUnlockComposer];
     [self _refreshLastRowForce:YES];
-    _composer.isStreaming = NO;
-    [self _hideSearchStatus];
 }
 
 // v261201-2: 失败兜底 —— 只做最小、幂等的交互解锁，不碰会话内容。
@@ -2338,68 +2478,71 @@ didFailForConversationID:(NSString *)conversationID
     [self _refreshLastRowForce:NO];
 }
 
+- (void)_onScheduledStreamFlush
+{
+    self.pendingStreamFlushScheduled = NO;
+    [self _refreshLastRowForce:NO];
+}
+
 - (void)_refreshLastRowForce:(BOOL)force
 {
     if ([_conversation.messages count] == 0) return;
-    // v261209-FIX (反馈 #[AICHAT] 2026.12.09 22:31)：范围放宽到 10-1000ms，
-    // 允许用户输入 10ms 高频刷新。流式 OFF 时不用 throttle（非流式一次性返回）。
-    NSTimeInterval throttleInterval = 0.3;
+    // v261225-1: iPod touch 4 单核 A4 上 10~50ms 刷新只会把主线程打满造成卡死。
+    // 节流下限 150ms（≈6~7 次/秒视觉依然连贯），并按实测刷新耗时动态退让。
+    NSTimeInterval throttleInterval = 0.25;
     BOOL userSetInterval = [[NSUserDefaults standardUserDefaults] objectForKey:@"streamingInterval"] != nil;
     if (userSetInterval) {
         NSInteger ms = [[NSUserDefaults standardUserDefaults] integerForKey:@"streamingInterval"];
-        if (ms < 10) ms = 10;
+        if (ms < 150) ms = 150;
         if (ms > 1000) ms = 1000;
         throttleInterval = (NSTimeInterval)ms / 1000.0;
     }
-    // v261215-b93: 用户设定freq的成本兜底。
-    // b87 为了让用户能设 10ms，在 userSetInterval 时【完全关闭】了动态退让 ——
-    // 但 12.14 的 DIAG 日志证明这是漏洞：10ms 档单次刷新均 398ms / 峰值 1014ms，
-    // 设定值形同虚设，主线程被连续刷新占满（用户所见"一段一段 + 卡"）。
-    // 恢复成本兜底，但加两道保护，避免退回 b82"越出越慢"老病：
-    //   · 只在实测成本显著超过设定间隔（>1.5x）时才退让 —— 快设备上成本远低于
-    //     设定值，行为与 b87 完全一致（设 10ms 就真跑 10ms）；
-    //   · 硬顶 400ms —— 慢设备最多退到 400ms，不随内容变长无限撑大。
-    // 这样既不堆积，也不会"越输出越慢"，且用户的中等档位（≥400ms）不受影响。
-    // force（完成/失败）仍跳过节流。
-    const NSTimeInterval kStreamCostCap = 0.4;
-    if (!force && self.lastRefreshCost > 0 && throttleInterval < kStreamCostCap) {
-        NSTimeInterval need = self.lastRefreshCost * 1.2;
-        if (need > throttleInterval * 1.5) {
-            throttleInterval = MIN(need, kStreamCostCap);
-        }
+    throttleInterval = MAX(throttleInterval, 0.15);
+    // 成本退让：让单次刷新耗时约占周期 40% 以下（单核设备留足触摸/滚动/绘制时间片），
+    // 上限 0.8s。force（完成/失败）仍跳过节流。
+    if (!force && self.lastRefreshCost > 0) {
+        NSTimeInterval need = self.lastRefreshCost * 2.5;
+        if (need > throttleInterval) throttleInterval = MIN(need, 0.8);
     }
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (!force && now - self.lastRowReloadTime < throttleInterval) return;
+    if (!force && now - self.lastRowReloadTime < throttleInterval) {
+        // 被节流时必须排一次兜底 flush：否则最后一个 chunk 后若进入长工具阶段，
+        // 屏幕上会停在旧文本直到工具结束。
+        if (!self.pendingStreamFlushScheduled) {
+            self.pendingStreamFlushScheduled = YES;
+            NSTimeInterval delay = throttleInterval - (now - self.lastRowReloadTime);
+            if (delay < 0.03) delay = 0.03;
+            [self performSelector:@selector(_onScheduledStreamFlush)
+                       withObject:nil
+                       afterDelay:delay
+                          inModes:[NSArray arrayWithObject:NSRunLoopCommonModes]];
+        }
+        return;
+    }
 
-    // v261217-PERF: 把暂存的流式文本/思考写回消息（每个刷新节拍最多一次 copy）。
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(_onScheduledStreamFlush) object:nil];
+    self.pendingStreamFlushScheduled = NO;
+
+    // 把暂存的流式文本/思考写回当前流绑定的 assistant 消息（每个节拍最多一次 copy）。
+    Message *targetMsg = [self _activeStreamTargetMessage];
     if (self.pendingChunkText) {
-        [_conversation updateLastAssistantMessageContent:self.pendingChunkText];
+        if (targetMsg) {
+            targetMsg.content = self.pendingChunkText;
+            _conversation.updatedAt = [NSDate date];
+        }
         self.pendingChunkText = nil;
     }
     if (self.pendingThinkingText) {
-        if ([_conversation.messages count] > 0) {
-            Message *lastMsg = [_conversation.messages objectAtIndex:[_conversation.messages count] - 1];
-            if ([lastMsg isAssistant]) lastMsg.thinking = self.pendingThinkingText;
-        }
+        if (targetMsg) targetMsg.thinking = self.pendingThinkingText;
         self.pendingThinkingText = nil;
     }
 
-    // Measure from the start, but publish the timestamp only after the
-    // refresh completes. Publishing it before the work let a slow refresh
-    // (e.g. 500ms on an iPod touch 4) immediately admit the next queued
-    // chunk, creating an unbounded main-thread backlog.
     NSTimeInterval refreshStart = [NSDate timeIntervalSinceReferenceDate];
 
-    // v261122-2 + v261208-b85: 记录刷新前用户是否停在底部附近 —— 只有
-    // "本来就在底部"且未主动上滑、未在拖拽时才跟随。三重条件缺一不可：
-    //   ① wasNearBottom: 位置判断（刷新前，避免 applyMessage 改变 contentSize 后误判）
-    //   ② autoFollowStream: 用户主动上滑看历史后关闭，发新消息/手动回底恢复
-    //   ③ !tableViewUserDragging: 手指正拖拽/惯性滚动时绝不碰 contentOffset
     CGFloat contentH0 = _tableView.contentSize.height;
     CGFloat viewH0 = _tableView.bounds.size.height;
     CGFloat offsetY0 = _tableView.contentOffset.y;
     CGFloat insetBottom0 = _tableView.contentInset.bottom;
-    // 距底部 80pt 内视为"在底部"
     BOOL wasNearBottom = (contentH0 - viewH0 - offsetY0 + insetBottom0) < 80.0f;
     BOOL shouldFollow = wasNearBottom && self.autoFollowStream && !self.tableViewUserDragging;
 
@@ -2407,68 +2550,42 @@ didFailForConversationID:(NSString *)conversationID
                                               inSection:0];
     if (!lastIdx || lastIdx.row < 0 ||
         lastIdx.row >= (NSInteger)[_tableView numberOfRowsInSection:0]) {
-        self.pendingRowHeightFlush = NO;
-        [_tableView reloadData];
-    } else {
-        // v261103-36: 直接 applyMessage 不走 reloadRows（避免 cross-fade 重叠）
-        ChatMessageCell *cell = (ChatMessageCell *)[_tableView cellForRowAtIndexPath:lastIdx];
-        Message *m = [_conversation.messages objectAtIndex:lastIdx.row];
-        if (cell && m) {
-            // v261206-FIX (13.33 生成时跳一下根治)：旧代码每个 chunk 都无条件
-            // 调 beginUpdates/endUpdates —— 它会让 tableView 重算【所有可见行】
-            // 高度并可能微调 contentOffset。绝大多数 chunk 只是往末行追加几个
-            // 字符、行数没变（高度没变），这次全表重排纯属多余 → 视觉上按生成
-            // 频率周期性抖一下。改为：先取 tableView 当前认的末行高度，apply
-            // 后重新查高度，只有高度【真正变化超过 0.5pt】才触发 beginUpdates；
-            // 高度没变就完全不碰 table 布局，流式增量刷新从此零抖动。
-            CGFloat oldRowH = [_tableView rectForRowAtIndexPath:lastIdx].size.height;
-            [cell applyMessage:m];
-            CGFloat newRowH = [self tableView:_tableView heightForRowAtIndexPath:lastIdx];
-            BOOL heightChanged = (newRowH - oldRowH > 0.5f || oldRowH - newRowH > 0.5f);
-            // v261216-B97: 完成/失败(force)时无论高度差是否超过 0.5pt，都强制
-            // 同步一次表格行高与 contentSize —— 流式→完成态（fast=NO）会从纯
-            // 文字变成横滑卡片，若这里漏同步，表格会沿用流式旧 contentSize，
-            // 表现为"首次回复完毕时划不动"，直到下次 reloadData 才恢复。
-            if (heightChanged || force) {
-                // v261208-b85: 用户正在拖拽/惯性滚动时，beginUpdates/endUpdates
-                // 会让 tableView 重排可见行 + 微调 contentOffset，直接打断手势
-                // （"流式划不到底"根因）。拖拽中只布局 cell 自身、不碰 table；
-                // 记下待刷新，手势结束后在 scrollView 代理里补做。
-                if (!self.tableViewUserDragging) {
-                    self.pendingRowHeightFlush = NO;
-                    [_tableView beginUpdates];
-                    [_tableView endUpdates];
-                    // begin/endUpdates 后表格的 contentSize 可能要到下一次布局
-                    // 才更新；先 layoutIfNeeded，确保随后的 _scrollToBottom 读到
-                    // 的是新 contentSize。
-                    [_tableView layoutIfNeeded];
-                } else {
-                    self.pendingRowHeightFlush = YES;
-                }
-                // cell.frame 更新后强制立即布局（消除新文字短暂溢出被盖住）。
-                [cell layoutIfNeeded];
-            }
-        } else if (!self.tableViewUserDragging) {
-            // v261122-2: 末行 cell 不在可视区（用户上滑看历史）时，旧代码
-            // 走整表 reloadData —— 每 300ms 全量重载所有可见 cell 的 Markdown
-            // 渲染，既卡顿又无必要。改为只重载这一行。
-            // v261208-b85: 拖拽中连这一行也跳过 —— reloadRows 会触发 table
-            // 内部 update，破坏手势连续性；末行本就不可见，停手后下个 chunk
-            // 会补上；v261216-B97: 用 pending 标志保证停手后一定补上。
-            [_tableView reloadRowsAtIndexPaths:[NSArray arrayWithObject:lastIdx]
-                              withRowAnimation:UITableViewRowAnimationNone];
+        if (!self.tableViewUserDragging) {
+            [_tableView reloadData];
             self.pendingRowHeightFlush = NO;
         } else {
             self.pendingRowHeightFlush = YES;
         }
+    } else {
+        ChatMessageCell *cell = (ChatMessageCell *)[_tableView cellForRowAtIndexPath:lastIdx];
+        Message *m = [_conversation.messages objectAtIndex:lastIdx.row];
+        if (cell && m) {
+            // 用可见 cell 自身 frame 高度作旧高，避免 rectForRowAtIndexPath 触发
+            // 全表高度累加；高度未变就不碰 beginUpdates/endUpdates，杜绝按 chunk 抖动。
+            CGFloat oldRowH = cell.frame.size.height;
+            [cell applyMessage:m];
+            CGFloat newRowH = [self tableView:_tableView heightForRowAtIndexPath:lastIdx];
+            BOOL heightChanged = (newRowH - oldRowH > 0.5f || oldRowH - newRowH > 0.5f);
+            if (heightChanged || force) {
+                if (!self.tableViewUserDragging) {
+                    self.pendingRowHeightFlush = NO;
+                    [_tableView beginUpdates];
+                    [_tableView endUpdates];
+                    [_tableView layoutIfNeeded];
+                } else {
+                    self.pendingRowHeightFlush = YES;
+                }
+                [cell layoutIfNeeded];
+            }
+        } else {
+            // 末行不在可视区：不 reloadRows、不整表 reloadData（离屏渲染 Markdown 极耗主线程）。
+            // 标记行高待同步；用户滑到底部时 cellForRow 会渲染已写入 Message 的最新文本。
+            self.pendingRowHeightFlush = YES;
+        }
     }
-    // v261122-2 + v261208-b85: 仅当"在底部 + 未主动上滑 + 未拖拽"才跟随。
-    // setContentOffset:animated:NO 会立即取消在途手势且不恢复 —— 必须在
-    // 拖拽期间彻底跳过，这是"流式输出时划不动"的直接修复。
     if (shouldFollow) {
         [self _scrollToBottomAnimated:NO];
     }
-    // v261207-B82：记录实测刷新耗时（平滑上一值，避免单帧抖动误导调度）。
     NSTimeInterval cost = [NSDate timeIntervalSinceReferenceDate] - refreshStart;
     self.lastRefreshCost = (self.lastRefreshCost > 0)
         ? (self.lastRefreshCost * 0.6 + cost * 0.4) : cost;

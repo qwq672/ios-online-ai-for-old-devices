@@ -49,6 +49,7 @@ typedef enum {
     NSArray *_displayLines;
     CGFloat _cardContentWidth;
     CGFloat _cardTextHeight;
+    NSAttributedString *_sourceSlice;
 }
 
 @property (nonatomic, assign) ChatBlockType type;
@@ -70,6 +71,9 @@ typedef enum {
 @property (nonatomic, retain) NSArray *displayLines;
 @property (nonatomic, assign) CGFloat cardContentWidth;  // 最长行宽（+2pt 余量）
 @property (nonatomic, assign) CGFloat cardTextHeight;    // 卡片正文高度（不含上下 padding）
+
+// 增量复用标识：文本块的原始 attributed slice（或思考块纯文本包装）
+@property (nonatomic, retain) NSAttributedString *sourceSlice;
 
 @end
 
@@ -97,5 +101,13 @@ typedef enum {
                                  messageID:(NSString *)messageID
                                     isUser:(BOOL)isUser
                                    isError:(BOOL)isError;
+
++ (ChatDocument *)documentWithRenderedAttr:(NSAttributedString *)rendered
+                          displayedContent:(NSString *)displayedContent
+                         displayedThinking:(NSString *)displayedThinking
+                                 messageID:(NSString *)messageID
+                                    isUser:(BOOL)isUser
+                                   isError:(BOOL)isError
+                          previousBlocks:(NSArray *)previousBlocks;
 
 @end

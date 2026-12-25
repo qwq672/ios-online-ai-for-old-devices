@@ -84,33 +84,42 @@
 - (id)initWithCoder:(NSCoder *)coder
 {
     if (self = [super init]) {
-        // decodeObjectForKey: returns autoreleased; assign-through-copy
-        // for NSString/NSDate (the property is declared `copy`).
-        _role        = (MessageRole)[coder decodeIntegerForKey:@"role"];
-        _content     = [[coder decodeObjectForKey:@"content"] copy];
-        _contentHTML = [[coder decodeObjectForKey:@"contentHTML"] copy];
-        _createdAt   = [[coder decodeObjectForKey:@"createdAt"] copy];
-        _messageID   = [[coder decodeObjectForKey:@"messageID"] copy];
-        _thinking    = [[coder decodeObjectForKey:@"thinking"] copy];
-        _images      = [[coder decodeObjectForKey:@"images"] retain];
-        // v261025-8: generated image file name (back-compat: nil on old
-        // conversation files — the message then renders as plain text).
-        _generatedImagePath = [[coder decodeObjectForKey:@"generatedImagePath"] copy];
-        _generatedImagePaths = [[coder decodeObjectForKey:@"generatedImagePaths"] retain];
-        // v261025-6: variants + currentVariantIndex. Back-compat: if the
-        // keys are missing (old conv file), default to empty + -1.
+        // Never use decodeIntegerForKey:/decodeBoolForKey: on unvalidated archive
+        // values: NSKeyedUnarchiver raises NSInvalidArgumentException if the
+        // stored object is not an NSNumber, and this target cannot use @try.
+        // decodeObjectForKey: + explicit class checks never raise on type mismatch.
+        id rawRole = [coder decodeObjectForKey:@"role"];
+        _role = [rawRole isKindOfClass:[NSNumber class]] ? (MessageRole)[rawRole integerValue] : MessageRoleAssistant;
+        if (_role < MessageRoleUser || _role > MessageRoleSystem) _role = MessageRoleAssistant;
+
+        id v = [coder decodeObjectForKey:@"content"];
+        _content = [v isKindOfClass:[NSString class]] ? [v copy] : nil;
+        v = [coder decodeObjectForKey:@"contentHTML"];
+        _contentHTML = [v isKindOfClass:[NSString class]] ? [v copy] : nil;
+        v = [coder decodeObjectForKey:@"createdAt"];
+        _createdAt = [v isKindOfClass:[NSDate class]] ? [v copy] : nil;
+        v = [coder decodeObjectForKey:@"messageID"];
+        _messageID = [v isKindOfClass:[NSString class]] ? [v copy] : nil;
+        v = [coder decodeObjectForKey:@"thinking"];
+        _thinking = [v isKindOfClass:[NSString class]] ? [v copy] : nil;
+        v = [coder decodeObjectForKey:@"images"];
+        _images = [v isKindOfClass:[NSArray class]] ? [v retain] : nil;
+        v = [coder decodeObjectForKey:@"generatedImagePath"];
+        _generatedImagePath = [v isKindOfClass:[NSString class]] ? [v copy] : nil;
+        v = [coder decodeObjectForKey:@"generatedImagePaths"];
+        _generatedImagePaths = [v isKindOfClass:[NSArray class]] ? [v retain] : nil;
+
         NSArray *decodedVariants = [coder decodeObjectForKey:@"variants"];
-        // v261025-6: ternary — if the decoded value is a real NSArray, retain
-        // it; otherwise fall back to an empty immutable array. NOTE: only
-        // ONE `[` at the start of the condition (the cond is itself a single
-        // message-send `[decodedVariants isKindOfClass:...]`). The double-
-        // bracket `[[cond]` was a v261025-6 typo that broke compilation.
         _variants = [decodedVariants isKindOfClass:[NSArray class]]
                     ? [decodedVariants retain]
                     : [@[] retain];
-        if ([coder containsValueForKey:@"currentVariantIndex"]) {
-            _currentVariantIndex = [coder decodeIntegerForKey:@"currentVariantIndex"];
+        id rawIdx = [coder decodeObjectForKey:@"currentVariantIndex"];
+        if ([rawIdx isKindOfClass:[NSNumber class]]) {
+            _currentVariantIndex = [rawIdx integerValue];
         } else {
+            _currentVariantIndex = -1;
+        }
+        if (_currentVariantIndex < -1 || _currentVariantIndex >= (NSInteger)[_variants count]) {
             _currentVariantIndex = -1;
         }
     }
@@ -207,10 +216,13 @@
     if (message.currentVariantIndex < 0 ||
         ![message.variants isKindOfClass:[NSArray class]] ||
         message.currentVariantIndex >= (NSInteger)[message.variants count]) {
-        return message.content ?: @"";
+        return [message.content isKindOfClass:[NSString class]] ? message.content : @"";
     }
-    NSDictionary *v = [message.variants objectAtIndex:message.currentVariantIndex];
-    NSString *c = [v objectForKey:@"content"];
+    id v = [message.variants objectAtIndex:message.currentVariantIndex];
+    if (![v isKindOfClass:[NSDictionary class]]) {
+        return [message.content isKindOfClass:[NSString class]] ? message.content : @"";
+    }
+    id c = [(NSDictionary *)v objectForKey:@"content"];
     return [c isKindOfClass:[NSString class]] ? c : @"";
 }
 
@@ -220,10 +232,13 @@
     if (message.currentVariantIndex < 0 ||
         ![message.variants isKindOfClass:[NSArray class]] ||
         message.currentVariantIndex >= (NSInteger)[message.variants count]) {
-        return message.thinking ?: @"";
+        return [message.thinking isKindOfClass:[NSString class]] ? message.thinking : nil;
     }
-    NSDictionary *v = [message.variants objectAtIndex:message.currentVariantIndex];
-    NSString *t = [v objectForKey:@"thinking"];
+    id v = [message.variants objectAtIndex:message.currentVariantIndex];
+    if (![v isKindOfClass:[NSDictionary class]]) {
+        return [message.thinking isKindOfClass:[NSString class]] ? message.thinking : nil;
+    }
+    id t = [(NSDictionary *)v objectForKey:@"thinking"];
     return [t isKindOfClass:[NSString class]] ? t : @"";
 }
 

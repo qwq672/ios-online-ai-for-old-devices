@@ -40,6 +40,7 @@
 #import "MarkdownParser.h"
 #import "iOS6Theme.h"
 #import "NSDataBase64.h"   // v261103-42: markdown 图片 base64 解码
+#import "ChatImageSupport.h"
 #include <string.h>        // v261202: 语法高亮关键字查表
 
 // v261202-2 性能优化：base64 内联图片解码缓存。
@@ -50,9 +51,12 @@
 static NSCache *gMarkdownImageCache = nil;
 static void MDImageCacheInit(void) {
     if (gMarkdownImageCache) return;
-    gMarkdownImageCache = [[NSCache alloc] init];
-    [gMarkdownImageCache setCountLimit:32];
-    [gMarkdownImageCache setTotalCostLimit:4 * 1024 * 1024];  // 4MB cap for old devices
+    static dispatch_once_t onceToken = 0;
+    dispatch_once(&onceToken, ^{
+        gMarkdownImageCache = [[NSCache alloc] init];
+        [gMarkdownImageCache setCountLimit:12];
+        [gMarkdownImageCache setTotalCostLimit:4 * 1024 * 1024];  // real bitmap bytes cap
+    });
 }
 
 // Helper macro: append a string with given attributes.
@@ -126,28 +130,58 @@ static NSString *_MDSanitizeInvisibles(NSString *s)
 {
     if (!s || s.length == 0) return s;
     NSUInteger len = s.length;
-    NSMutableString *r = [NSMutableString stringWithCapacity:len];
-    for (NSUInteger i = 0; i < len; ) {
-        unichar c = [s characterAtIndex:i];
-        if (c >= 0xD800 && c <= 0xDBFF) {           // 高代理项
-            if (i + 1 < len) {
-                unichar lo = [s characterAtIndex:i + 1];
-                if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                    uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (lo - 0xDC00) + 0x10000;
-                    if (cp >= 0xE0000 && cp <= 0xE01FF) { i += 2; continue; }
-                    [r appendFormat:@"%C%C", c, lo];
-                    i += 2;
-                    continue;
-                }
+    unichar *buf = (unichar *)malloc(len * sizeof(unichar));
+    if (!buf) return s;
+    [s getCharacters:buf range:NSMakeRange(0, len)];
+
+    // Fast pre-scan: most input has nothing to strip — return original string.
+    BOOL dirty = NO;
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar c = buf[i];
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 < len && buf[i + 1] >= 0xDC00 && buf[i + 1] <= 0xDFFF) {
+                uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (buf[i + 1] - 0xDC00) + 0x10000;
+                if (cp >= 0xE0000 && cp <= 0xE01FF) { dirty = YES; break; }
+                i++;
+                continue;
             }
-            i++;                                     // 孤立高代理项 → 丢弃
-            continue;
+            dirty = YES; break;   // lone high surrogate
         }
-        if (c >= 0xDC00 && c <= 0xDFFF) { i++; continue; }  // 孤立低代理项
-        if (_MDShouldDropUnit(c, NO)) { i++; continue; }
-        [r appendFormat:@"%C", c];
-        i++;
+        if (c >= 0xDC00 && c <= 0xDFFF) { dirty = YES; break; }
+        if (_MDShouldDropUnit(c, NO)) { dirty = YES; break; }
     }
+    if (!dirty) { free(buf); return s; }
+
+    NSMutableString *r = [NSMutableString stringWithCapacity:len];
+    NSUInteger runStart = 0;
+    NSUInteger i = 0;
+    while (i < len) {
+        unichar c = buf[i];
+        NSUInteger skip = 0;
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 < len && buf[i + 1] >= 0xDC00 && buf[i + 1] <= 0xDFFF) {
+                uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (buf[i + 1] - 0xDC00) + 0x10000;
+                skip = (cp >= 0xE0000 && cp <= 0xE01FF) ? 2 : 0;
+                if (skip == 0) { i += 2; continue; }
+            } else {
+                skip = 1;
+            }
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            skip = 1;
+        } else if (_MDShouldDropUnit(c, NO)) {
+            skip = 1;
+        }
+        if (skip == 0) { i++; continue; }
+        if (i > runStart) {
+            [r appendString:[NSString stringWithCharacters:buf + runStart length:i - runStart]];
+        }
+        i += skip;
+        runStart = i;
+    }
+    if (runStart < len) {
+        [r appendString:[NSString stringWithCharacters:buf + runStart length:len - runStart]];
+    }
+    free(buf);
     return r;
 }
 
@@ -156,23 +190,32 @@ static NSString *_MDSanitizeInvisibles(NSString *s)
 static NSString *_MDSanitizeCheckboxes(NSString *s)
 {
     if (!s || s.length == 0) return s;
-    if ([s rangeOfString:@"\u2610"].location == NSNotFound &&
-        [s rangeOfString:@"\u2611"].location == NSNotFound &&
-        [s rangeOfString:@"\u2612"].location == NSNotFound) {
+    NSRange r0 = [s rangeOfString:@"\u2610"];
+    NSRange r1 = [s rangeOfString:@"\u2611"];
+    NSRange r2 = [s rangeOfString:@"\u2612"];
+    if (r0.location == NSNotFound && r1.location == NSNotFound && r2.location == NSNotFound) {
         return s;
     }
     NSUInteger len = s.length;
+    unichar *buf = (unichar *)malloc(len * sizeof(unichar));
+    if (!buf) return s;
+    [s getCharacters:buf range:NSMakeRange(0, len)];
     NSMutableString *r = [NSMutableString stringWithCapacity:len + 8];
+    NSUInteger runStart = 0;
     for (NSUInteger i = 0; i < len; i++) {
-        unichar c = [s characterAtIndex:i];
-        if (c == 0x2610) {
-            [r appendString:@"[ ]"];
-        } else if (c == 0x2611 || c == 0x2612) {
-            [r appendString:@"[x]"];
-        } else {
-            [r appendString:[s substringWithRange:NSMakeRange(i, 1)]];
+        unichar c = buf[i];
+        if (c == 0x2610 || c == 0x2611 || c == 0x2612) {
+            if (i > runStart) {
+                [r appendString:[NSString stringWithCharacters:buf + runStart length:i - runStart]];
+            }
+            [r appendString:(c == 0x2610 ? @"[ ]" : @"[x]")];
+            runStart = i + 1;
         }
     }
+    if (runStart < len) {
+        [r appendString:[NSString stringWithCharacters:buf + runStart length:len - runStart]];
+    }
+    free(buf);
     return r;
 }
 
@@ -242,6 +285,7 @@ static const MDMathCmd kMDMathCmds[] = {
 };
 
 static NSString *_MDMathToUnicode(NSString *src, BOOL full);
+static NSString *_MDMathToUnicodeDepth(NSString *src, BOOL full, int depth);
 
 // v261210: 单数字分数 → Unicode 预组合分数字形（真正的上下分数，单一字形，
 // 衬线体覆盖），解决"最基本的分数没渲染"——旧实现一律输出 (a)/(b) 斜杠近似。
@@ -273,30 +317,36 @@ static NSString *_MDFractionGlyph(NSString *a, NSString *b)
     return nil;
 }
 
-static NSString *_MDMapScript(NSString *a, BOOL superScript)
+static NSString *_MDMapScriptDepth(NSString *a, BOOL superScript, int depth)
 {
     static NSString *const kSuper = @"⁰¹²³⁴⁵⁶⁷⁸⁹";
     static NSString *const kSub   = @"₀₁₂₃₄₅₆₇₈₉";
     // 下标内容可能仍含命令（如 \lim_{x\to0}），先做一次完整数学转换。
-    NSString *src = _MDMathToUnicode(a, YES);
+    // depth 限制防止畸形 LaTeX 互相递归导致栈溢出。
+    NSString *src = _MDMathToUnicodeDepth(a, YES, depth + 1);
     NSMutableString *r = [NSMutableString stringWithCapacity:src.length];
+    NSUInteger runStart = 0;
     for (NSUInteger k = 0; k < src.length; k++) {
         unichar c = [src characterAtIndex:k];
+        NSString *rep = nil;
         if (c >= '0' && c <= '9') {
             NSString *tab = superScript ? kSuper : kSub;
-            [r appendString:[tab substringWithRange:NSMakeRange(c - '0', 1)]];
-        } else if (c == '+' || c == '-' || c == '=' || c == '(' || c == ')' ||
-                   c == 'n' || c == 'i' || c == 'x' || c == 0x2192 || c == ' ') {
-            // 少量常见字符有 Unicode 上下标，其余保留原字形即可读
-            if (c == '+') [r appendString:superScript ? @"⁺" : @"₊"];
-            else if (c == '-') [r appendString:superScript ? @"⁻" : @"₋"];
-            else if (c == 'n') [r appendString:superScript ? @"ⁿ" : @"ₙ"];
-            else if (c == 'i') [r appendString:superScript ? @"ⁱ" : @"ᵢ"];
-            else if (c == 'x') [r appendString:superScript ? @"ˣ" : @"ₓ"];
-            else [r appendFormat:@"%C", c];
-        } else {
-            [r appendFormat:@"%C", c];
+            rep = [tab substringWithRange:NSMakeRange(c - '0', 1)];
+        } else if (c == '+') rep = superScript ? @"⁺" : @"₊";
+        else if (c == '-') rep = superScript ? @"⁻" : @"₋";
+        else if (c == 'n') rep = superScript ? @"ⁿ" : @"ₙ";
+        else if (c == 'i') rep = superScript ? @"ⁱ" : @"ᵢ";
+        else if (c == 'x') rep = superScript ? @"ˣ" : @"ₓ";
+        if (rep) {
+            if (k > runStart) {
+                [r appendString:[src substringWithRange:NSMakeRange(runStart, k - runStart)]];
+            }
+            [r appendString:rep];
+            runStart = k + 1;
         }
+    }
+    if (runStart < src.length) {
+        [r appendString:[src substringWithRange:NSMakeRange(runStart, src.length - runStart)]];
     }
     return r;
 }
@@ -341,7 +391,16 @@ static NSString *_MDReadArg(NSString *s, NSUInteger *pos)
 // 避免误伤普通文本与 Markdown 标记。
 static NSString *_MDMathToUnicode(NSString *src, BOOL full)
 {
+    return _MDMathToUnicodeDepth(src, full, 0);
+}
+
+static NSString *_MDMathToUnicodeDepth(NSString *src, BOOL full, int depth)
+{
     if (!src || src.length == 0) return src ?: @"";
+    if (depth > 24) return src;
+    if (!full && [src rangeOfString:@"\\"].location == NSNotFound) {
+        return src;
+    }
     // 上游文本可能已把 \left 的 \le 前缀错误替换成 ≤（真机「≤ft」），
     // 仅在完整数学模式里把它还原成空，让公式恢复可读。
     if (full && [src rangeOfString:@"≤ft"].location != NSNotFound) {
@@ -349,17 +408,24 @@ static NSString *_MDMathToUnicode(NSString *src, BOOL full)
     }
     NSUInteger len = src.length, i = 0;
     NSMutableString *r = [NSMutableString stringWithCapacity:len];
+    NSUInteger runStart = 0;
     while (i < len) {
         unichar c = [src characterAtIndex:i];
+        BOOL handled = NO;
         if (c == '\\' && i + 1 < len) {
+            if (runStart < i) {
+                [r appendString:[src substringWithRange:NSMakeRange(runStart, i - runStart)]];
+            }
+            handled = YES;
+            runStart = i;   // updated at each continue path below
             unichar n = [src characterAtIndex:i + 1];
-            if (n == '\\') { [r appendString:full ? @"\n" : @"\\"]; i += 2; continue; }
+            if (n == '\\') { [r appendString:full ? @"\n" : @"\\"]; i += 2; runStart = i; continue; }
             if (n == ',' || n == ';' || n == ':' || n == '!' || n == ' ') {
                 [r appendString:(n == ',' || n == ';' || n == ':') ? @" " : @""];
-                i += 2; continue;
+                i += 2; runStart = i; continue;
             }
             if (!((n >= 'A' && n <= 'Z') || (n >= 'a' && n <= 'z'))) {
-                [r appendFormat:@"%C", n]; i += 2; continue;   // \{ \} \$ \%
+                [r appendString:[NSString stringWithCharacters:&n length:1]]; i += 2; runStart = i; continue;
             }
             NSUInteger j = i + 1;
             while (j < len) {
@@ -369,36 +435,39 @@ static NSString *_MDMathToUnicode(NSString *src, BOOL full)
             }
             NSString *name = [src substringWithRange:NSMakeRange(i + 1, j - i - 1)];
             i = j;
+            runStart = i;
             const MDMathCmd *cmd = NULL;
             for (NSUInteger k = 0; k < sizeof(kMDMathCmds)/sizeof(kMDMathCmds[0]); k++) {
                 if ([name isEqualToString:kMDMathCmds[k].name]) { cmd = &kMDMathCmds[k]; break; }
             }
-            // 结构命令：\frac / \tfrac / \dfrac
-            // v261210: 真分数渲染 —— 单数字走 Unicode 预组合字形（½ ⅓ ¼…），
-            // 其余走分数斜杠 ⁄(U+2044)。仍是纯字符串，渲染/高度同源、零跳变。
             if ([name isEqualToString:@"frac"] || [name isEqualToString:@"tfrac"] ||
                 [name isEqualToString:@"dfrac"]) {
                 NSString *a = _MDReadArg(src, &i);
                 NSString *b = _MDReadArg(src, &i);
-                NSString *da = _MDMathToUnicode(a, YES);
-                NSString *db = _MDMathToUnicode(b, YES);
+                NSString *da = _MDMathToUnicodeDepth(a, YES, depth + 1);
+                NSString *db = _MDMathToUnicodeDepth(b, YES, depth + 1);
                 NSString *glyph = _MDFractionGlyph(da, db);
                 if (glyph) {
                     [r appendString:glyph];
                 } else {
-                    [r appendFormat:@"%@\u2044%@", da, db];
+                    [r appendString:da];
+                    [r appendString:@"\u2044"];
+                    [r appendString:db];
                 }
+                runStart = i;
                 continue;
             }
-            // v261210: \binom{n}{k} → C(n,k)，避免原样输出未渲染。
             if ([name isEqualToString:@"binom"]) {
                 NSString *a = _MDReadArg(src, &i);
                 NSString *b = _MDReadArg(src, &i);
-                [r appendFormat:@"C(%@,%@)",
-                    _MDMathToUnicode(a, YES), _MDMathToUnicode(b, YES)];
+                [r appendString:@"C("];
+                [r appendString:_MDMathToUnicodeDepth(a, YES, depth + 1)];
+                [r appendString:@","];
+                [r appendString:_MDMathToUnicodeDepth(b, YES, depth + 1)];
+                [r appendString:@")"];
+                runStart = i;
                 continue;
             }
-            // \sqrt[n]{x} / \sqrt{x}
             if ([name isEqualToString:@"sqrt"]) {
                 if (i < len && [src characterAtIndex:i] == '[') {
                     NSUInteger close = i + 1;
@@ -406,37 +475,62 @@ static NSString *_MDMathToUnicode(NSString *src, BOOL full)
                     i = (close < len) ? close + 1 : close;
                 }
                 NSString *a = _MDReadArg(src, &i);
-                [r appendFormat:@"√(%@)", _MDMathToUnicode(a, YES)];
+                [r appendString:@"√("];
+                [r appendString:_MDMathToUnicodeDepth(a, YES, depth + 1)];
+                [r appendString:@")"];
+                runStart = i;
                 continue;
             }
-            // \begin{pmatrix} / \end{pmatrix} / \beginaligned / \endaligned
             if ([name hasPrefix:@"begin"] || [name hasPrefix:@"end"]) {
                 if (i < len && [src characterAtIndex:i] == '{') {
                     NSString *a = _MDReadArg(src, &i); (void)a;
                 }
+                runStart = i;
                 continue;
             }
-            // \boxed / \text / \mathrm / \mathbf / \mathit / \operatorname / \overline
             if (cmd && cmd->repl == nil) {
                 NSString *a = _MDReadArg(src, &i);
-                [r appendString:_MDMathToUnicode(a, YES)];
+                [r appendString:_MDMathToUnicodeDepth(a, YES, depth + 1)];
+                runStart = i;
                 continue;
             }
-            if (cmd && cmd->repl) { [r appendString:cmd->repl]; continue; }
-            // 未知命令：完整模式去掉反斜杠（不留未渲染字符）；裸模式保持原样。
+            if (cmd && cmd->repl) { [r appendString:cmd->repl]; runStart = i; continue; }
             [r appendString:full ? name : [@"\\" stringByAppendingString:name]];
+            runStart = i;
             continue;
         }
         if (full && (c == '^' || c == '_')) {
+            if (runStart < i) {
+                [r appendString:[src substringWithRange:NSMakeRange(runStart, i - runStart)]];
+            }
             i++;
             NSString *a = _MDReadArg(src, &i);
-            [r appendString:_MDMapScript(a, (c == '^'))];
+            [r appendString:_MDMapScriptDepth(a, (c == '^'), depth)];
+            runStart = i;
             continue;
         }
-        if (full && (c == '{' || c == '}' || c == '$')) { i++; continue; }
-        if (full && c == '&') { [r appendString:@"  "]; i++; continue; }
-        [r appendFormat:@"%C", c];
+        if (full && (c == '{' || c == '}' || c == '$')) {
+            if (runStart < i) {
+                [r appendString:[src substringWithRange:NSMakeRange(runStart, i - runStart)]];
+            }
+            i++;
+            runStart = i;
+            continue;
+        }
+        if (full && c == '&') {
+            if (runStart < i) {
+                [r appendString:[src substringWithRange:NSMakeRange(runStart, i - runStart)]];
+            }
+            [r appendString:@"  "];
+            i++;
+            runStart = i;
+            continue;
+        }
+        (void)handled;
         i++;
+    }
+    if (runStart < len) {
+        [r appendString:[src substringWithRange:NSMakeRange(runStart, len - runStart)]];
     }
     return r;
 }
@@ -1158,9 +1252,6 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
         for (NSString *b in unorderedBullets) {
             if ([rawLine hasPrefix:b]) {
                 // 排除 4+ 空格缩进 (那是 indented code block, 不是 list)
-                NSRange leadingWS = [rawLine rangeOfString:@"^ {0,3}"
-                    options:NSRegularExpressionSearch];
-                (void)leadingWS;
                 if ([rawLine length] >= 4 && [[rawLine substringToIndex:4]
                     isEqualToString:@"    "]) {
                     // 4-space indent → not a list (let it fall through)
@@ -1230,30 +1321,31 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
         BOOL isOrderedListItem = NO;
         NSString *orderedBody = nil;
         NSString *orderedPrefix = nil;
-        NSRegularExpression *orderedRegex = [NSRegularExpression
-            regularExpressionWithPattern:@"^(\\d+)\\.(\\s|、)"
-                                  options:0 error:NULL];
-        NSTextCheckingResult *ordMatch = [orderedRegex firstMatchInString:line
-                                                                    options:0
-                                                                      range:NSMakeRange(0, line.length)];
-        if (ordMatch) {
-            NSString *numStr = [line substringWithRange:[ordMatch rangeAtIndex:1]];
-            NSUInteger bodyStart = ordMatch.range.location + ordMatch.range.length;
-            orderedBody = [line substringFromIndex:bodyStart];
-            orderedPrefix = [NSString stringWithFormat:@"%@.  ", numStr];
-            isOrderedListItem = YES;
+        // 纯字符判定替代每行编译 NSRegularExpression（流式每行调用，正则分配极贵）。
+        // 原语义：^(\d+)\.(\s|、) 或 ^(\d+)[)）](\s*)（line 已 trim 前导空白）。
+        NSUInteger ordDigitsEnd = 0;
+        while (ordDigitsEnd < line.length) {
+            unichar dc = [line characterAtIndex:ordDigitsEnd];
+            if (dc >= '0' && dc <= '9') ordDigitsEnd++;
+            else break;
         }
-        if (!isOrderedListItem) {
-            // 1) / 1） style
-            NSRegularExpression *parenRegex = [NSRegularExpression
-                regularExpressionWithPattern:@"^(\\d+)[)）](\\s*)"
-                                      options:0 error:NULL];
-            NSTextCheckingResult *parenMatch = [parenRegex firstMatchInString:line
-                                                                        options:0
-                                                                          range:NSMakeRange(0, line.length)];
-            if (parenMatch) {
-                NSString *numStr = [line substringWithRange:[parenMatch rangeAtIndex:1]];
-                NSUInteger bodyStart = parenMatch.range.location + parenMatch.range.length;
+        if (ordDigitsEnd > 0 && ordDigitsEnd < line.length) {
+            unichar afterDigits = [line characterAtIndex:ordDigitsEnd];
+            NSString *numStr = [line substringToIndex:ordDigitsEnd];
+            if (afterDigits == '.' && ordDigitsEnd + 1 < line.length) {
+                unichar sep = [line characterAtIndex:ordDigitsEnd + 1];
+                if (sep == 0x3001 || [[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:sep]) {
+                    orderedBody = [line substringFromIndex:ordDigitsEnd + 2];
+                    orderedPrefix = [NSString stringWithFormat:@"%@.  ", numStr];
+                    isOrderedListItem = YES;
+                }
+            }
+            if (!isOrderedListItem && (afterDigits == ')' || afterDigits == 0xFF09)) {
+                NSUInteger bodyStart = ordDigitsEnd + 1;
+                NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+                while (bodyStart < line.length && [ws characterIsMember:[line characterAtIndex:bodyStart]]) {
+                    bodyStart++;
+                }
                 orderedBody = [line substringFromIndex:bodyStart];
                 orderedPrefix = [NSString stringWithFormat:@"%@)  ", numStr];
                 isOrderedListItem = YES;
@@ -1387,7 +1479,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
         // === Bold italic ***text*** ======================================
         if (i + 2 < len && c == '*' && [line characterAtIndex:i + 1] == '*'
             && [line characterAtIndex:i + 2] == '*') {
-            NSRange search = NSMakeRange(i + 3, len - (i + 3));
+            NSRange search = NSMakeRange(i + 3, MIN(len - (i + 3), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"***" options:0 range:search];
             if (close.location != NSNotFound) {
                 NSString *content = [line substringWithRange:
@@ -1404,7 +1496,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
 
         // === Bold **text** ===============================================
         if (i + 1 < len && c == '*' && [line characterAtIndex:i + 1] == '*') {
-            NSRange search = NSMakeRange(i + 2, len - (i + 2));
+            NSRange search = NSMakeRange(i + 2, MIN(len - (i + 2), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"**" options:0 range:search];
             if (close.location != NSNotFound) {
                 NSString *content = [line substringWithRange:
@@ -1422,7 +1514,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
 
         // === Highlight ==text== =========================================
         if (i + 1 < len && c == '=' && [line characterAtIndex:i + 1] == '=') {
-            NSRange search = NSMakeRange(i + 2, len - (i + 2));
+            NSRange search = NSMakeRange(i + 2, MIN(len - (i + 2), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"==" options:0 range:search];
             if (close.location != NSNotFound && close.location > i + 2) {
                 NSString *content = [line substringWithRange:
@@ -1442,7 +1534,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
         // === Bold __text__ (underscore bold) =============================
         // v261103-5: was missing — only ** was parsed, not __.
         if (i + 1 < len && c == '_' && [line characterAtIndex:i + 1] == '_') {
-            NSRange search = NSMakeRange(i + 2, len - (i + 2));
+            NSRange search = NSMakeRange(i + 2, MIN(len - (i + 2), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"__" options:0 range:search];
             if (close.location != NSNotFound && close.location > i + 2) {
                 NSString *content = [line substringWithRange:
@@ -1469,7 +1561,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
                  [line characterAtIndex:i - 1] == '(' ||
                  [line characterAtIndex:i - 1] == '[');
             if (prevIsSpace) {
-                NSRange search = NSMakeRange(i + 1, len - (i + 1));
+                NSRange search = NSMakeRange(i + 1, MIN(len - (i + 1), (NSUInteger)8192));
                 NSRange close = [line rangeOfString:@"_" options:0 range:search];
                 if (close.location != NSNotFound && close.location > i + 1) {
                     NSString *content = [line substringWithRange:
@@ -1490,7 +1582,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
 
         // === Strikethrough ~~text~~ ======================================
         if (i + 1 < len && c == '~' && [line characterAtIndex:i + 1] == '~') {
-            NSRange search = NSMakeRange(i + 2, len - (i + 2));
+            NSRange search = NSMakeRange(i + 2, MIN(len - (i + 2), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"~~" options:0 range:search];
             if (close.location != NSNotFound) {
                 NSString *content = [line substringWithRange:
@@ -1507,7 +1599,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
 
         // === Inline math $...$  (render as mono with subtle bg) ===========
         if (c == '$') {
-            NSRange search = NSMakeRange(i + 1, len - (i + 1));
+            NSRange search = NSMakeRange(i + 1, MIN(len - (i + 1), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"$" options:0 range:search];
             if (close.location != NSNotFound) {
                 NSString *content = [line substringWithRange:
@@ -1530,7 +1622,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
 
         // === Inline code `text` ==========================================
         if (c == '`') {
-            NSRange search = NSMakeRange(i + 1, len - (i + 1));
+            NSRange search = NSMakeRange(i + 1, MIN(len - (i + 1), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"`" options:0 range:search];
             if (close.location != NSNotFound) {
                 NSString *content = [line substringWithRange:
@@ -1550,7 +1642,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
 
         // === Italic *text* ===============================================
         if (c == '*') {
-            NSRange search = NSMakeRange(i + 1, len - (i + 1));
+            NSRange search = NSMakeRange(i + 1, MIN(len - (i + 1), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"*" options:0 range:search];
             if (close.location != NSNotFound) {
                 NSString *content = [line substringWithRange:
@@ -1567,7 +1659,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
 
         // === Underline <u>text</u> =======================================
         if (i + 3 <= len && [[line substringWithRange:NSMakeRange(i, 3)] isEqualToString:@"<u>"]) {
-            NSRange search = NSMakeRange(i + 3, len - (i + 3));
+            NSRange search = NSMakeRange(i + 3, MIN(len - (i + 3), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"</u>" options:0 range:search];
             if (close.location != NSNotFound) {
                 NSString *content = [line substringWithRange:
@@ -1587,13 +1679,13 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
         // data:image/...;base64,xxx → 同步解码成 UIImage，NSTextAttachment 插入
         // http(s):// → 渲染成 [alt](url) 链接（可点击）
         if (c == '!' && i + 1 < len && [line characterAtIndex:i+1] == '[') {
-            NSRange search = NSMakeRange(i + 2, len - (i + 2));
+            NSRange search = NSMakeRange(i + 2, MIN(len - (i + 2), (NSUInteger)512));
             NSRange close = [line rangeOfString:@"](" options:0 range:search];
             if (close.location != NSNotFound) {
+                NSUInteger uStart = close.location + 2;
                 NSRange endParen = [line rangeOfString:@")"
                                                 options:0
-                                                  range:NSMakeRange(close.location + 2,
-                                                                       len - (close.location + 2))];
+                                                  range:NSMakeRange(uStart, MIN(len - uStart, (NSUInteger)32768))];
                 if (endParen.location != NSNotFound) {
                     NSString *alt = [line substringWithRange:
                                      NSMakeRange(i + 2, close.location - (i + 2))];
@@ -1604,21 +1696,23 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
                         AppendAttrString(out, buf, baseFont, baseText, nil, 0, 0);
                         [buf setString:@""];
                     }
-                    // data: URL → 同步解码
-                    if ([url hasPrefix:@"data:image"]) {
+                    // data: URL → ImageIO 限像素预解码（禁止裸 imageWithData 解出 48MB 位图）
+                    if ([url hasPrefix:@"data:image"] && url.length <= 16 * 1024 * 1024) {
                         NSRange comma = [url rangeOfString:@","];
                         if (comma.location != NSNotFound) {
                             NSString *base64 = [url substringFromIndex:comma.location + 1];
-                            // v261202-2: 先查缓存，命中跳过 base64 + UIImage 解码。
                             MDImageCacheInit();
-                            UIImage *img = [gMarkdownImageCache objectForKey:base64];
+                            NSString *cacheKey = [NSString stringWithFormat:@"%lu:%@",
+                                                  (unsigned long)base64.length,
+                                                  base64.length <= 4096 ? base64 : [base64 substringToIndex:4096]];
+                            UIImage *img = [gMarkdownImageCache objectForKey:cacheKey];
                             if (!img) {
                                 NSData *imgData = [NSData dataFromBase64String:base64];
                                 if (imgData) {
-                                    img = [UIImage imageWithData:imgData];
+                                    img = AIImageIODownsampledFromData(imgData, 400.0f);
                                     if (img) {
-                                        [gMarkdownImageCache setObject:img forKey:base64
-                                                               cost:[imgData length]];
+                                        [gMarkdownImageCache setObject:img forKey:cacheKey
+                                                               cost:AIImageBitmapCost(img)];
                                     }
                                 }
                             }
@@ -1687,13 +1781,13 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
 
         // === Link [label](url) ===========================================
         if (c == '[') {
-            NSRange search = NSMakeRange(i + 1, len - (i + 1));
+            NSRange search = NSMakeRange(i + 1, MIN(len - (i + 1), (NSUInteger)512));
             NSRange close = [line rangeOfString:@"](" options:0 range:search];
             if (close.location != NSNotFound) {
+                NSUInteger uStart = close.location + 2;
                 NSRange endParen = [line rangeOfString:@")"
                                                 options:0
-                                                  range:NSMakeRange(close.location + 2,
-                                                                       len - (close.location + 2))];
+                                                  range:NSMakeRange(uStart, MIN(len - uStart, (NSUInteger)32768))];
                 if (endParen.location != NSNotFound) {
                     NSString *label = [line substringWithRange:
                                        NSMakeRange(i + 1, close.location - (i + 1))];
@@ -2307,56 +2401,92 @@ static UIColor *_MDTableHeaderColor(void)
     if (!out || out.length == 0) return;
     UIFont *emojiFont = [UIFont fontWithName:@"AppleColorEmoji"
                                         size:baseFont.pointSize];
-    if (!emojiFont) return;
 
-    // v261207-FIX: 二次兜底 —— 从最终 attributed string 里删掉任何残留的
-    // 零宽/格式字符（无论来自输入还是上层拼装），从后往前删以保持索引有效。
-    // 保留解析器内部标记 \x00/\x01 与删除线用的 U+0336。
-    NSString *check = [[out string] copy];   // 快照，避免遍历时底层字符串被改动
-    for (NSInteger k = (NSInteger)check.length - 1; k >= 0; k--) {
-        unichar u = [check characterAtIndex:(NSUInteger)k];
-        if (u >= 0xD800 && u <= 0xDBFF && k + 1 < (NSInteger)check.length) {
-            unichar lo = [check characterAtIndex:(NSUInteger)k + 1];
-            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                uint32_t cp = ((uint32_t)(u - 0xD800) << 10) + (lo - 0xDC00) + 0x10000;
+    // v261207-FIX: 二次兜底 —— 删除残留零宽/格式字符。先合并相邻删除区间，
+    // 从后往前一次性删除，避免逐字符 deleteCharactersInRange 造成 O(n^2)。
+    NSString *check = [[out string] copy];
+    NSUInteger clen = check.length;
+    unichar *cbuf = (unichar *)malloc(clen * sizeof(unichar));
+    if (cbuf) [check getCharacters:cbuf range:NSMakeRange(0, clen)];
+    NSMutableArray *delRanges = [NSMutableArray array];
+    NSInteger k = (NSInteger)clen - 1;
+    while (k >= 0) {
+        unichar u = cbuf ? cbuf[k] : [check characterAtIndex:(NSUInteger)k];
+        NSUInteger delStart = NSNotFound, delLen = 0;
+        if (u >= 0xDC00 && u <= 0xDFFF && k - 1 >= 0) {
+            unichar hi = cbuf ? cbuf[k - 1] : [check characterAtIndex:(NSUInteger)(k - 1)];
+            if (hi >= 0xD800 && hi <= 0xDBFF) {
+                uint32_t cp = ((uint32_t)(hi - 0xD800) << 10) + (u - 0xDC00) + 0x10000;
                 if (cp >= 0xE0000 && cp <= 0xE01FF) {
-                    [out deleteCharactersInRange:NSMakeRange((NSUInteger)k, 2)];
+                    delStart = (NSUInteger)(k - 1);
+                    delLen = 2;
+                    k -= 2;
                 }
             }
+        } else if (u >= 0xD800 && u <= 0xDBFF) {
+            // 孤立高代理项（前向扫描不落在低代理上时）
+            delStart = (NSUInteger)k;
+            delLen = 1;
+            k--;
         } else if (_MDShouldDropUnit(u, YES)) {
-            [out deleteCharactersInRange:NSMakeRange((NSUInteger)k, 1)];
+            delStart = (NSUInteger)k;
+            delLen = 1;
+            k--;
+        } else {
+            k--;
         }
+        if (delStart != NSNotFound) {
+            // 合并紧邻的已记录删除区间（向后相邻）
+            if (delRanges.count > 0) {
+                NSRange last = [[delRanges lastObject] rangeValue];
+                if (last.location == delStart + delLen) {
+                    delRanges[delRanges.count - 1] = [NSValue valueWithRange:NSMakeRange(last.location, last.length + delLen)];
+                    continue;
+                }
+            }
+            [delRanges addObject:[NSValue valueWithRange:NSMakeRange(delStart, delLen)]];
+        }
+    }
+    if (cbuf) free(cbuf);
+    for (NSValue *v in delRanges) {
+        [out deleteCharactersInRange:[v rangeValue]];
     }
     [check release];
 
+    if (!emojiFont) return;
     NSString *str = out.string;
     NSUInteger len = str.length;
+    unichar *ebuf = (unichar *)malloc(len * sizeof(unichar));
+    if (ebuf) [str getCharacters:ebuf range:NSMakeRange(0, len)];
     NSUInteger i = 0;
-    while (i < len) {
-        unichar c = [str characterAtIndex:i];
-        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
-            unichar low = [str characterAtIndex:i + 1];
-            if (low >= 0xDC00 && low <= 0xDFFF) {
-                uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (low - 0xDC00) + 0x10000;
-                // v261207-FIX: 覆盖整段 emoji 平面（含 0x1F1E6..0x1F1FF 旗帜的
-                // 区域指示符、0x1F3FB..0x1F3FF 肤色修饰符），原先 0x1F300 起
-                // 会把旗帜等留在 Helvetica 里显示成 tofu。
-                if (cp >= 0x1F000 && cp <= 0x1FAFF) {
-                    [out addAttribute:NSFontAttributeName value:emojiFont
-                               range:NSMakeRange(i, 2)];
+    NSUInteger emojiRunStart = NSNotFound;
+    while (i <= len) {
+        BOOL isEmoji = NO;
+        NSUInteger step = 1;
+        if (i < len) {
+            unichar c = ebuf ? ebuf[i] : [str characterAtIndex:i];
+            if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
+                unichar low = ebuf ? ebuf[i + 1] : [str characterAtIndex:i + 1];
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                    uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (low - 0xDC00) + 0x10000;
+                    if (cp >= 0x1F000 && cp <= 0x1FAFF) isEmoji = YES;
+                    step = 2;
                 }
-                i += 2;
-                continue;
+            } else if ((c >= 0x2600 && c <= 0x27BF) || (c >= 0x2B00 && c <= 0x2BFF)) {
+                isEmoji = YES;
             }
-            i++;                                  // 孤立高代理项（已被清理）
-            continue;
         }
-        if ((c >= 0x2600 && c <= 0x27BF) || (c >= 0x2B00 && c <= 0x2BFF)) {
+        if (isEmoji) {
+            if (emojiRunStart == NSNotFound) emojiRunStart = i;
+        } else if (emojiRunStart != NSNotFound) {
             [out addAttribute:NSFontAttributeName value:emojiFont
-                       range:NSMakeRange(i, 1)];
+                        range:NSMakeRange(emojiRunStart, i - emojiRunStart)];
+            emojiRunStart = NSNotFound;
         }
-        i++;
+        if (i < len) i += step;
+        else break;
     }
+    if (ebuf) free(ebuf);
 }
 
 // v261216-B99: 横滑表格的行级模型 + 温和列宽上限。

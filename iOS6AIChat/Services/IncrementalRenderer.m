@@ -100,6 +100,25 @@ static NSCache *gIRStateCache = nil;
         NSRange nl = [content rangeOfString:@"\n" options:0 range:scanRange];
         NSUInteger lineEnd = (nl.location == NSNotFound) ? scanLimit : nl.location;
         BOOL hasNewline = (nl.location != NSNotFound);
+        if (!inFence && !inTool && !inTable && !inMath && lineEnd > lineStart) {
+            NSUInteger fs = lineStart;
+            while (fs < lineEnd) {
+                unichar fc0 = [content characterAtIndex:fs];
+                if (fc0 != ' ' && fc0 != '\t' && fc0 != '\r') break;
+                fs++;
+            }
+            if (fs == lineEnd) {
+                if (hasNewline) safeEnd = lineEnd + 1;
+                lineStart = lineEnd + 1;
+                continue;
+            }
+            unichar c0 = [content characterAtIndex:fs];
+            if (c0 != '`' && c0 != '~' && c0 != ':' && c0 != '|' && c0 != '$') {
+                if (hasNewline) safeEnd = lineEnd + 1;
+                lineStart = lineEnd + 1;
+                continue;
+            }
+        }
         NSString *line = [content substringWithRange:NSMakeRange(lineStart, lineEnd - lineStart)];
         NSString *trim = [line stringByTrimmingCharactersInSet:
                           [NSCharacterSet whitespaceCharacterSet]];
@@ -175,6 +194,27 @@ static NSCache *gIRStateCache = nil;
                                       range:NSMakeRange(lineStart, len - lineStart)];
         NSUInteger lineEnd = (nl.location == NSNotFound) ? len : nl.location;
         BOOL hasNewline = (nl.location != NSNotFound);
+        if (!inFence && !inTool && !inTable && !inMath && lineEnd > lineStart) {
+            NSUInteger fs = lineStart;
+            while (fs < lineEnd) {
+                unichar fc0 = [content characterAtIndex:fs];
+                if (fc0 != ' ' && fc0 != '\t' && fc0 != '\r') break;
+                fs++;
+            }
+            if (fs == lineEnd) {
+                if (hasNewline) safeEnd = lineEnd + 1;
+                if (!hasNewline) break;
+                lineStart = lineEnd + 1;
+                continue;
+            }
+            unichar c0 = [content characterAtIndex:fs];
+            if (c0 != '`' && c0 != '~' && c0 != ':' && c0 != '|' && c0 != '$') {
+                if (hasNewline) safeEnd = lineEnd + 1;
+                if (!hasNewline) break;
+                lineStart = lineEnd + 1;
+                continue;
+            }
+        }
         NSString *line = [content substringWithRange:NSMakeRange(lineStart, lineEnd - lineStart)];
         NSString *trim = [line stringByTrimmingCharactersInSet:
                           [NSCharacterSet whitespaceCharacterSet]];
@@ -244,6 +284,7 @@ static NSCache *gIRStateCache = nil;
                                 baseFont:(UIFont *)baseFont
                                    width:(CGFloat)width
                                     fast:(BOOL)fast
+                               streaming:(BOOL)streaming
 {
     NSUInteger len = content.length;
     if (len <= 4000) {
@@ -256,33 +297,57 @@ static NSCache *gIRStateCache = nil;
     NSMutableAttributedString *result = [NSMutableAttributedString new];
     NSUInteger pos = 0;
     const NSUInteger kChunk = 4000;
+    const NSUInteger kMaxChunk = 12000;
     while (pos < len) {
         NSUInteger end = MIN(pos + kChunk, len);
         if (end < len) {
-            // v261213: 只在块闭合后的行边界切。逐步扩大探测上限，直到找到
-            // 块外安全切点；若剩余内容始终在未闭合块内（超长代码块/表格），
-            // 则整块留到同一段，绝不在语义中间硬切。
-            NSUInteger probeLimit = end;
-            while (YES) {
-                NSUInteger safeEnd = [self _blockSafePrefixLength:content
+            NSUInteger safeEnd = [self _blockSafePrefixLength:content
+                                                    fromIndex:pos
+                                                    scanLimit:end];
+            if (safeEnd > pos) {
+                end = safeEnd;
+            } else if (streaming) {
+                // 流式：单个未闭合块最多延伸到 kMaxChunk，到限硬切（优先最后换行），
+                // 杜绝超长未闭合代码块每 chunk 全文扫描+全文解析卡死。
+                NSUInteger hardEnd = MIN(pos + kMaxChunk, len);
+                NSUInteger hardSafe = [self _blockSafePrefixLength:content
                                                         fromIndex:pos
-                                                        scanLimit:probeLimit];
-                if (safeEnd > pos) {
-                    end = safeEnd;
-                    break;
+                                                        scanLimit:hardEnd];
+                if (hardSafe > pos) {
+                    end = hardSafe;
+                } else {
+                    NSRange lastNl = [content rangeOfString:@"\n"
+                                                    options:NSBackwardsSearch
+                                                      range:NSMakeRange(pos, hardEnd - pos)];
+                    if (lastNl.location != NSNotFound && lastNl.location + 1 > pos + 1000) {
+                        end = lastNl.location + 1;
+                    } else {
+                        end = hardEnd;
+                    }
                 }
-                if (probeLimit >= len) {
-                    end = len;  // 未闭合块延伸到文末：整段交给 MarkdownParser
-                    break;
-                }
-                probeLimit = MIN(probeLimit + kChunk, len);
+            } else {
+                // 完成态：线性扫到该未闭合块闭合处一次切分（不倍增重复探测）。
+                NSUInteger fullSafe = [self _blockSafePrefixLength:content
+                                                        fromIndex:pos
+                                                        scanLimit:len];
+                end = (fullSafe > pos) ? fullSafe : len;
             }
         }
         NSString *seg = [content substringWithRange:NSMakeRange(pos, end - pos)];
-        NSAttributedString *segAttr = [MarkdownParser attributedStringFromMarkdown:seg
-                                                                          baseFont:baseFont
-                                                                             width:width
-                                                                              fast:fast];
+        NSAttributedString *segAttr = nil;
+        if (streaming && end - pos > kChunk && seg.length > 0) {
+            // 流式超长块段：直接纯文本/等宽轻量构造，避免单次 MarkdownParser 重负。
+            segAttr = [[[NSAttributedString alloc] initWithString:seg
+                                                       attributes:@{
+                NSFontAttributeName: baseFont,
+                NSForegroundColorAttributeName: [iOS6Theme textColor]
+            }] autorelease];
+        } else {
+            segAttr = [MarkdownParser attributedStringFromMarkdown:seg
+                                                          baseFont:baseFont
+                                                             width:width
+                                                              fast:fast];
+        }
         if (!segAttr) {
             segAttr = [[[NSAttributedString alloc] initWithString:seg
                                                         attributes:@{
@@ -308,7 +373,7 @@ static NSCache *gIRStateCache = nil;
     // v261210: 去掉 12000 字纯文本兜底 —— 超长回复里的表格/代码块被整段降级
     // 成纯文本，是"表格/代码块仍不渲染"的主因。改成分段解析：每段独立跑
     // MarkdownParser，既保留 markdown 渲染又不让单次解析撑爆老设备。
-    attr = [self _segmentedRender:content baseFont:baseFont width:width fast:NO];
+    attr = [self _segmentedRender:content baseFont:baseFont width:width fast:NO streaming:NO];
     if (!attr) {
         attr = [[[NSAttributedString alloc] initWithString:(content ?: @"")
                                                 attributes:@{
@@ -388,18 +453,15 @@ static NSCache *gIRStateCache = nil;
         NSAttributedString *full = [self _segmentedRender:content
                                                  baseFont:baseFont
                                                     width:width
-                                                     fast:YES];
+                                                     fast:YES
+                                                streaming:YES];
         if (!full) full = [[[NSAttributedString alloc] initWithString:content] autorelease];
 
+        // 稳定前缀渲染结果直接取 full 的子串，不再对 stableText 二次解析。
         NSUInteger stableLen = [self _stablePrefixLength:content];
         NSAttributedString *stableAttr = nil;
-        if (stableLen > 0 && stableLen <= content.length) {
-            NSString *stableText = [content substringToIndex:stableLen];
-            stableAttr = [MarkdownParser attributedStringFromMarkdown:stableText
-                                                              baseFont:baseFont
-                                                                 width:width
-                                                                  fast:YES];
-            if (!stableAttr) stableAttr = [[[NSAttributedString alloc] initWithString:stableText] autorelease];
+        if (stableLen > 0 && stableLen <= content.length && stableLen <= full.length) {
+            stableAttr = [full attributedSubstringFromRange:NSMakeRange(0, stableLen)];
         }
 
         IRState *newState = [[IRState alloc] init];
@@ -427,7 +489,9 @@ static NSCache *gIRStateCache = nil;
 
     // v261210: 从上次稳定位置继续扫描（游标式 O(增量)），不再每 chunk 从头
     // 扫全文。oldStableCount 之前的部分已确认稳定且块闭合，安全复用。
-    NSUInteger newStableLen = [self _blockSafePrefixLength:content fromIndex:oldStableCount];
+    NSUInteger newStableLen = [self _blockSafePrefixLength:content
+                                                        fromIndex:oldStableCount
+                                                        scanLimit:MIN(content.length, oldStableCount + 16000)];
     if (newStableLen < oldStableCount) newStableLen = oldStableCount;  // 单调不回退
     // Parse only newly stable text and the unclosed tail. The stable
     // attributed string is mutated in place at commit time, then copied
@@ -473,11 +537,49 @@ static NSCache *gIRStateCache = nil;
     // stable cache, so the next chunk cannot duplicate old tail text.
     if (newStableLen < content.length) {
         NSString *tailText = [content substringFromIndex:newStableLen];
-        NSAttributedString *tailAttr = [MarkdownParser attributedStringFromMarkdown:tailText
-                                                                            baseFont:baseFont
-                                                                               width:width
-                                                                                fast:YES];
-        if (!tailAttr) tailAttr = [[[NSAttributedString alloc] initWithString:tailText] autorelease];
+        NSAttributedString *tailAttr = nil;
+
+        // 检测尾部是否处于未闭合代码围栏：流式期间用等宽字体+终端配色直接绘制，
+        // 跳过每 chunk 的行号排版/折行/语法高亮（闭合后统一由 MarkdownParser 精排）。
+        BOOL lightCode = NO;
+        if (tailText.length > 0) {
+            NSRange firstNl = [tailText rangeOfString:@"\n"];
+            NSUInteger firstEnd = (firstNl.location == NSNotFound) ? tailText.length : firstNl.location;
+            NSString *firstLine = [tailText substringToIndex:firstEnd];
+            NSString *trimFirst = [firstLine stringByTrimmingCharactersInSet:
+                                  [NSCharacterSet whitespaceCharacterSet]];
+            NSInteger fk = MDClassifyFenceLine(trimFirst, NULL, NULL, NULL);
+            if (fk == 1 || fk == 2) lightCode = YES;
+        }
+
+        if (lightCode) {
+            NSString *codeBody = tailText;
+            NSRange nl0 = [tailText rangeOfString:@"\n"];
+            if (nl0.location != NSNotFound) codeBody = [tailText substringFromIndex:nl0.location + 1];
+            UIFont *mono = [UIFont fontWithName:@"Courier" size:[iOS6Theme typeMono]] ?: baseFont;
+            NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                mono, NSFontAttributeName,
+                [iOS6Theme codeTerminalTextColor], NSForegroundColorAttributeName,
+                [iOS6Theme codeTerminalBgColor], NSBackgroundColorAttributeName,
+                nil];
+            tailAttr = [[[NSAttributedString alloc] initWithString:codeBody attributes:attrs] autorelease];
+            NSMutableAttributedString *wrapped = [[NSMutableAttributedString alloc] initWithString:@"\n"];
+            [wrapped appendAttributedString:tailAttr];
+            tailAttr = [wrapped autorelease];
+        } else if (tailText.length > 6000) {
+            // 其它超长未闭合尾部（无换行长段/大表格/未闭合 ::: 块）：纯文本轻量显示。
+            tailAttr = [[[NSAttributedString alloc] initWithString:tailText
+                                                        attributes:@{
+                NSFontAttributeName: baseFont,
+                NSForegroundColorAttributeName: [iOS6Theme textColor]
+            }] autorelease];
+        } else {
+            tailAttr = [MarkdownParser attributedStringFromMarkdown:tailText
+                                                            baseFont:baseFont
+                                                               width:width
+                                                                fast:YES];
+            if (!tailAttr) tailAttr = [[[NSAttributedString alloc] initWithString:tailText] autorelease];
+        }
         [result appendAttributedString:tailAttr];
     }
 

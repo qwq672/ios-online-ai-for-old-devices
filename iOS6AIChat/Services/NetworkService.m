@@ -544,52 +544,8 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     return _pCFHTTPMessageSetHeaderField;
 }
 
-// v261025-12: SyncHTTPDelegate — async NSURLConnection transport wrapped
-// with a semaphore so callers keep synchronous semantics while the TLS
-// handshake + delegate callbacks run on the MAIN runloop (the SAME
-// transport the streaming chat path uses, proven to work where
-// +sendSynchronousRequest: fails with -1012 on iOS 6 from GCD threads).
-@interface SyncHTTPDelegate : NSObject <NSURLConnectionDataDelegate>
-@property (nonatomic, retain) NSMutableData *data;
-@property (nonatomic, retain) NSURLResponse *response;
-@property (nonatomic, retain) NSError *error;
-@property (nonatomic, assign) BOOL done;
-@property (nonatomic, assign) dispatch_semaphore_t sem;
-- (id)initWithSemaphore:(dispatch_semaphore_t)sem;
-@end
-
-@implementation SyncHTTPDelegate
-@synthesize data=_data, response=_response, error=_error, done=_done, sem=_sem;
-- (id)initWithSemaphore:(dispatch_semaphore_t)sem {
-    if (self = [super init]) {
-        self.sem = sem;
-        _data = [[NSMutableData alloc] init];
-    }
-    return self;
-}
-- (void)connection:(NSURLConnection *)c didReceiveResponse:(NSURLResponse *)r {
-    self.response = r;
-    [_data setData:nil];
-}
-- (void)connection:(NSURLConnection *)c didReceiveData:(NSData *)d {
-    if (d) [_data appendData:d];
-}
-- (void)connectionDidFinishLoading:(NSURLConnection *)c {
-    self.done = YES;
-    if (self.sem) dispatch_semaphore_signal(self.sem);
-}
-- (void)connection:(NSURLConnection *)c didFailWithError:(NSError *)e {
-    self.error = e;
-    self.done = YES;
-    if (self.sem) dispatch_semaphore_signal(self.sem);
-}
-- (void)dealloc {
-    self.data = nil; self.response = nil; self.error = nil;
-    [super dealloc];
-}
-@end
-
 @interface NetworkService () <NSURLSessionDelegate, NSURLSessionTaskDelegate, NSURLSessionDataDelegate, MbedTLSHTTPDelegate>
+- (void)_abortStreamWithError:(NSError *)error;
 @property (nonatomic, retain) NSURLConnection *connection;
 // v261103-25: mbedTLS HTTP 客户端（自带 TLS 1.2 栈，绕过 iOS 6 SecureTransport）
 @property (nonatomic, retain) MbedTLSHTTPClient *mbedtlsClient;
@@ -969,9 +925,11 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     // _dataTask/CFStream，漏掉 mbedTLS。旧 client 因 NSThread↔self 强引用环
     // 存活到自身请求结束，socket/线程泄漏，且 stop 再也触达不到它。
     if (_mbedtlsClient) {
+        _mbedtlsClient.delegate = nil;
         [_mbedtlsClient cancel];
         self.mbedtlsClient = nil;
     }
+    [_rawBuffer setData:nil];
     self.mbedtlsClient = [[[MbedTLSHTTPClient alloc] init] autorelease];
     self.mbedtlsClient.delegate = self;
     [self.mbedtlsClient startRequest:url method:httpMethod headers:allHeaders body:bodyData];
@@ -1591,11 +1549,49 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
 // iOS 7+ session task 继续跑最多 240s, iOS 6 CFReadStream 继续在 runloop 上跑。
 - (void)_cancelAllTransports
 {
-    // v261103-25: 也取消 mbedTLS 客户端
-    if (_mbedtlsClient) { [_mbedtlsClient cancel]; }
-    if (_dataTask) { [_dataTask cancel]; }
-    if (_urlSession) { [_urlSession invalidateAndCancel]; }
+    if (_mbedtlsClient) {
+        _mbedtlsClient.delegate = nil;
+        [_mbedtlsClient cancel];
+        self.mbedtlsClient = nil;
+    }
+    [_connection cancel];
+    self.connection = nil;
+    if (_dataTask) { [_dataTask cancel]; self.dataTask = nil; }
+    if (_urlSession) { [_urlSession invalidateAndCancel]; self.urlSession = nil; }
     [self _cleanupCFStream];
+    [_rawBuffer setData:nil];
+}
+
+// Centralized terminal failure: stop all transports, invalidate late callbacks
+// (generation mismatch + nil client), and notify the delegate exactly once on main.
+- (void)_abortStreamWithError:(NSError *)error
+{
+    if (![NSThread isMainThread]) {
+        NSError *errCopy = [error copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self _abortStreamWithError:errCopy];
+        });
+        [errCopy release];
+        return;
+    }
+    NSString *convID = [_conversationID copy];
+    _connectionGeneration = _streamGeneration;
+    _streamGeneration++;
+    [self _cancelAllTransports];
+    [_toolCallAccumulators removeAllObjects];
+    self.toolCallPending = NO;
+    self.toolCallRelaunch = NO;
+
+    NSError *err = error ?: [NSError errorWithDomain:@"iOS6AIChat" code:-1
+                                        userInfo:@{NSLocalizedDescriptionKey: @"请求失败"}];
+    if (convID.length > 0 &&
+        [_delegate respondsToSelector:@selector(networkService:didFailForConversationID:error:)]) {
+        [_delegate networkService:self didFailForConversationID:convID error:err];
+    }
+    if ([_conversationID isEqualToString:convID]) {
+        self.conversationID = nil;
+    }
+    [convID release];
 }
 
 // v261025-1: cancel the stream, keep the delegate. Also mark the service
@@ -1640,6 +1636,12 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
 // caller's (main) thread is the only safe path.
 - (void)stopGenerating
 {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self stopGenerating];
+        });
+        return;
+    }
     // v261122-3: 递增代次 —— 即使此刻工具正在后台执行（无在途 transport），
     // 其完成回调回到主线程时也会因代次不符而放弃重启流，停止真正生效。
     _streamGeneration++;
@@ -1754,13 +1756,10 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         [[Logger sharedLogger] error:[NSString stringWithFormat:
             @"NET ✗ HTTP %ld after %.1fs — %@", (long)self.httpStatus, dur,
             detail.length > 0 ? detail : @"(no body detail)"]];
-        if ([_delegate respondsToSelector:@selector(networkService:didFailForConversationID:error:)]) {
-            NSError *err = [NSError errorWithDomain:@"iOS6AIChat"
-                                               code:(NSInteger)self.httpStatus
-                                           userInfo:@{NSLocalizedDescriptionKey: msg}];
-            [_delegate networkService:self didFailForConversationID:_conversationID error:err];
-        }
-        [_rawBuffer setData:nil];  // v261122-3: 错误响应body不残留到下次请求
+        NSError *err = [NSError errorWithDomain:@"iOS6AIChat"
+                                           code:(NSInteger)self.httpStatus
+                                       userInfo:@{NSLocalizedDescriptionKey: msg}];
+        [self _abortStreamWithError:err];
         return;
     }
 
@@ -1847,11 +1846,7 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         @"NET ✗ connection failed after %.1fs — code=%ld domain=%@ desc=%@",
         dur, (long)error.code, error.domain,
         error.localizedDescription ?: @"(no desc)"]];
-    if ([_delegate respondsToSelector:@selector(networkService:didFailForConversationID:error:)]) {
-        [_delegate networkService:self
-              didFailForConversationID:_conversationID
-                              error:error];
-    }
+    [self _abortStreamWithError:error];
 }
 
 #pragma mark - NSURLSession path (iOS 7+) — v261103-19
@@ -1913,34 +1908,42 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     didReceiveResponse:(NSURLResponse *)response
     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler
 {
-    [_rawBuffer setData:nil];
-    self.httpStatus = 0;
-    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-        self.httpStatus = [(NSHTTPURLResponse *)response statusCode];
-    }
-    [[Logger sharedLogger] info:[NSString stringWithFormat:
-        @"NET ← HTTP %ld (NSURLSession)", (long)self.httpStatus]];
     if (completionHandler) completionHandler(NSURLSessionResponseAllow);
+    NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)response statusCode] : 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (dataTask != self.dataTask || session != self.urlSession) return;
+        [_rawBuffer setData:nil];
+        self.httpStatus = status;
+        [[Logger sharedLogger] info:[NSString stringWithFormat:
+            @"NET ← HTTP %ld (NSURLSession)", (long)status]];
+    });
 }
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data
 {
-    if (!data) return;
-    if (!_rawBuffer) return;
-    [_rawBuffer appendData:data];
-    [self _parseBufferedChunks];
+    if (!data || data.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (dataTask != self.dataTask || session != self.urlSession || !_rawBuffer) return;
+        [_rawBuffer appendData:data];
+        [self _parseBufferedChunks];
+    });
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error
 {
-    if (error) {
-        [self connection:nil didFailWithError:error];
-    } else {
-        [self connectionDidFinishLoading:nil];
-    }
-    [_urlSession finishTasksAndInvalidate];
-    self.urlSession = nil;
-    self.dataTask = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (session != self.urlSession && self.urlSession != nil) return;
+        if (error) {
+            [self connection:nil didFailWithError:error];
+        } else {
+            [self connectionDidFinishLoading:nil];
+        }
+        if (session == self.urlSession) {
+            [self.urlSession finishTasksAndInvalidate];
+            self.urlSession = nil;
+            self.dataTask = nil;
+        }
+    });
 }
 
 #pragma mark - CFNetwork path (iOS 6) — v261103-20
@@ -2139,8 +2142,14 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 
 - (void)httpClient:(MbedTLSHTTPClient *)client didReceiveStatusCode:(NSInteger)statusCode
 {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self httpClient:client didReceiveStatusCode:statusCode];
+        });
+        return;
+    }
     // v261103-31: 检查 client 身份 — 旧请求的残留回调不处理
-    if (client != self.mbedtlsClient) return;
+    if (client != self.mbedtlsClient || _connectionGeneration != _streamGeneration) return;
     self.httpStatus = statusCode;
     // v261122-3: statusCode 是响应的第一个事件，在此清缓冲 —— 防止上一次
     // 请求失败残留的字节拼到本次数据前，导致首个 SSE 事件解析错乱。
@@ -2151,8 +2160,14 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 
 - (void)httpClient:(MbedTLSHTTPClient *)client didReceiveData:(NSData *)data
 {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self httpClient:client didReceiveData:data];
+        });
+        return;
+    }
     // v261103-31: 检查 client 身份 — 防止旧请求残留回调污染新请求
-    if (client != self.mbedtlsClient) return;
+    if (client != self.mbedtlsClient || _connectionGeneration != _streamGeneration) return;
     if (!data || !_rawBuffer) return;
     [_rawBuffer appendData:data];
     [self _parseBufferedChunks];
@@ -2160,25 +2175,25 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 
 - (void)httpClientDidFinish:(MbedTLSHTTPClient *)client
 {
-    // v261103-31: 检查 client 身份
-    if (client != self.mbedtlsClient) return;
+    if (client != self.mbedtlsClient || !_conversationID || _connectionGeneration != _streamGeneration) return;
     NSTimeInterval dur = [NSDate timeIntervalSinceReferenceDate] - self.streamStartTs;
     [[Logger sharedLogger] info:[NSString stringWithFormat:
         @"NET ✓ (mbedTLS) done in %.1fs", dur]];
     [self connectionDidFinishLoading:nil];
-    self.mbedtlsClient = nil;
+    if (client == self.mbedtlsClient) {
+        client.delegate = nil;
+        self.mbedtlsClient = nil;
+    }
 }
 
 - (void)httpClient:(MbedTLSHTTPClient *)client didFailWithError:(NSError *)error
 {
-    // v261103-31: 检查 client 身份
-    if (client != self.mbedtlsClient) return;
+    if (client != self.mbedtlsClient || !_conversationID || _connectionGeneration != _streamGeneration) return;
     NSTimeInterval dur = [NSDate timeIntervalSinceReferenceDate] - self.streamStartTs;
     [[Logger sharedLogger] error:[NSString stringWithFormat:
         @"NET ✗ (mbedTLS) failed after %.1fs — %@",
         dur, error.localizedDescription ?: @"(no desc)"]];
     [self connection:nil didFailWithError:error];
-    self.mbedtlsClient = nil;
 }
 
 #pragma mark - Tool call execution
@@ -2923,12 +2938,13 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                             if ([visionImages count] < 4) [visionImages addObject:vDataURL];
                         }
                     }
-                    NSString *promptCopy = [prompt copy];
-                    NSString *fileNameCopy = [fileName copy];
-                    NSString *fullPathCopy = savedFullPath ? [savedFullPath copy] : nil;
+                    NSString *promptCopy = prompt;
+                    NSString *fileNameCopy = fileName;
+                    NSString *fullPathCopy = savedFullPath;
+                    NSString *dataURLCopy = dataURL;
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        // Keep service's latest-first path list current for any
-                        // subsequent turn without waiting for a full restart.
+                        // Plain captured locals: block copy retains them and
+                        // block disposal releases them automatically under MRC.
                         if (fullPathCopy.length > 0) {
                             NSMutableArray *curPaths = [NSMutableArray arrayWithArray:
                                 [self.contextGeneratedImagePaths isKindOfClass:[NSArray class]] ? self.contextGeneratedImagePaths : @[]];
@@ -2940,27 +2956,21 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                                 self.contextGeneratedImagePaths = curPaths;
                             }
                         }
-                        if (capturedGeneration != _streamGeneration) {
+                        if (capturedGeneration != _streamGeneration || !self->_conversationID) {
                             [[Logger sharedLogger] info:@"NET ⊘ generate_image 结果丢弃（停止/切会话后过期）"];
-                            [promptCopy release];
-                            [fileNameCopy release];
-                            [fullPathCopy release];
                             return;
                         }
                         if (fileNameCopy.length > 0 &&
                             [self->_delegate respondsToSelector:@selector(networkService:didGenerateImageForConversationID:imageDataURL:fileName:)]) {
                             [self->_delegate networkService:self
                        didGenerateImageForConversationID:self->_conversationID
-                                            imageDataURL:dataURL
+                                            imageDataURL:dataURLCopy
                                                 fileName:fileNameCopy];
                         } else if ([self->_delegate respondsToSelector:@selector(networkService:didGenerateImageForConversationID:imageDataURL:)]) {
                             [self->_delegate networkService:self
                       didGenerateImageForConversationID:self->_conversationID
-                                          imageDataURL:dataURL];
+                                          imageDataURL:dataURLCopy];
                         }
-                        [promptCopy release];
-                        [fileNameCopy release];
-                        [fullPathCopy release];
                     });
                     NSString *genResultText = fileName
                         ? [NSString stringWithFormat:@"Image generated and saved to local storage (file %@) and displayed in the chat.%@",
@@ -3350,90 +3360,94 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 - (void)_parseBufferedChunksForce:(BOOL)force
 {
     if ([_rawBuffer length] == 0) return;
-
-    NSData *data = _rawBuffer;
-    NSString *text = [[[NSString alloc] initWithData:data
-                                             encoding:NSUTF8StringEncoding] autorelease];
-    if (!text) {
-        // Incomplete multi-byte UTF-8 at a chunk boundary — wait for the
-        // rest UNLESS this is the final flush.
-        if (!force) return;
-        text = @"";
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self _parseBufferedChunksForce:force];
+        });
+        return;
     }
 
-    // v261025-1 REWRITE. Two defects in the old parser:
-    //
-    //  1) CRLF streams never split. We split on "\n\n", but SSE servers
-    //     that emit \r\n line endings separate events with "\r\n\r\n"
-    //     which contains NO "\n\n" — so the whole response stayed glued
-    //     into one block until the final force-parse: no live streaming
-    //     AND stray \r characters polluting the JSON payloads. Now we
-    //     normalize \r\n → \n (and lone \r → \n) FIRST.
-    //
-    //  2) The leftover buffer was recomputed with hand-rolled BYTE
-    //     arithmetic (sum of component UTF-8 lengths + 2 bytes per
-    //     separator). With any \r normalization or mixed content that
-    //     arithmetic drifts from reality and the buffer corrupts itself.
-    //     Now we keep the leftover as a plain STRING suffix and convert
-    //     it back to data — no byte math at all.
-    if ([text rangeOfString:@"\r"].location != NSNotFound) {
-        text = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
-        text = [text stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    NSUInteger genAtStart = _streamGeneration;
+    const uint8_t *bytes = (const uint8_t *)[_rawBuffer bytes];
+    NSUInteger len = [_rawBuffer length];
+    NSUInteger eventStart = 0;
+    NSUInteger lineStart = 0;
+    NSUInteger i = 0;
+
+    // Strip UTF-8 BOM at stream head if present.
+    if (len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
+        eventStart = lineStart = i = 3;
     }
 
-    NSArray *components = [text componentsSeparatedByString:@"\n\n"];
-    NSUInteger count = [components count];
-
-    // No complete event block yet — hold everything for the next chunk.
-    if (count < 2 && !force) return;
-
-    NSUInteger lastCompleteIdx = (force ? count - 1 : count - 2);
-
-    for (NSUInteger i = 0; i <= lastCompleteIdx; i++) {
-        NSString *eventBlock = [components objectAtIndex:i];
-        [self _processEventBlock:eventBlock];
-    }
-
-    // Keep the trailing (incomplete) part as a string suffix.
-    NSUInteger remainingStart = lastCompleteIdx + 1;
-    if (remainingStart < count) {
-        NSMutableString *leftover = [NSMutableString string];
-        for (NSUInteger i = remainingStart; i < count; i++) {
-            if (i > remainingStart) [leftover appendString:@"\n\n"];
-            [leftover appendString:[components objectAtIndex:i]];
-        }
-        if (leftover.length > 0) {
-            NSData *leftoverData = [leftover dataUsingEncoding:NSUTF8StringEncoding];
-            // Bound malformed/non-SSE responses. Without this, a missing
-            // event separator made every network chunk re-decode the whole
-            // response and grew memory until the old device was killed.
-            const NSUInteger kMaxPendingSSEBytes = 4 * 1024 * 1024;
-            if ([leftoverData length] > kMaxPendingSSEBytes) {
-                NSError *parseError = [NSError errorWithDomain:@"iOS6AIChat"
-                    code:-1 userInfo:@{NSLocalizedDescriptionKey:
-                        @"响应格式异常或单个 SSE 事件过大，已停止解析"}];
-                if ([_delegate respondsToSelector:@selector(networkService:didFailForConversationID:error:)]) {
-                    [_delegate networkService:self didFailForConversationID:_conversationID
-                                        error:parseError];
+    // Linear byte-space scan for SSE empty-line event boundaries. Only complete
+    // event slices are decoded to NSString (never the whole pending buffer on
+    // every chunk, which previously caused O(n^2) UTF-8 decode on slow streams).
+    while (i < len) {
+        uint8_t c = bytes[i];
+        // Hold a trailing '\r' until the next byte arrives so a '\r'+'\n' pair
+        // split across TCP packets is never misread as an empty line.
+        if (c == '\r' && i + 1 >= len && !force) break;
+        if (c == '\n' || c == '\r') {
+            NSUInteger eolLen = (c == '\r' && i + 1 < len && bytes[i + 1] == '\n') ? 2 : 1;
+            if (i == lineStart) {
+                if (i > eventStart) {
+                    NSData *evData = [NSData dataWithBytes:bytes + eventStart length:i - eventStart];
+                    NSString *evStr = [[NSString alloc] initWithData:evData encoding:NSUTF8StringEncoding];
+                    if (evStr) {
+                        [self _processEventBlock:evStr];
+                        [evStr release];
+                    }
                 }
-                [_rawBuffer setData:nil];
-                self.conversationID = nil;
-                return;
+                eventStart = lineStart = i + eolLen;
+                if (_streamGeneration != genAtStart) {
+                    // Aborted mid-parse (e.g. SSE error event): state already cleaned.
+                    return;
+                }
+            } else {
+                lineStart = i + eolLen;
             }
-            [_rawBuffer setData:leftoverData];
+            i += eolLen;
         } else {
-            [_rawBuffer setData:nil];
+            i++;
         }
-    } else {
-        [_rawBuffer setData:nil];
+    }
+
+    if (force) {
+        if (len > eventStart) {
+            NSData *evData = [NSData dataWithBytes:bytes + eventStart length:len - eventStart];
+            NSString *evStr = [[NSString alloc] initWithData:evData encoding:NSUTF8StringEncoding];
+            if (evStr) {
+                [self _processEventBlock:evStr];
+                [evStr release];
+            }
+        }
+        if (_streamGeneration == genAtStart) [_rawBuffer setLength:0];
+        return;
+    }
+
+    if (eventStart > 0) {
+        [_rawBuffer replaceBytesInRange:NSMakeRange(0, eventStart) withBytes:NULL length:0];
+    }
+    const NSUInteger kMaxPendingSSEBytes = 512 * 1024;
+    if ([_rawBuffer length] > kMaxPendingSSEBytes) {
+        NSError *parseError = [NSError errorWithDomain:@"iOS6AIChat"
+            code:-1 userInfo:@{NSLocalizedDescriptionKey:
+                @"响应格式异常或单个 SSE 事件过大，已停止解析"}];
+        [self _abortStreamWithError:parseError];
     }
 }
 
 - (void)_processEventBlock:(NSString *)eventBlock
 {
     if (!eventBlock || [eventBlock length] == 0) return;
+    if ([eventBlock rangeOfString:@"\r"].location != NSNotFound) {
+        eventBlock = [eventBlock stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+        eventBlock = [eventBlock stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    }
+    NSUInteger genAtBlockStart = _streamGeneration;
     NSArray *lines = [eventBlock componentsSeparatedByString:@"\n"];
     for (NSString *rawLine in lines) {
+        if (_streamGeneration != genAtBlockStart) return;
         NSString *line = [rawLine stringByTrimmingCharactersInSet:
                           [NSCharacterSet whitespaceCharacterSet]];
         if (![line hasPrefix:@"data:"]) continue;
@@ -3463,7 +3477,26 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         }
 
         NSArray *choices = [obj objectForKey:@"choices"];
-        if (![choices isKindOfClass:[NSArray class]] || [choices count] == 0) continue;
+        if (![choices isKindOfClass:[NSArray class]] || [choices count] == 0) {
+            // OpenAI-compatible mid-stream error object (rate limit / overload):
+            // previously ignored silently, leaving UI spinning until watchdog.
+            id errObj = [obj objectForKey:@"error"];
+            if (errObj && errObj != (id)[NSNull null]) {
+                NSString *emsg = nil;
+                if ([errObj isKindOfClass:[NSDictionary class]]) {
+                    id m = [errObj objectForKey:@"message"];
+                    if ([m isKindOfClass:[NSString class]]) emsg = m;
+                } else if ([errObj isKindOfClass:[NSString class]]) {
+                    emsg = (NSString *)errObj;
+                }
+                [[Logger sharedLogger] error:[NSString stringWithFormat:@"NET ✗ SSE error event — %@", emsg ?: @""]];
+                NSError *se = [NSError errorWithDomain:@"iOS6AIChat" code:502
+                    userInfo:@{NSLocalizedDescriptionKey: emsg.length > 0 ? emsg : @"上游流式返回错误"}];
+                [self _abortStreamWithError:se];
+                return;
+            }
+            continue;
+        }
         NSDictionary *choice0 = [choices objectAtIndex:0];
         NSDictionary *delta    = [choice0 objectForKey:@"delta"];
         if (![delta isKindOfClass:[NSDictionary class]]) continue;
@@ -3578,7 +3611,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 - (void)dealloc
 {
     // v261103-25: 清理 mbedTLS 客户端
-    if (_mbedtlsClient) { [_mbedtlsClient cancel]; [_mbedtlsClient release]; }
+    if (_mbedtlsClient) { _mbedtlsClient.delegate = nil; [_mbedtlsClient cancel]; [_mbedtlsClient release]; }
     // v261103-19: 清理 NSURLSession (iOS 7+)
     if (_urlSession) { [_urlSession invalidateAndCancel]; [_urlSession release]; }
     if (_dataTask) { [_dataTask release]; }
@@ -3746,12 +3779,10 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             msg = @"Anthropic 流式错误";
         }
         [[Logger sharedLogger] error:[NSString stringWithFormat:@"NET ✗ anthropic stream error — %@", msg]];
-        if ([_delegate respondsToSelector:@selector(networkService:didFailForConversationID:error:)]) {
-            NSError *err = [NSError errorWithDomain:@"iOS6AIChat"
-                                              code:500
-                                          userInfo:@{NSLocalizedDescriptionKey: msg}];
-            [_delegate networkService:self didFailForConversationID:_conversationID error:err];
-        }
+        NSError *err = [NSError errorWithDomain:@"iOS6AIChat"
+                                          code:500
+                                      userInfo:@{NSLocalizedDescriptionKey: msg}];
+        [self _abortStreamWithError:err];
         return;
     }
 }
@@ -4448,7 +4479,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                                     headers:mhdr
                                        body:bodyData
                                     timeout:120.0
-                                   maxBytes:60 * 1024 * 1024
+                                   maxBytes:24 * 1024 * 1024
                                      responseHeaders:nil
                                      status:&st
                                       error:&netErr];
@@ -4513,7 +4544,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                                           headers:@{@"User-Agent": @"Mozilla/5.0", @"Accept": @"image/*,*/*;q=0.8"}
                                              body:nil
                                           timeout:40.0
-                                         maxBytes:40 * 1024 * 1024
+                                         maxBytes:24 * 1024 * 1024
                                            responseHeaders:nil
                                            status:&imgStatus
                                             error:&directErr];
@@ -4558,7 +4589,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                                     headers:@{@"Accept": @"image/*,*/*;q=0.8"}
                                        body:nil
                                     timeout:40.0
-                                   maxBytes:40 * 1024 * 1024
+                                   maxBytes:24 * 1024 * 1024
                                      responseHeaders:&respHdrs
                                      status:&st
                                       error:&netErr];
@@ -4606,37 +4637,36 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 + (NSData *)_syncSendRequest:(NSURLRequest *)req
                     response:(NSURLResponse **)outResp
                        error:(NSError **)outErr {
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    SyncHTTPDelegate *del = [[SyncHTTPDelegate alloc] initWithSemaphore:sem];
-    NSURLConnection *conn = [[NSURLConnection alloc] initWithRequest:req
-                                                             delegate:del
-                                                        startImmediately:NO];
-    [conn scheduleInRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
-    [conn start];
-
-    if ([NSThread isMainThread]) {
-        // Pump the main runloop so delegate callbacks fire inline.
-        // Without this the semaphore would deadlock (no one signals).
-        while (!del.done) {
-            [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
-                                  beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        }
-    } else {
-        // Background thread: block until the main runloop delivers the
-        // callbacks and signals the semaphore. The main runloop is
-        // running (app is in foreground); NSURLConnection's own
-        // timeoutInterval ensures we don't hang forever.
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (outResp) *outResp = nil;
+    if (outErr) *outErr = nil;
+    if (!req || !req.URL) {
+        if (outErr) *outErr = [NSError errorWithDomain:@"iOS6AIChat" code:400
+                                          userInfo:@{NSLocalizedDescriptionKey: @"无效请求"}];
+        return nil;
     }
-
-    NSData *result = [[del.data retain] autorelease];
-    if (outResp) *outResp = [[del.response retain] autorelease];
-    if (outErr) *outErr = del.error ? [[del.error retain] autorelease] : nil;
-
-    [conn release];
-    [del release];
-    dispatch_release(sem);
-    return result;
+    NSTimeInterval to = req.timeoutInterval > 0 ? MIN(req.timeoutInterval, 120.0) : 60.0;
+    NSInteger status = 0;
+    NSDictionary *hdrs = nil;
+    NSError *err = nil;
+    // Pure current-thread socket+TLS transport: no main-runloop or semaphore
+    // dependency, so it can never deadlock regardless of calling thread.
+    NSData *body = [MbedTLSHTTPClient syncDataWithURL:req.URL
+                                               method:req.HTTPMethod ?: @"GET"
+                                              headers:req.allHTTPHeaderFields
+                                                 body:req.HTTPBody
+                                              timeout:to
+                                             maxBytes:32 * 1024 * 1024
+                                      responseHeaders:&hdrs
+                                           statusCode:&status
+                                                error:&err];
+    if (outResp) {
+        *outResp = [[[NSHTTPURLResponse alloc] initWithURL:req.URL
+                                               statusCode:status
+                                              HTTPVersion:@"HTTP/1.1"
+                                             headerFields:hdrs] autorelease];
+    }
+    if (err && outErr) *outErr = err;
+    return body;
 }
 
 // v261102-1: Autonomous web search (provider's OWN native search API).

@@ -606,13 +606,11 @@ typedef struct {
 {
     if (_pendingWidthRelayout) return;
     _pendingWidthRelayout = YES;
-    ComposerView *selfRef = [self retain];
     dispatch_async(dispatch_get_main_queue(), ^{
-        selfRef->_pendingWidthRelayout = NO;
-        if (selfRef.superview != nil || selfRef.window != nil) {
-            [selfRef _relayoutAndSyncHeight:YES];
+        self->_pendingWidthRelayout = NO;
+        if (self.superview != nil || self.window != nil) {
+            [self _relayoutAndSyncHeight:YES];
         }
-        [selfRef release];
     });
 }
 
@@ -888,34 +886,24 @@ typedef struct {
             if (resized) image = resized;
         }
     }
-    UIImage *capturedImage = [image retain];
+    // 普通局部引用：块拷贝时自动 retain、销毁时自动 release，无需手动 retain/release。
+    UIImage *capturedImage = image;
     // v261129-7: 捕获 token —— 若在压缩期间 clearText/发送，token 会变化，
     // 回主线程时据此丢弃这次在途结果，避免"幽灵图"混进下一次发送。
     NSUInteger capturedToken = _imageLoadToken;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @autoreleasepool {
-            UIImage *workImg = [capturedImage retain];
+            UIImage *workImg = capturedImage;
             NSInteger curMaxDim = maxDim;
             NSData *jpegData = nil;
             NSString *base64 = nil;
             if (isOriginal) {
-                // v261103-16: 原图模式 — 不 resize、不自适应重压，
-                // 直接 JPEG 0.5 编码。用户明确选了原图，尊重选择。
-                // 注意:原图 base64 可能很大(相机照片 500KB+),
-                // 大概率超 130KB 阈值导致 -1200。真正的解决方案
-                // 是 CF Worker 中转(绕过 iOS 6 TLS body 大小限制)。
                 NSData *d = UIImageJPEGRepresentation(workImg, 0.5f);
                 if (d) {
-                    jpegData = [d retain];
-                    NSString *b64 = [d base64String];
-                    base64 = [b64 retain];
+                    jpegData = d;
+                    base64 = [d base64String];
                 }
             } else {
-                // v261103-15: adaptive re-compression to avoid iOS 6's
-                // NSURLConnection "death zone". Strategy: at the
-                // current dimension, try 0.5 → 0.35 → 0.25 → 0.15 quality;
-                // if still over 180KB and dim > 384, halve the dimensions
-                // and restart the quality ladder.
                 const CGFloat kQualities[] = {0.5f, 0.35f, 0.25f, 0.15f};
                 const NSInteger kNumQualities = 4;
                 NSInteger qIdx = 0;
@@ -925,8 +913,8 @@ typedef struct {
                         if (d) {
                             NSString *b64 = [d base64String];
                             if (b64.length <= 180000 || qIdx == kNumQualities - 1) {
-                                jpegData = [d retain];
-                                base64 = [b64 retain];
+                                jpegData = d;
+                                base64 = b64;
                                 break;
                             }
                         }
@@ -935,9 +923,8 @@ typedef struct {
                         if (curMaxDim <= 384) {
                             NSData *d = UIImageJPEGRepresentation(workImg, 0.15f);
                             if (d) {
-                                jpegData = [d retain];
-                                NSString *b64 = [d base64String];
-                                base64 = [b64 retain];
+                                jpegData = d;
+                                base64 = [d base64String];
                             }
                             break;
                         }
@@ -953,10 +940,7 @@ typedef struct {
                             [workImg drawInRect:CGRectMake(0, 0, nw, nh)];
                             UIImage *smaller = UIGraphicsGetImageFromCurrentImageContext();
                             UIGraphicsEndImageContext();
-                            if (smaller) {
-                                [workImg release];
-                                workImg = [smaller retain];
-                            }
+                            if (smaller) workImg = smaller;
                         }
                         qIdx = 0;
                     }
@@ -974,11 +958,8 @@ typedef struct {
             if (base64 && base64.length > 0) {
                 finalDataUrl = [NSString stringWithFormat:@"data:image/jpeg;base64,%@", base64];
             }
-            [workImg release];
-            [jpegData release];
-            [base64 release];
-            NSString *capturedDataUrl = [finalDataUrl retain];
             // v261129-7: 生成 44pt 缩略图（后台线程），供发送前预览/删除。
+            // 以上 finalDataUrl/capturedThumb 均为 autorelease 对象，内层块拷贝时自动 retain 持有。
             UIImage *capturedThumb = nil;
             if (capturedImage) {
                 CGFloat tw = 44.0f, th = 44.0f;
@@ -992,29 +973,19 @@ typedef struct {
                     [capturedImage drawInRect:CGRectMake(0, 0, ts.width, ts.height)];
                     UIImage *t = UIGraphicsGetImageFromCurrentImageContext();
                     UIGraphicsEndImageContext();
-                    capturedThumb = [t retain];
+                    capturedThumb = t;
                 }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                [capturedImage release];
                 // v261129-7: token 变化 = 用户已发送/清空，丢弃在途结果防幽灵图
-                if (capturedToken != _imageLoadToken) {
-                    [capturedDataUrl release];
-                    [capturedThumb release];
+                if (capturedToken != self->_imageLoadToken) {
                     return;
                 }
-                if (!capturedDataUrl || capturedDataUrl.length == 0) {
-                    [capturedDataUrl release];
-                    [capturedThumb release];
+                if (!finalDataUrl || finalDataUrl.length == 0) {
                     return;
                 }
-                // v261207-B82: 与发送端一致的 12 张上限 —— 超出的静默丢弃，
-                // 避免用户累积几十张后发送端才拒绝、界面与行为不一致。
-                // 每张 base64 ≤180KB，12 张封顶也防止缩略图条本身吃尽 3GS 内存。
                 static const NSUInteger kMaxPendingImages = 12;
-                if ([_pendingImages count] >= kMaxPendingImages) {
-                    [capturedDataUrl release];
-                    [capturedThumb release];
+                if ([self->_pendingImages count] >= kMaxPendingImages) {
                     UIAlertView *av = [[[UIAlertView alloc]
                         initWithTitle:NSLocalizedString(@"图片数量已达上限", nil)
                               message:[NSString stringWithFormat:
@@ -1026,29 +997,19 @@ typedef struct {
                     [av show];
                     return;
                 }
-                [_pendingImages addObject:capturedDataUrl];
-                [capturedDataUrl release];
-                // v261129-7: 缩略图与 dataURL 同 index
+                [self->_pendingImages addObject:finalDataUrl];
                 if (capturedThumb) {
-                    [_pendingThumbs addObject:capturedThumb];
+                    [self->_pendingThumbs addObject:capturedThumb];
                 } else {
-                    [_pendingThumbs addObject:[NSNull null]];
+                    [self->_pendingThumbs addObject:[NSNull null]];
                 }
-                [capturedThumb release];
                 [self _rebuildThumbStrip];
-                // v261129-7: 缩略图条改变了所需高度，必须触发高度重算，
-                // 否则 composer 仍按无图高度(44)布局 → contentH 为负、控件越界。
-                [self textViewDidChange:_textView];
-                // Refresh badge count on the plus button (image-upload
-                // is one of the things the badge tracks; we now show
-                // pending image count as a temporary override).
-                NSInteger imgCount = (NSInteger)[_pendingImages count];
+                [self textViewDidChange:self->_textView];
+                NSInteger imgCount = (NSInteger)[self->_pendingImages count];
                 if (imgCount > 0) {
-                    _plusBadge.hidden = NO;
-                    _plusBadge.text = [NSString stringWithFormat:@"%d", (int)imgCount];
-                    // v261203-9: 与初始化徽标色一致（主题橙），旧代码深红-
-                    // 纯红混用，截图 0822 建议统一到橙色主操作色。
-                    _plusBadge.backgroundColor = [iOS6Theme badgeColor];
+                    self->_plusBadge.hidden = NO;
+                    self->_plusBadge.text = [NSString stringWithFormat:@"%d", (int)imgCount];
+                    self->_plusBadge.backgroundColor = [iOS6Theme badgeColor];
                 }
             });
         }

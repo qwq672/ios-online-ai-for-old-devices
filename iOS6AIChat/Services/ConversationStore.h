@@ -33,4 +33,10 @@
 - (Conversation *)createNewConversation;
 - (NSInteger)numberOfConversations;
 
+// Safe unarchive for untrusted/corrupt data (no @try available under this toolchain).
+// Validates bplist container graph, object bounds, UIDs, acyclic container refs and
+// NSKeyedArchiver class whitelist BEFORE calling NSKeyedUnarchiver, then normalizes
+// every decoded field's type. Returns autoreleased Conversation or nil on failure.
++ (Conversation *)conversationFromArchivedData:(NSData *)data;
+
 @end

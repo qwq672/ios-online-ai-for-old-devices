@@ -34,6 +34,29 @@
     NSString *_plainString;
     NSUInteger _length;
     BOOL _hasBackground;
+
+    CTFrameRef _frameCache[4];
+    NSRange _frameRangeCache[4];
+    CGFloat _frameWCache[4];
+    CGFloat _frameHCache[4];
+    NSUInteger _frameTickCache[4];
+    NSUInteger _frameClock;
+
+    BOOL _measureValid[8];
+    NSRange _measureRangeCache[8];
+    CGFloat _measureWCache[8];
+    CGSize _measureSzCache[8];
+    NSUInteger _measureNext;
+
+    BOOL _maxLineWidthValid[4];
+    CGFloat _maxLineWidthW[4];
+    CGFloat _maxLineWidthVal[4];
+    NSUInteger _maxLineWidthNext;
+
+    CGFloat _tileWidthCache[2];
+    CGFloat _tileMaxHCache[2];
+    NSArray *_tileRangesCache[2];
+    NSUInteger _tileCacheNext;
 }
 
 // 转换 NSAttributedString（UIKit 属性键：NSFont / NSForegroundColor /

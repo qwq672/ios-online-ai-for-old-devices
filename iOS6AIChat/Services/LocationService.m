@@ -14,6 +14,7 @@ static LocationService *gSharedLocationService = nil;
 @interface LocationService () <CLLocationManagerDelegate>
 @property (nonatomic, retain) CLLocationManager *locationManager;
 @property (nonatomic, retain) CLLocation *bestLocation;
+@property (nonatomic, retain) CLGeocoder *geocoder;
 @property (nonatomic, copy) void (^completionBlock)(NSDictionary *info, NSError *error);
 @property (nonatomic, assign) BOOL activeRequest;
 @property (nonatomic, assign) BOOL reverseGeocodingStarted;
@@ -23,6 +24,7 @@ static LocationService *gSharedLocationService = nil;
 
 @synthesize locationManager = _locationManager;
 @synthesize bestLocation = _bestLocation;
+@synthesize geocoder = _geocoder;
 @synthesize completionBlock = _completionBlock;
 @synthesize activeRequest = _activeRequest;
 @synthesize reverseGeocodingStarted = _reverseGeocodingStarted;
@@ -39,16 +41,13 @@ static LocationService *gSharedLocationService = nil;
 
 - (void)fetchCurrentLocationWithCompletion:(void (^)(NSDictionary *info, NSError *error))completion
 {
-    void (^blockCopy)(NSDictionary *, NSError *) = [completion copy];
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self _startLocationRequest:blockCopy];
-            [blockCopy release];
+            [self _startLocationRequest:completion];
         });
-    } else {
-        [self _startLocationRequest:blockCopy];
-        [blockCopy release];
+        return;
     }
+    [self _startLocationRequest:completion];
 }
 
 - (void)_startLocationRequest:(void (^)(NSDictionary *, NSError *))block
@@ -69,6 +68,10 @@ static LocationService *gSharedLocationService = nil;
     self.bestLocation = nil;
     self.activeRequest = YES;
     self.reverseGeocodingStarted = NO;
+    if (_geocoder) {
+        [_geocoder cancelGeocode];
+        self.geocoder = nil;
+    }
 
     if (![CLLocationManager locationServicesEnabled]) {
         [self _startIPFallback];
@@ -105,18 +108,15 @@ static LocationService *gSharedLocationService = nil;
     }
 
     // 12s overall GPS deadline -> fallback to IP if no fix yet
-    __block LocationService *selfRef = self;
-    [selfRef retain];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (selfRef.activeRequest) {
-            if (selfRef.bestLocation) {
-                [selfRef.locationManager stopUpdatingLocation];
-                [selfRef _finishWithLocation:selfRef.bestLocation placemark:nil source:@"gps"];
+        if (self.activeRequest) {
+            if (self.bestLocation) {
+                [self.locationManager stopUpdatingLocation];
+                [self _finishWithLocation:self.bestLocation placemark:nil source:@"gps"];
             } else {
-                [selfRef _startIPFallback];
+                [self _startIPFallback];
             }
         }
-        [selfRef release];
     });
 }
 
@@ -140,17 +140,20 @@ static LocationService *gSharedLocationService = nil;
     self.reverseGeocodingStarted = YES;
 
     // Safety timer: if geocoder hangs, finish with coordinates after 6s
-    __block LocationService *selfRef = self;
-    [selfRef retain];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (selfRef.activeRequest && selfRef.bestLocation) {
-            [selfRef _finishWithLocation:selfRef.bestLocation placemark:nil source:@"gps"];
+        if (self.activeRequest && self.bestLocation) {
+            [self _finishWithLocation:self.bestLocation placemark:nil source:@"gps"];
         }
-        [selfRef release];
     });
 
+    if (_geocoder) {
+        [_geocoder cancelGeocode];
+        self.geocoder = nil;
+    }
     CLGeocoder *geocoder = [[CLGeocoder alloc] init];
-    [geocoder reverseGeocodeLocation:loc completionHandler:^(NSArray *placemarks, NSError *error) {
+    self.geocoder = geocoder;
+    [geocoder release];
+    [self.geocoder reverseGeocodeLocation:loc completionHandler:^(NSArray *placemarks, NSError *error) {
         (void)error;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!self.activeRequest) return;
@@ -158,7 +161,6 @@ static LocationService *gSharedLocationService = nil;
             [self _finishWithLocation:self.bestLocation ?: loc placemark:pm source:@"gps"];
         });
     }];
-    [geocoder release];
 }
 
 - (void)_startIPFallback
@@ -171,9 +173,8 @@ static LocationService *gSharedLocationService = nil;
         return;
     }
 
-    __block LocationService *selfRef = self;
-    [selfRef retain];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
         NSURL *url = [NSURL URLWithString:@"http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,zip,lat,lon,timezone"];
         NSDictionary *respHeaders = nil;
         NSInteger statusCode = 0;
@@ -194,7 +195,7 @@ static LocationService *gSharedLocationService = nil;
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (selfRef.activeRequest) {
+            if (self.activeRequest) {
                 if (json && [[json objectForKey:@"status"] isEqualToString:@"success"]) {
                     NSNumber *lat = [json objectForKey:@"lat"];
                     NSNumber *lon = [json objectForKey:@"lon"];
@@ -224,16 +225,16 @@ static LocationService *gSharedLocationService = nil;
                         if ([zipObj isKindOfClass:[NSString class]]) [info setObject:zipObj forKey:@"postalCode"];
                         if ([tzObj isKindOfClass:[NSString class]]) [info setObject:tzObj forKey:@"timezone"];
                         [info setObject:@"ip" forKey:@"source"];
-                        [selfRef _finishWithInfo:info];
+                        [self _finishWithInfo:info];
                     } else {
-                        [selfRef _finishWithError:err ?: [NSError errorWithDomain:@"LocationService" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"IP 定位返回无效坐标"}]];
+                        [self _finishWithError:err ?: [NSError errorWithDomain:@"LocationService" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"IP 定位返回无效坐标"}]];
                     }
                 } else {
-                    [selfRef _finishWithError:err ?: [NSError errorWithDomain:@"LocationService" code:-3 userInfo:@{NSLocalizedDescriptionKey: @"GPS 不可用且 IP 定位失败"}]];
+                    [self _finishWithError:err ?: [NSError errorWithDomain:@"LocationService" code:-3 userInfo:@{NSLocalizedDescriptionKey: @"GPS 不可用且 IP 定位失败"}]];
                 }
             }
-            [selfRef release];
         });
+        }
     });
 }
 
@@ -289,6 +290,7 @@ static LocationService *gSharedLocationService = nil;
 {
     if (!_activeRequest) return;
     self.activeRequest = NO;
+    self.geocoder = nil;
     void (^block)(NSDictionary *, NSError *) = [_completionBlock retain];
     [_completionBlock release];
     _completionBlock = nil;
@@ -302,6 +304,7 @@ static LocationService *gSharedLocationService = nil;
 {
     if (!_activeRequest) return;
     self.activeRequest = NO;
+    self.geocoder = nil;
     void (^block)(NSDictionary *, NSError *) = [_completionBlock retain];
     [_completionBlock release];
     _completionBlock = nil;
@@ -351,6 +354,8 @@ static LocationService *gSharedLocationService = nil;
 
 - (void)dealloc
 {
+    [_geocoder cancelGeocode];
+    [_geocoder release];
     [_locationManager stopUpdatingLocation];
     _locationManager.delegate = nil;
     [_locationManager release];

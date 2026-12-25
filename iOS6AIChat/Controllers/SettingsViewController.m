@@ -1531,21 +1531,24 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath
         return;
     }
     NSInteger imported = 0;
-    for (id c in convs) {
-        // v261205 崩溃修复：畸形/粘贴的 JSON 里 convs 元素可能是字符串/数字，
-        // 直接 [c objectForKey:] 会抛 unrecognized selector。先判类型。
+    NSUInteger convLimit = MIN((NSUInteger)[convs count], (NSUInteger)500);
+    for (NSUInteger ci = 0; ci < convLimit; ci++) {
+        id c = [convs objectAtIndex:ci];
         if (![c isKindOfClass:[NSDictionary class]]) continue;
-        NSString *b64 = [c objectForKey:@"data"];
-        if (![b64 isKindOfClass:[NSString class]]) continue;
+        id rawB64 = [c objectForKey:@"data"];
+        if (![rawB64 isKindOfClass:[NSString class]]) continue;
+        NSString *b64 = (NSString *)rawB64;
+        if (b64.length == 0 || b64.length > 64 * 1024 * 1024) continue;
+        NSAutoreleasePool *ip = [[NSAutoreleasePool alloc] init];
         NSData *data = [NSData dataFromBase64String:b64];
-        if (!data) continue;
-        // v261202-4: 去掉残留 @try(@catch 是唯一遗漏)，改类型守卫。
-        // NSKeyedUnarchiver 对损坏数据返回 nil，isKindOfClass 校验足矣。
-        Conversation *conv = [NSKeyedUnarchiver unarchiveObjectWithData:data];
+        // Never call raw NSKeyedUnarchiver here: corrupt input raises NSException
+        // and this target builds without exception-table support (@try crashes).
+        Conversation *conv = data ? [ConversationStore conversationFromArchivedData:data] : nil;
         if ([conv isKindOfClass:[Conversation class]]) {
             [[ConversationStore sharedStore] saveConversation:conv];
             imported++;
         }
+        [ip drain];
     }
     UIAlertView *alert = [[[UIAlertView alloc] initWithTitle:nil
         message:[NSString stringWithFormat:@"成功导入 %ld 个对话", (long)imported]

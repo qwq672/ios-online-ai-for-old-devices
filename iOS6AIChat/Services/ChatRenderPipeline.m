@@ -171,12 +171,26 @@ static void ChatClearLastStreamDoc(void)
 
     BOOL isUser = message.isUser;
     BOOL isError = (!isUser && [origContent hasPrefix:@"⚠️"]);
+    NSArray *prevBlocks = nil;
+    if (streaming) {
+        @synchronized(self) {
+            if (gLastStreamDoc && gLastStreamWidth == width &&
+                gLastStreamVariant == variantIndex &&
+                gLastStreamMessageID &&
+                ((gLastStreamMessageID == message.messageID) ||
+                 [gLastStreamMessageID isEqualToString:(message.messageID ?: @"")])) {
+                prevBlocks = [gLastStreamDoc.blocks retain];
+            }
+        }
+    }
     ChatDocument *doc = [ChatDocument documentWithRenderedAttr:attr
                                              displayedContent:origContent
                                             displayedThinking:dispThinking
                                                     messageID:message.messageID
                                                        isUser:isUser
-                                                      isError:isError];
+                                                      isError:isError
+                                               previousBlocks:prevBlocks];
+    [prevBlocks release];
 
     if (!streaming && cacheKey && doc) {
         NSInteger cost = 1024 + (NSInteger)(origContent.length * 64 +

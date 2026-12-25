@@ -28,6 +28,7 @@
 #import "ChatDocument.h"
 #import "ChatTextView.h"
 #import "Logger.h"
+#import "DiagConfig.h"
 #import "ChatImageSupport.h"
 #include <math.h>
 
@@ -224,11 +225,21 @@ static NSDateFormatter *gTimeFormatter = nil;
         : [iOS6Theme codeTerminalBgColor];
     self.frame = CGRectMake(self.frame.origin.x, self.frame.origin.y,
                             viewportSize.width, viewportSize.height);
+    BOOL contentChanged = (_contentView.ctText != ct);
     _contentView.frame = textFrame;
     _contentView.ctText = ct;
     _contentView.delegate = delegate;
     self.contentSize = contentSize;
-    self.contentOffset = CGPointZero;
+    if (contentChanged) {
+        self.contentOffset = CGPointZero;
+    } else {
+        CGPoint co = self.contentOffset;
+        CGFloat maxX = MAX(0.0f, contentSize.width - self.bounds.size.width);
+        CGFloat maxY = MAX(0.0f, contentSize.height - self.bounds.size.height);
+        if (co.x < 0) co.x = 0; else if (co.x > maxX) co.x = maxX;
+        if (co.y < 0) co.y = 0; else if (co.y > maxY) co.y = maxY;
+        if (!CGPointEqualToPoint(co, self.contentOffset)) self.contentOffset = co;
+    }
 }
 
 - (void)clearContent
@@ -282,6 +293,10 @@ static NSDateFormatter *gTimeFormatter = nil;
     UIImageView *_avatarPlate;
     UILabel *_avatarNameLabel;
     UILabel *_timeLabel;
+    NSString *_thumbSignature;
+    NSMutableDictionary *_thumbToken;
+    NSString *_loadedBigImagePath;
+    NSMutableDictionary *_bigImageToken;
 }
 @end
 
@@ -300,17 +315,29 @@ static NSDateFormatter *gTimeFormatter = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         gImageCache = [[NSCache alloc] init];
-        [gImageCache setCountLimit:64];
-        [gImageCache setTotalCostLimit:16 * 1024 * 1024];
+        [gImageCache setCountLimit:12];
+        [gImageCache setTotalCostLimit:8 * 1024 * 1024];
         gThumbCache = [[NSCache alloc] init];
-        [gThumbCache setCountLimit:128];
-        [gThumbCache setTotalCostLimit:4 * 1024 * 1024];
+        [gThumbCache setCountLimit:120];
+        [gThumbCache setTotalCostLimit:2 * 1024 * 1024];
     });
+}
+
+- (void)_cancelImageTokens
+{
+    if (_thumbToken) [_thumbToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+    if (_bigImageToken) [_bigImageToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
 }
 
 - (void)dealloc
 {
+    [_thumbToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+    [_bigImageToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_thumbSignature release]; _thumbSignature = nil;
+    [_thumbToken release]; _thumbToken = nil;
+    [_loadedBigImagePath release]; _loadedBigImagePath = nil;
+    [_bigImageToken release]; _bigImageToken = nil;
 
     UIColor *thumbHair = _thumbHairlineUIColor;
     _thumbHairlineUIColor = nil;
@@ -526,6 +553,11 @@ static NSDateFormatter *gTimeFormatter = nil;
     [super prepareForReuse];
     [_currentMessageKey release];
     _currentMessageKey = nil;
+    [self _cancelImageTokens];
+    [_thumbToken release]; _thumbToken = nil;
+    [_bigImageToken release]; _bigImageToken = nil;
+    [_thumbSignature release]; _thumbSignature = nil;
+    [_loadedBigImagePath release]; _loadedBigImagePath = nil;
 
     for (UIView *v in _imageViews) {
         [v removeFromSuperview];
@@ -651,30 +683,7 @@ static NSDateFormatter *gTimeFormatter = nil;
                      callback:(void (^)(UIImage *))callback
 {
     [self _initializeCaches];
-    UIImage *cached = [gImageCache objectForKey:key];
-    if (cached) {
-        dispatch_async(dispatch_get_main_queue(), ^{ callback(cached); });
-        return;
-    }
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        @autoreleasepool {
-            NSString *base64 = dataURL;
-            NSRange comma = [dataURL rangeOfString:@","];
-            if (comma.location != NSNotFound) {
-                base64 = [dataURL substringFromIndex:comma.location + comma.length];
-            }
-            NSData *imgData = [NSData dataFromBase64String:base64];
-            if (!imgData || [imgData length] == 0) {
-                dispatch_async(dispatch_get_main_queue(), ^{ callback(nil); });
-                return;
-            }
-            UIImage *img = [UIImage imageWithData:imgData];
-            if (img) {
-                [gImageCache setObject:img forKey:key cost:[imgData length]];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{ callback(img); });
-        }
-    });
+    AIRequestDecodedImageDataURL(dataURL, key, gImageCache, callback);
 }
 
 + (void)bakedThumbnailForDataURL:(NSString *)dataURL
@@ -683,44 +692,7 @@ static NSDateFormatter *gTimeFormatter = nil;
                         callback:(void (^)(UIImage *))callback
 {
     [self _initializeCaches];
-    UIImage *baked = [gThumbCache objectForKey:key];
-    if (baked) {
-        if (callback) callback(baked);
-        return;
-    }
-    UIColor *border = [borderColor retain];
-    NSString *urlCopy = [dataURL copy];
-    NSString *keyCopy = [key copy];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        @autoreleasepool {
-            NSString *base64 = urlCopy;
-            NSRange comma = [urlCopy rangeOfString:@","];
-            if (comma.location != NSNotFound) {
-                base64 = [urlCopy substringFromIndex:comma.location + comma.length];
-            }
-            NSData *imgData = [NSData dataFromBase64String:base64];
-            UIImage *out = nil;
-            if (imgData && [imgData length] > 0) {
-                UIImage *img = [UIImage imageWithData:imgData];
-                if (img) {
-                    out = [IconDrawing roundedImage:img
-                                         targetSize:CGSizeMake(90, 90)
-                                             radius:10.0f
-                                        borderColor:border
-                                        borderWidth:1.0f];
-                    if (!out) out = img;
-                    [gThumbCache setObject:out forKey:keyCopy cost:90 * 90 * 4];
-                }
-            }
-            UIImage *result = out;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (callback) callback(result);
-            });
-            [border release];
-            [urlCopy release];
-            [keyCopy release];
-        }
-    });
+    AIRequestBakedThumbnail(gThumbCache, dataURL, NO, key, borderColor, callback);
 }
 
 + (void)decodeImageWithFile:(NSString *)path
@@ -728,27 +700,7 @@ static NSDateFormatter *gTimeFormatter = nil;
                    callback:(void (^)(UIImage *))callback
 {
     [self _initializeCaches];
-    if (!path || path.length == 0) {
-        dispatch_async(dispatch_get_main_queue(), ^{ callback(nil); });
-        return;
-    }
-    UIImage *cached = [gImageCache objectForKey:key];
-    if (cached) {
-        dispatch_async(dispatch_get_main_queue(), ^{ callback(cached); });
-        return;
-    }
-    NSString *pathCopy = [path copy];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        @autoreleasepool {
-            UIImage *img = [UIImage imageWithContentsOfFile:pathCopy];
-            if (img) {
-                NSUInteger cost = (NSUInteger)(img.size.width * img.size.height * 4);
-                if (cost > 0) [gImageCache setObject:img forKey:key cost:cost];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{ callback(img); });
-        }
-        [pathCopy release];
-    });
+    AIRequestDecodedImageFile(path, key, gImageCache, callback);
 }
 
 - (void)_setCurrentMessageKey:(NSString *)key
@@ -769,6 +721,9 @@ static NSDateFormatter *gTimeFormatter = nil;
         [_layout release];
         _layout = nil;
         _layoutOuterWidth = 0;
+        [self _cancelImageTokens];
+        [_thumbSignature release]; _thumbSignature = nil;
+        [_loadedBigImagePath release]; _loadedBigImagePath = nil;
         [self _clearBlockViews];
         for (UIView *v in _imageViews) [v removeFromSuperview];
         [_imageViews removeAllObjects];
@@ -806,22 +761,34 @@ static NSDateFormatter *gTimeFormatter = nil;
     // v261216-B98: 气泡属性 setter 已自带等值守卫并按需更新图层/artView，
     // 不再无条件 setNeedsDisplay（AI 面板走图层后无需整块重绘）。
 
-    // ---- 图片缩略图 ----
-    for (UIView *v in _imageViews) {
-        [v removeFromSuperview];
-    }
-    [_imageViews removeAllObjects];
+    // ---- 图片缩略图（指纹不变则复用已有视图，避免每次流式刷新销毁重建）----
+    NSArray *genFiles = [message allGeneratedImageFileNames];
+    NSArray *userImages = [message.images isKindOfClass:[NSArray class]] ? message.images : nil;
+    NSUInteger userImgCount = [userImages count];
+    NSUInteger total = AIStripTotalCount(genFiles, userImgCount);
+    NSUInteger borderHash = [[iOS6Theme hairlineColor] hash];
+    NSString *thumbSig = AIStripSignature(genFiles, userImages, borderHash);
+    BOOL thumbsUnchanged = (_thumbSignature != nil &&
+                            [_thumbSignature isEqualToString:thumbSig] &&
+                            [_imageViews count] == total);
 
-    {
-        NSArray *genFiles = [message allGeneratedImageFileNames];
-        NSArray *userImages = [message.images isKindOfClass:[NSArray class]] ? message.images : nil;
-        NSUInteger userImgCount = [userImages count];
-        NSUInteger total = AIStripTotalCount(genFiles, userImgCount);
+    if (!thumbsUnchanged) {
+        if (_thumbToken) [_thumbToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+        [_thumbToken release];
+        _thumbToken = [[NSMutableDictionary alloc] init];
+        NSDictionary *thumbTok = _thumbToken;
+
+        for (UIView *v in _imageViews) {
+            [v removeFromSuperview];
+        }
+        [_imageViews removeAllObjects];
+        [_thumbSignature release];
+        _thumbSignature = [thumbSig copy];
+
         if (total > 0) {
             [_thumbHairlineUIColor release];
             _thumbHairlineUIColor = [[iOS6Theme hairlineColor] retain];
             UIColor *borderForThumb = _thumbHairlineUIColor;
-            NSUInteger borderHash = [borderForThumb hash];
             NSString *msgIDStr = message.messageID ?: @"";
             for (NSUInteger i = 0; i < total; i++) {
                 NSUInteger itemIndex = 0;
@@ -857,54 +824,61 @@ static NSDateFormatter *gTimeFormatter = nil;
                     }
                 }
 
-                __block UIImageView *capturedIV = [iv retain];
-                NSInteger expectedTag = iv.tag;
-                __block NSString *capturedMsgID = [msgIDStr copy];
+                // 全部普通局部变量捕获：Block_copy 自动 retain，dispose 自动 release，零手动释放。
                 AIRequestBakedThumbnail(gThumbCache, srcStr, isFile, cacheKey, borderForThumb, ^(UIImage *img) {
+                    if ([thumbTok objectForKey:@"cancelled"]) return;
                     NSString *currentKey = self->_currentMessageKey;
-                    BOOL stale = ![currentKey isEqualToString:capturedMsgID]
-                              || capturedIV.tag != expectedTag;
-                    if (stale) {
-                        [capturedIV release];
-                        [capturedMsgID release];
-                        return;
-                    }
+                    if (msgIDStr.length > 0 && ![currentKey isEqualToString:msgIDStr]) return;
+                    // iv 由块自动 retain 持有；确认它仍在当前池内（位置 i 对应同 tag）
+                    if (iv.tag != 9000 + (NSInteger)i || ![self->_imageViews containsObject:iv]) return;
                     if (img) {
-                        capturedIV.image = img;
-                        capturedIV.backgroundColor = [UIColor clearColor];
+                        iv.image = img;
+                        iv.backgroundColor = [UIColor clearColor];
                     } else {
-                        capturedIV.backgroundColor = [iOS6Theme secondaryTextColor];
+                        iv.backgroundColor = [iOS6Theme secondaryTextColor];
                     }
-                    [capturedIV release];
-                    [capturedMsgID release];
                 });
             }
         }
     }
 
-    // ---- 生图结果大图（仅 1 张生成图时显示） ----
+    // ---- 生图结果大图（仅 1 张生成图时显示；路径未变且已有图则不重复加载/清图） ----
     NSArray *genFilesForBig = [message allGeneratedImageFileNames];
     if ([genFilesForBig count] == 1) {
         NSString *firstFile = [genFilesForBig objectAtIndex:0];
         NSString *absPath = [Message absolutePathForGeneratedImage:firstFile];
         _generatedImageView.hidden = NO;
-        _generatedImageView.image = nil;
-        _generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
-        NSString *loadKey = [NSString stringWithFormat:@"gen_%@_%@", message.messageID ?: @"", firstFile];
-        NSString *msgKeyCopy = [NSString stringWithString:_currentMessageKey ?: @""];
-        [ChatMessageCell decodeImageWithFile:absPath
-                                         key:loadKey
-                                    callback:^(UIImage *img) {
-            NSString *currentKey = self->_currentMessageKey;
-            if (![currentKey isEqualToString:msgKeyCopy] || self->_generatedImageView.hidden) return;
-            if (img) {
-                self->_generatedImageView.image = img;
-                self->_generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
-            } else {
-                self->_generatedImageView.backgroundColor = [iOS6Theme secondaryTextColor];
+        if (!(_loadedBigImagePath && [absPath isEqualToString:_loadedBigImagePath] &&
+              _generatedImageView.image != nil)) {
+            if (_bigImageToken) [_bigImageToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+            [_bigImageToken release];
+            _bigImageToken = [[NSMutableDictionary alloc] init];
+            NSDictionary *bigTok = _bigImageToken;
+            [_loadedBigImagePath release];
+            _loadedBigImagePath = [absPath copy];
+
+            if (_generatedImageView.image == nil) {
+                _generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
             }
-        }];
+            NSString *loadKey = [NSString stringWithFormat:@"gen_%@_%@", message.messageID ?: @"", firstFile];
+            NSString *msgKeyCopy = [NSString stringWithString:_currentMessageKey ?: @""];
+            [ChatMessageCell decodeImageWithFile:absPath
+                                             key:loadKey
+                                        callback:^(UIImage *img) {
+                if ([bigTok objectForKey:@"cancelled"]) return;
+                NSString *currentKey = self->_currentMessageKey;
+                if (![currentKey isEqualToString:msgKeyCopy] || self->_generatedImageView.hidden) return;
+                if (img) {
+                    self->_generatedImageView.image = img;
+                    self->_generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
+                } else {
+                    self->_generatedImageView.backgroundColor = [iOS6Theme secondaryTextColor];
+                }
+            }];
+        }
     } else {
+        if (_bigImageToken) [_bigImageToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+        [_loadedBigImagePath release]; _loadedBigImagePath = nil;
         _generatedImageView.hidden = YES;
         _generatedImageView.image = nil;
     }
@@ -924,7 +898,7 @@ static NSDateFormatter *gTimeFormatter = nil;
 
     // v261217-DIAG: AI 消息异常超高（如"正在思考…"却撑满整屏）时记一条日志，
     // 输出块类型/数量/行高，便于下次定位（正常消息不刷屏）。
-    if (!message.isUser && layout.rowHeight > 700.0f) {
+    if (DiagOn(kDiagTiming) && !message.isUser && layout.rowHeight > 700.0f) {
         NSMutableString *desc = [NSMutableString string];
         for (ChatLayoutItem *it in layout.items) {
             [desc appendFormat:@" t=%d h=%.0f", (int)it.type, it.frame.size.height];
@@ -985,6 +959,34 @@ static NSDateFormatter *gTimeFormatter = nil;
     }
     for (NSUInteger i = scrollIdx; i < [_scrollPool count]; i++) {
         [(ChatScrollCardView *)[_scrollPool objectAtIndex:i] clearContent];
+    }
+
+    // 收缩闲置池：保留少量余量，超出硬顶/冗余部分移出 superview 并释放，
+    // 避免长对话滚过后每个 cell 常驻大量隐藏 ChatTextView/CTFrame 缓存。
+    NSUInteger keepText = MAX(textIdx + 6, MIN((NSUInteger)16, [_textViewPool count]));
+    while ([_textViewPool count] > keepText && [_textViewPool count] > textIdx) {
+        ChatTextView *tv = [[_textViewPool lastObject] retain];
+        tv.ctText = nil;
+        tv.delegate = nil;
+        [tv removeFromSuperview];
+        [_textViewPool removeLastObject];
+        [tv release];
+    }
+    NSUInteger keepThink = MAX(thinkIdx + 3, MIN((NSUInteger)8, [_thinkingPool count]));
+    while ([_thinkingPool count] > keepThink && [_thinkingPool count] > thinkIdx) {
+        ChatThinkingCardView *cv = [[_thinkingPool lastObject] retain];
+        [cv clearContent];
+        [cv removeFromSuperview];
+        [_thinkingPool removeLastObject];
+        [cv release];
+    }
+    NSUInteger keepScroll = MAX(scrollIdx + 3, MIN((NSUInteger)8, [_scrollPool count]));
+    while ([_scrollPool count] > keepScroll && [_scrollPool count] > scrollIdx) {
+        ChatScrollCardView *sv = [[_scrollPool lastObject] retain];
+        [sv clearContent];
+        [sv removeFromSuperview];
+        [_scrollPool removeLastObject];
+        [sv release];
     }
 }
 
@@ -1150,11 +1152,9 @@ static NSDateFormatter *gTimeFormatter = nil;
         // 延迟到下一 runloop 再重排，期间保持旧布局一帧。
         if (_pendingWidthRelayout) return;
         _pendingWidthRelayout = YES;
-        ChatMessageCell *selfRef = [self retain];
         dispatch_async(dispatch_get_main_queue(), ^{
-            selfRef->_pendingWidthRelayout = NO;
-            if (selfRef.superview != nil) [selfRef _syncLayoutForCurrentWidth];
-            [selfRef release];
+            self->_pendingWidthRelayout = NO;
+            if (self.superview != nil) [self _syncLayoutForCurrentWidth];
         });
     }
 }

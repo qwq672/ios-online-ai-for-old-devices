@@ -115,6 +115,10 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // 同一个 attr 再赋一次，iOS 5/6 的 WebKit UITextView 仍会整篇重新装载，
     // 而增量流式刷新 / 键盘弹出 / 主题切换都会用同一份 attr 重复 apply。
     NSAttributedString *_appliedAttrRef;
+    NSString *_thumbSignature;
+    NSMutableDictionary *_thumbToken;
+    NSString *_loadedBigImagePath;
+    NSMutableDictionary *_bigImageToken;
 }
 @property (nonatomic, retain) UIView *thinkingBlock;
 @property (nonatomic, retain) UIButton *thinkingToggle;
@@ -162,12 +166,11 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         gImageCache = [[NSCache alloc] init];
-        [gImageCache setCountLimit:64];           // up to 64 decoded images
-        [gImageCache setTotalCostLimit:16 * 1024 * 1024];  // 16 MB cap for 256MB devices
-        // v261208-b85: 烘焙后缩略图 90x90 RGBA≈32KB，128 张≈4MB，上限 8MB 足够。
+        [gImageCache setCountLimit:12];           // real predecoded bitmap bytes cap
+        [gImageCache setTotalCostLimit:8 * 1024 * 1024];   // 8 MB cap for 256MB devices
         gThumbCache = [[NSCache alloc] init];
-        [gThumbCache setCountLimit:128];
-        [gThumbCache setTotalCostLimit:4 * 1024 * 1024];   // 4 MB cap
+        [gThumbCache setCountLimit:120];
+        [gThumbCache setTotalCostLimit:2 * 1024 * 1024];   // 2 MB cap
         gHeightCache = [[NSCache alloc] init];
         // v261208-PERF: 512 → 2048。高度缓存每条只有一个 float（key 字符串
         // 约 60 字节），2048 条也就几百 KB，对 4s 的 256MB 内存无压力。
@@ -521,131 +524,24 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                        callback:(void (^)(UIImage *))callback
 {
     [self _initializeCaches];
-    // Cache hit — synchronous, no decode needed.
-    UIImage *cached = [gImageCache objectForKey:key];
-    if (cached) {
-        dispatch_async(dispatch_get_main_queue(), ^{ callback(cached); });
-        return;
-    }
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        // v261025-1: @autoreleasepool — GCD worker threads have NO pool;
-        // the autoreleased NSData/UIImage below leaked per decode.
-        @autoreleasepool {
-            // Strip the data: URL prefix safely. Support multiple formats:
-            //   data:image/jpeg;base64,XXXX
-            //   data:image/png;base64,XXXX
-            //   data:image/webp;base64,XXXX
-            NSString *base64 = dataURL;
-            NSRange comma = [dataURL rangeOfString:@","];
-            if (comma.location != NSNotFound) {
-                base64 = [dataURL substringFromIndex:comma.location + comma.length];
-            }
-            NSData *imgData = [NSData dataFromBase64String:base64];
-            if (!imgData || [imgData length] == 0) {
-                dispatch_async(dispatch_get_main_queue(), ^{ callback(nil); });
-                return;
-            }
-            UIImage *img = [UIImage imageWithData:imgData];
-            if (img) {
-                NSUInteger cost = [imgData length];
-                [gImageCache setObject:img forKey:key cost:cost];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                callback(img);
-            });
-        }
-    });
+    AIRequestDecodedImageDataURL(dataURL, key, gImageCache, callback);
 }
 
-// v261208-b85: 缩略图专用 —— 后台解码 + 圆角/描边烘焙一步到位，成图缓存进
-// gThumbCache；主线程拿到的是现成 UIImage，直接赋值，零离屏绘制。
-// 这是"每个用户气泡滚到都卡一下"的根治：旧代码在 main_queue 回调里跑
-// roundedImage（BeginImageContext + clip + drawInRect + stroke），且
-// gImageCache 只存原图 → 每滚到一次重烘焙一次。命中缓存时同步回调
-// （applyMessage 调用方本就在主线程，无需再 dispatch）。
 + (void)bakedThumbnailForDataURL:(NSString *)dataURL
                              key:(NSString *)key
                       borderColor:(UIColor *)borderColor
                         callback:(void (^)(UIImage *))callback
 {
     [self _initializeCaches];
-    UIImage *baked = [gThumbCache objectForKey:key];
-    if (baked) {
-        if (callback) callback(baked);
-        return;
-    }
-    // MRC: block 捕获对象不自动 retain，手动 retain/copy 并在末尾配平。
-    UIColor *border = [borderColor retain];
-    NSString *urlCopy = [dataURL copy];
-    NSString *keyCopy = [key copy];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        @autoreleasepool {
-            NSString *base64 = urlCopy;
-            NSRange comma = [urlCopy rangeOfString:@","];
-            if (comma.location != NSNotFound) {
-                base64 = [urlCopy substringFromIndex:comma.location + comma.length];
-            }
-            NSData *imgData = [NSData dataFromBase64String:base64];
-            UIImage *out = nil;
-            if (imgData && [imgData length] > 0) {
-                UIImage *img = [UIImage imageWithData:imgData];
-                if (img) {
-                    out = [IconDrawing roundedImage:img
-                                         targetSize:CGSizeMake(90, 90)
-                                             radius:10.0f
-                                        borderColor:border
-                                        borderWidth:1.0f];
-                    if (!out) out = img;
-                    // 存入 NSCache = retain，保证主线程 callback 时 out 仍有效。
-                    [gThumbCache setObject:out forKey:keyCopy cost:90 * 90 * 4];
-                }
-            }
-            // out 非 nil 时已被 cache 持有；nil 时回调 nil 无生命周期问题。
-            UIImage *result = out;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (callback) callback(result);
-            });
-            [border release];
-            [urlCopy release];
-            [keyCopy release];
-        }
-    });
+    AIRequestBakedThumbnail(gThumbCache, dataURL, NO, key, borderColor, callback);
 }
 
-// v261025-8: decode a generated-image FILE (Documents/genimg/<uuid>.png)
-// off the main thread, caching by messageID. Mirrors
-// decodeImageWithDataURL:key:callback: but reads from disk.
 + (void)decodeImageWithFile:(NSString *)path
                         key:(NSString *)key
                    callback:(void (^)(UIImage *))callback
 {
     [self _initializeCaches];
-    if (!path || path.length == 0) {
-        dispatch_async(dispatch_get_main_queue(), ^{ callback(nil); });
-        return;
-    }
-    UIImage *cached = [gImageCache objectForKey:key];
-    if (cached) {
-        dispatch_async(dispatch_get_main_queue(), ^{ callback(cached); });
-        return;
-    }
-    NSString *pathCopy = [path copy];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        @autoreleasepool {
-            UIImage *img = [UIImage imageWithContentsOfFile:pathCopy];
-            if (img) {
-                // cost ~ file size; estimate from pixel dims (4 bytes/px).
-                NSUInteger cost = (NSUInteger)(img.size.width * img.size.height * 4);
-                if (cost > 0) {
-                    [gImageCache setObject:img forKey:key cost:cost];
-                }
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                callback(img);
-            });
-        }
-        [pathCopy release];
-    });
+    AIRequestDecodedImageFile(path, key, gImageCache, callback);
 }
 
 #pragma mark - Init / lifecycle
@@ -908,11 +804,20 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     if (_message) [self applyMessage:_message];
 }
 
+- (void)_cancelImageTokens
+{
+    if (_thumbToken) [_thumbToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+    if (_bigImageToken) [_bigImageToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+}
+
 - (void)prepareForReuse
 {
     [super prepareForReuse];
-    // Cancel any pending image loads for the previous message — the async
-    // callback checks _currentMessageKey and ignores stale callbacks.
+    [self _cancelImageTokens];
+    [_thumbToken release]; _thumbToken = nil;
+    [_bigImageToken release]; _bigImageToken = nil;
+    [_thumbSignature release]; _thumbSignature = nil;
+    [_loadedBigImagePath release]; _loadedBigImagePath = nil;
     [_currentMessageKey release];
     _currentMessageKey = nil;
     for (UIView *v in _imageViews) {
@@ -1850,55 +1755,78 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
     // big rounded image. content (the prompt) renders as the caption
     // BELOW the image; while the request is in flight content is the
     // "正在生成图片…" placeholder so the bubble reads as a loading state.
-    if ([message isImageGenResult] && [[message allGeneratedImageFileNames] count] == 1) {
+    BOOL wantBig = ([message isImageGenResult] && [[message allGeneratedImageFileNames] count] == 1);
+    if (wantBig) {
         NSArray *genFiles = [message allGeneratedImageFileNames];
         NSString *firstFile = [genFiles objectAtIndex:0];
         NSString *absPath = [Message absolutePathForGeneratedImage:firstFile];
         _generatedImageView.hidden = NO;
-        _generatedImageView.image = nil;
-        _generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
-        NSString *loadKey = [NSString stringWithFormat:@"gen_%@_%@", message.messageID ?: @"", firstFile];
-        NSString *msgKeyCopy = [NSString stringWithString:_currentMessageKey ?: @""];
-        [ChatMessageCell decodeImageWithFile:absPath
+        if (!(_loadedBigImagePath && [absPath isEqualToString:_loadedBigImagePath] &&
+              _generatedImageView.image != nil)) {
+            if (_bigImageToken) [_bigImageToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+            [_bigImageToken release];
+            _bigImageToken = [[NSMutableDictionary alloc] init];
+            NSDictionary *bigTok = _bigImageToken;
+            [_loadedBigImagePath release];
+            _loadedBigImagePath = [absPath copy];
+
+            if (_generatedImageView.image == nil) {
+                _generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
+            }
+            NSString *loadKey = [NSString stringWithFormat:@"gen_%@_%@", message.messageID ?: @"", firstFile];
+            NSString *msgKeyCopy = [NSString stringWithString:_currentMessageKey ?: @""];
+            [ChatMessageCell decodeImageWithFile:absPath
                                           key:loadKey
                                       callback:^(UIImage *img) {
-            NSString *currentKey = self->_currentMessageKey;
-            if (![currentKey isEqualToString:msgKeyCopy] || self->_generatedImageView.hidden) return;
-            if (img) {
-                self->_generatedImageView.image = img;
-                self->_generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
-            } else {
-                // File missing (e.g. conversation imported from another
-                // device) — gray plate instead of a crash.
-                self->_generatedImageView.backgroundColor = [iOS6Theme secondaryTextColor];
-            }
-            [self setNeedsLayout];
-        }];
+                if ([bigTok objectForKey:@"cancelled"]) return;
+                NSString *currentKey = self->_currentMessageKey;
+                if (![currentKey isEqualToString:msgKeyCopy] || self->_generatedImageView.hidden) return;
+                if (img) {
+                    self->_generatedImageView.image = img;
+                    self->_generatedImageView.backgroundColor = [iOS6Theme codeBackgroundColor];
+                } else {
+                    self->_generatedImageView.backgroundColor = [iOS6Theme secondaryTextColor];
+                }
+                [self setNeedsLayout];
+            }];
+        }
     } else {
+        if (_bigImageToken) [_bigImageToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+        [_loadedBigImagePath release]; _loadedBigImagePath = nil;
         _generatedImageView.hidden = YES;
         _generatedImageView.image = nil;
     }
 
-    // === Images (strip: generated files when >1, plus user images) ===
-    for (UIView *v in _imageViews) {
-        [v removeFromSuperview];
-    }
-    [_imageViews removeAllObjects];
+    // === Images (strip: fingerprint unchanged → reuse existing image views) ===
+    NSArray *stripGenFiles = [message allGeneratedImageFileNames];
+    NSArray *stripUserImages = [message.images isKindOfClass:[NSArray class]] ? message.images : nil;
+    NSUInteger borderHash = [[iOS6Theme hairlineColor] hash];
+    NSString *thumbSig = AIStripSignature(stripGenFiles, stripUserImages, borderHash);
+    NSUInteger stripTotal = AIStripTotalCount(stripGenFiles, [stripUserImages count]);
+    BOOL thumbsUnchanged = (_thumbSignature != nil &&
+                            [_thumbSignature isEqualToString:thumbSig] &&
+                            [_imageViews count] == stripTotal);
+    if (!thumbsUnchanged) {
+        if (_thumbToken) [_thumbToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+        [_thumbToken release];
+        _thumbToken = [[NSMutableDictionary alloc] init];
+        NSDictionary *thumbTok = _thumbToken;
 
-    {
-        NSArray *genFiles = [message allGeneratedImageFileNames];
-        NSArray *userImages = [message.images isKindOfClass:[NSArray class]] ? message.images : nil;
-        NSUInteger userImgCount = [userImages count];
-        NSUInteger total = AIStripTotalCount(genFiles, userImgCount);
-        if (total > 0) {
+        for (UIView *v in _imageViews) {
+            [v removeFromSuperview];
+        }
+        [_imageViews removeAllObjects];
+        [_thumbSignature release];
+        _thumbSignature = [thumbSig copy];
+
+        if (stripTotal > 0) {
             [_thumbHairlineUIColor release];
             _thumbHairlineUIColor = [[iOS6Theme hairlineColor] retain];
             UIColor *borderForThumb = _thumbHairlineUIColor;
-            NSUInteger borderHash = [borderForThumb hash];
             NSString *msgIDStr = message.messageID ?: @"";
-            for (NSUInteger i = 0; i < total; i++) {
+            for (NSUInteger i = 0; i < stripTotal; i++) {
                 NSUInteger itemIndex = 0;
-                NSInteger src = AIStripItemSource(i, genFiles, &itemIndex);
+                NSInteger src = AIStripItemSource(i, stripGenFiles, &itemIndex);
                 UIImageView *iv = [[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];
                 iv.contentMode = UIViewContentModeScaleAspectFill;
                 iv.backgroundColor = [iOS6Theme codeBackgroundColor];
@@ -1914,13 +1842,13 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                 NSString *srcStr = nil;
                 NSString *cacheKey = nil;
                 BOOL isFile = NO;
-                if (src == 1 && itemIndex < [genFiles count]) {
-                    NSString *fileName = [genFiles objectAtIndex:itemIndex];
+                if (src == 1 && itemIndex < [stripGenFiles count]) {
+                    NSString *fileName = [stripGenFiles objectAtIndex:itemIndex];
                     srcStr = [Message absolutePathForGeneratedImage:fileName];
                     isFile = YES;
                     cacheKey = [NSString stringWithFormat:@"genthumb_%@_%lu", fileName, (unsigned long)borderHash];
-                } else if (src == 0 && itemIndex < userImgCount) {
-                    id raw = [userImages objectAtIndex:itemIndex];
+                } else if (src == 0 && itemIndex < [stripUserImages count]) {
+                    id raw = [stripUserImages objectAtIndex:itemIndex];
                     if ([raw isKindOfClass:[NSString class]]) {
                         srcStr = (NSString *)raw;
                         isFile = NO;
@@ -1930,26 +1858,17 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
                     }
                 }
 
-                __block UIImageView *capturedIV = [iv retain];
-                NSInteger expectedTag = iv.tag;
-                __block NSString *capturedMsgID = [msgIDStr copy];
                 AIRequestBakedThumbnail(gThumbCache, srcStr, isFile, cacheKey, borderForThumb, ^(UIImage *img) {
+                    if ([thumbTok objectForKey:@"cancelled"]) return;
                     NSString *currentKey = self->_currentMessageKey;
-                    BOOL stale = ![currentKey isEqualToString:capturedMsgID]
-                              || capturedIV.tag != expectedTag;
-                    if (stale) {
-                        [capturedIV release];
-                        [capturedMsgID release];
-                        return;
-                    }
+                    if (msgIDStr.length > 0 && ![currentKey isEqualToString:msgIDStr]) return;
+                    if (iv.tag != 9000 + (NSInteger)i || ![self->_imageViews containsObject:iv]) return;
                     if (img) {
-                        capturedIV.image = img;
-                        capturedIV.backgroundColor = [UIColor clearColor];
+                        iv.image = img;
+                        iv.backgroundColor = [UIColor clearColor];
                     } else {
-                        capturedIV.backgroundColor = [iOS6Theme secondaryTextColor];
+                        iv.backgroundColor = [iOS6Theme secondaryTextColor];
                     }
-                    [capturedIV release];
-                    [capturedMsgID release];
                 });
             }
         }
@@ -3043,6 +2962,12 @@ static CGFloat const kScrollCardPad = 8.0f;     // 卡片左右内边距
 
 - (void)dealloc
 {
+    [_thumbToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+    [_bigImageToken setObject:[NSNumber numberWithBool:YES] forKey:@"cancelled"];
+    [_thumbSignature release]; _thumbSignature = nil;
+    [_thumbToken release]; _thumbToken = nil;
+    [_loadedBigImagePath release]; _loadedBigImagePath = nil;
+    [_bigImageToken release]; _bigImageToken = nil;
     // v261025-5: snapshot-then-nil pattern across the WHOLE dealloc.
     // The user-reported -[ChatMessageCell dealloc +758] / -[ChatBubbleView
     // dealloc +210] SIGSEGV family was triggered by UIKit's subview

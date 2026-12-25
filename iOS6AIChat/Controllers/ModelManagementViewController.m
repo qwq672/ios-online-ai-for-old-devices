@@ -1660,8 +1660,8 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                                                     provider:provider
                                                      apiKey:apiKey
                                                        error:&err];
-            NSArray *resultsCopy = [models retain];
-            NSError *errCopy = [err retain];
+            NSArray *resultsCopy = models;
+            NSError *errCopy = err;
             dispatch_async(dispatch_get_main_queue(), ^{
                 [loading dismissWithClickedButtonIndex:-1 animated:NO];
                 if (errCopy || !resultsCopy || [resultsCopy count] == 0) {
@@ -1674,12 +1674,9 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                              delegate:nil
                     cancelButtonTitle:NSLocalizedString(@"好", nil)
                     otherButtonTitles:nil] autorelease];
-                    [errCopy release];
-                    [resultsCopy release];
                     [fail show];
                     return;
                 }
-                [errCopy release];
                 NSInteger limit = MIN([resultsCopy count], (NSUInteger)8);
                 NSMutableArray *picked = [NSMutableArray array];
                 for (NSInteger i = 0; i < limit; i++) {
@@ -1689,7 +1686,6 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                 self.availableModels = [NSMutableArray arrayWithArray:picked];
                 [[Logger sharedLogger] info:[NSString stringWithFormat:
                     @"ModelMgmt search OK - %lu models", (unsigned long)[picked count]]];
-                [resultsCopy release];
                 [self performSelector:@selector(_presentModelSheet)
                            withObject:nil
                            afterDelay:0.1];
@@ -1753,8 +1749,8 @@ destructiveButtonTitle:nil
                                                     provider:provider
                                                      apiKey:apiKey
                                                        error:&err];
-            NSArray *resultsCopy = [models retain];
-            NSError *errCopy = [err retain];
+            NSArray *resultsCopy = models;
+            NSError *errCopy = err;
             dispatch_async(dispatch_get_main_queue(), ^{
                 [loading dismissWithClickedButtonIndex:-1 animated:NO];
                 if (errCopy || !resultsCopy || [resultsCopy count] == 0) {
@@ -1781,8 +1777,6 @@ destructiveButtonTitle:nil
                     otherButtonTitles:nil] autorelease];
                     [ok show];
                 }
-                [errCopy release];
-                [resultsCopy release];
             });
         }
     });
@@ -1835,23 +1829,20 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
     [loading setTag:500];
     [loading show];
 
-    NSString *transitURLCopy = [transitURL copy];
+    NSString *transitURLCopy = transitURL;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @autoreleasepool {
             NetworkService *svc = [[[NetworkService alloc] init] autorelease];
             NSError *err = nil;
             NSDictionary *result = [svc transitModelsAtTransitURL:transitURLCopy
                                                              error:&err];
-            NSDictionary *resultCopy = [result retain];
-            NSError *errCopy = [err retain];
+            NSDictionary *resultCopy = result;
+            NSError *errCopy = err;
             dispatch_async(dispatch_get_main_queue(), ^{
                 _transitSearchInProgress = NO;
                 [loading dismissWithClickedButtonIndex:-1 animated:NO];
                 if (_transitSearchCancelled) {
                     _transitSearchCancelled = NO;
-                    [errCopy release];
-                    [resultCopy release];
-                    [transitURLCopy release];
                     return;
                 }
                 if (errCopy || !resultCopy) {
@@ -1866,9 +1857,6 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                     otherButtonTitles:nil] autorelease];
                     [fail setTag:501];
                     [fail show];
-                    [errCopy release];
-                    [resultCopy release];
-                    [transitURLCopy release];
                     return;
                 }
                 BOOL enabled = [[resultCopy objectForKey:@"enabled"] boolValue];
@@ -1882,9 +1870,6 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                     otherButtonTitles:nil] autorelease];
                     [disabled setTag:501];
                     [disabled show];
-                    [errCopy release];
-                    [resultCopy release];
-                    [transitURLCopy release];
                     return;
                 }
                 if (![models isKindOfClass:[NSArray class]] || [models count] == 0) {
@@ -1896,9 +1881,6 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                     otherButtonTitles:nil] autorelease];
                     [empty setTag:501];
                     [empty show];
-                    [errCopy release];
-                    [resultCopy release];
-                    [transitURLCopy release];
                     return;
                 }
                 [ModelManagementViewController addTransitModels:models];
@@ -1918,9 +1900,6 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                 otherButtonTitles:nil] autorelease];
                 [ok setTag:501];
                 [ok show];
-                [errCopy release];
-                [resultCopy release];
-                [transitURLCopy release];
             });
         }
     });

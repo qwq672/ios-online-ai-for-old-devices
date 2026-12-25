@@ -6,6 +6,7 @@
 #import "ImageViewerViewController.h"
 #import "MbedTLSHTTPClient.h"
 #import "NSDataBase64.h"
+#import "ChatImageSupport.h"
 #import <QuartzCore/QuartzCore.h>
 #include <objc/message.h>
 
@@ -392,6 +393,17 @@
     for (NSInteger i = MAX(0, _currentIndex - 1); i <= MIN(n - 1, _currentIndex + 1); i++) {
         [self _loadPageAtIndex:i];
     }
+    // Bound decoded bitmap memory to current ±1 pages (256MB iPod touch 4).
+    for (NSInteger i = 0; i < n; i++) {
+        NSInteger diff = i - _currentIndex;
+        if (diff < 0) diff = -diff;
+        if (diff <= 1) continue;
+        AIImageViewerPage *p = [self.pages objectAtIndex:i];
+        if (!p.loading && p.image) {
+            p.image = nil;
+            p.imageView.image = nil;
+        }
+    }
 }
 
 - (NSData *)_decodeDataURLSync:(NSString *)dataURL
@@ -428,66 +440,69 @@
     NSString *dataURL = [item objectForKey:@"dataURL"];
     NSString *urlStr = [item objectForKey:@"url"];
 
-    // Keep page alive via retain until background job finishes (block copies under MRC do not retain __block)
-    __block AIImageViewerPage *pageRef = [page retain];
-    __block ImageViewerViewController *vcRef = [self retain];
+    // Plain captured locals: block copy retains them automatically under MRC,
+    // and block disposal releases them — no __block indirection or manual releases.
+    AIImageViewerPage *targetPage = page;
 
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSData *data = nil;
-        UIImage *img = nil;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        @autoreleasepool {
+            UIImage *img = nil;
 
-        if ([path isKindOfClass:[NSString class]] && path.length > 0) {
-            img = [[UIImage imageWithContentsOfFile:path] retain];
-        } else if ([dataURL isKindOfClass:[NSString class]] && dataURL.length > 0) {
-            data = [vcRef _decodeDataURLSync:dataURL];
-            if (data) img = [[UIImage imageWithData:data] retain];
-        } else if ([urlStr isKindOfClass:[NSString class]] && urlStr.length > 0) {
-            NSString *uStr = [urlStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if ([uStr hasPrefix:@"data:"]) {
-                data = [vcRef _decodeDataURLSync:uStr];
-                if (data) img = [[UIImage imageWithData:data] retain];
-            } else {
-                NSString *uLower = [uStr lowercaseString];
-                if ([uLower hasPrefix:@"//"]) uStr = [NSString stringWithFormat:@"https:%@", uStr];
-                else if (![uLower hasPrefix:@"http://"] && ![uLower hasPrefix:@"https://"]) {
-                    uStr = [NSString stringWithFormat:@"https://%@", uStr];
-                }
-                NSString *esc = [uStr stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
-                NSURL *u = esc ? [NSURL URLWithString:esc] : nil;
-                if (u) {
-                    NSDictionary *hdrs = @{@"Accept": @"image/*,*/*;q=0.8", @"User-Agent": @"Mozilla/5.0 (iPhone)"};
-                    NSError *err = nil;
-                    NSInteger code = 0;
-                    NSData *dl = [MbedTLSHTTPClient syncDataWithURL:u
-                                                            method:@"GET"
-                                                           headers:hdrs
-                                                              body:nil
-                                                           timeout:25.0
-                                                          maxBytes:30 * 1024 * 1024
-                                                   responseHeaders:nil
-                                                        statusCode:&code
-                                                             error:&err];
-                    if (dl && code >= 200 && code < 300) {
-                        data = dl;
-                        img = [[UIImage imageWithData:dl] retain];
+            if ([path isKindOfClass:[NSString class]] && path.length > 0) {
+                img = AIImageIODownsampledFromPath(path, 1200.0f);
+            } else if ([dataURL isKindOfClass:[NSString class]] && dataURL.length > 0) {
+                NSData *d = AIImageDataFromDataURL(dataURL, 48 * 1024 * 1024);
+                if (d) img = AIImageIODownsampledFromData(d, 1200.0f);
+            } else if ([urlStr isKindOfClass:[NSString class]] && urlStr.length > 0) {
+                NSString *uStr = [urlStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if ([uStr hasPrefix:@"data:"]) {
+                    NSData *d = AIImageDataFromDataURL(uStr, 48 * 1024 * 1024);
+                    if (d) img = AIImageIODownsampledFromData(d, 1200.0f);
+                } else {
+                    NSString *uLower = [uStr lowercaseString];
+                    if ([uLower hasPrefix:@"//"]) uStr = [NSString stringWithFormat:@"https:%@", uStr];
+                    else if (![uLower hasPrefix:@"http://"] && ![uLower hasPrefix:@"https://"]) {
+                        uStr = [NSString stringWithFormat:@"https://%@", uStr];
+                    }
+                    NSString *esc = [uStr stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+                    NSURL *u = esc ? [NSURL URLWithString:esc] : nil;
+                    if (u) {
+                        NSDictionary *hdrs = @{@"Accept": @"image/*,*/*;q=0.8", @"User-Agent": @"Mozilla/5.0 (iPhone)"};
+                        NSError *err = nil;
+                        NSInteger code = 0;
+                        NSData *dl = [MbedTLSHTTPClient syncDataWithURL:u
+                                                                method:@"GET"
+                                                               headers:hdrs
+                                                                  body:nil
+                                                               timeout:25.0
+                                                              maxBytes:12 * 1024 * 1024
+                                                       responseHeaders:nil
+                                                            statusCode:&code
+                                                                 error:&err];
+                        if (dl && code >= 200 && code < 300) {
+                            img = AIImageIODownsampledFromData(dl, 1200.0f);
+                        }
                     }
                 }
             }
-        }
 
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (img) {
-                [vcRef _applyLoadedImage:img toPage:pageRef];
-                [img release];
-            } else {
-                pageRef.loading = NO;
-                pageRef.loadFailed = YES;
-                [pageRef.spinner stopAnimating];
-                [vcRef _showToast:@"图片加载失败，点按图片可重试"];
-            }
-            [pageRef release];
-            [vcRef release];
-        });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (img) {
+                    [self _applyLoadedImage:img toPage:targetPage];
+                    NSInteger diff = idx - self->_currentIndex;
+                    if (diff < 0) diff = -diff;
+                    if (diff > 1) {
+                        targetPage.image = nil;
+                        targetPage.imageView.image = nil;
+                    }
+                } else {
+                    targetPage.loading = NO;
+                    targetPage.loadFailed = YES;
+                    [targetPage.spinner stopAnimating];
+                    [self _showToast:@"图片加载失败，点按图片可重试"];
+                }
+            });
+        }
     });
 }
 

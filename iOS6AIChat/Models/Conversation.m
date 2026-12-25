@@ -28,7 +28,10 @@
 
 - (void)appendMessage:(Message *)message
 {
-    if (!message) return;
+    if (!message || ![message isKindOfClass:[Message class]]) return;
+    if (![_messages isKindOfClass:[NSMutableArray class]]) {
+        self.messages = [NSMutableArray array];
+    }
     [self.messages addObject:message];
     self.updatedAt = [NSDate date];
 
@@ -69,8 +72,9 @@
 
 - (Message *)lastMessage
 {
-    if ([_messages count] == 0) return nil;
-    return [_messages lastObject];
+    if (![_messages isKindOfClass:[NSArray class]] || [_messages count] == 0) return nil;
+    id last = [_messages lastObject];
+    return [last isKindOfClass:[Message class]] ? last : nil;
 }
 
 - (NSArray *)openAIMessages
@@ -99,18 +103,20 @@
 - (id)initWithCoder:(NSCoder *)coder
 {
     if (self = [super init]) {
-        // decodeObjectForKey: returns autoreleased objects. For copy/retain
-        // properties (NSString / NSDate) the synthesized setter handles
-        // retention; but _messages is assigned directly to the ivar so we
-        // must explicitly retain, else it becomes a dangling pointer after
-        // the runloop drains (causes second-launch crash).
-        _conversationID = [[coder decodeObjectForKey:@"conversationID"] copy];
-        _title           = [[coder decodeObjectForKey:@"title"] copy];
-        NSArray *decoded = [coder decodeObjectForKey:@"messages"];
-        _messages        = [[NSMutableArray alloc] initWithArray:decoded ?: @[]];
-        _createdAt       = [[coder decodeObjectForKey:@"createdAt"] copy];
-        _updatedAt       = [[coder decodeObjectForKey:@"updatedAt"] copy];
-        _pinned          = [coder decodeBoolForKey:@"pinned"];
+        id v = [coder decodeObjectForKey:@"conversationID"];
+        _conversationID = [v isKindOfClass:[NSString class]] ? [v copy] : nil;
+        v = [coder decodeObjectForKey:@"title"];
+        _title = [v isKindOfClass:[NSString class]] ? [v copy] : nil;
+        id decoded = [coder decodeObjectForKey:@"messages"];
+        _messages = [decoded isKindOfClass:[NSArray class]]
+                    ? [[NSMutableArray alloc] initWithArray:decoded]
+                    : [[NSMutableArray alloc] init];
+        v = [coder decodeObjectForKey:@"createdAt"];
+        _createdAt = [v isKindOfClass:[NSDate class]] ? [v copy] : nil;
+        v = [coder decodeObjectForKey:@"updatedAt"];
+        _updatedAt = [v isKindOfClass:[NSDate class]] ? [v copy] : nil;
+        id rawPin = [coder decodeObjectForKey:@"pinned"];
+        _pinned = [rawPin isKindOfClass:[NSNumber class]] ? [rawPin boolValue] : NO;
     }
     return self;
 }
@@ -140,7 +146,10 @@
     // NSFastEnumerationMutation 崩溃或归档数据错乱。逐条 copy 后彻底隔离。
     NSMutableArray *msgCopies = [NSMutableArray arrayWithCapacity:[_messages count]];
     for (Message *m in _messages) {
-        [msgCopies addObject:[[m copy] autorelease]];
+        if (![m isKindOfClass:[Message class]]) continue;
+        Message *mc = [m copy];
+        if (mc) [msgCopies addObject:mc];
+        [mc release];
     }
     c.messages        = msgCopies;
     c.createdAt       = _createdAt;

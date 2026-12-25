@@ -1067,8 +1067,8 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                                                     provider:provider
                                                      apiKey:apiKey
                                                        error:&err];
-            NSArray *rc = [models retain];
-            NSError *ec = [err retain];
+            NSArray *rc = models;
+            NSError *ec = err;
             dispatch_async(dispatch_get_main_queue(), ^{
                 [loading dismissWithClickedButtonIndex:-1 animated:NO];
                 if (ec || !rc || [rc count] == 0) {
@@ -1095,8 +1095,6 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                     otherButtonTitles:nil] autorelease];
                     [ok show];
                 }
-                [ec release];
-                [rc release];
             });
         }
     });
@@ -1155,14 +1153,13 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                                                     provider:provider
                                                      apiKey:apiKey
                                                        error:&err];
-            NSArray *rc = [models retain];
-            NSError *ec = [err retain];
+            NSArray *rc = models;
+            NSError *ec = err;
             dispatch_async(dispatch_get_main_queue(), ^{
                 _searchInProgress = NO;
                 [loading dismissWithClickedButtonIndex:-1 animated:NO];
                 if (_searchCancelled) {
                     _searchCancelled = NO;
-                    [ec release]; [rc release];
                     return;
                 }
                 if (ec || !rc || [rc count] == 0) {
@@ -1176,7 +1173,6 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                     cancelButtonTitle:NSLocalizedString(@"好", nil)
                     otherButtonTitles:nil] autorelease];
                     [fail show];
-                    [ec release]; [rc release];
                     return;
                 }
                 [_searchResults removeAllObjects];
@@ -1185,7 +1181,6 @@ clickedButtonAtIndex:(NSInteger)buttonIndex
                     NSString *mid = [rc objectAtIndex:i];
                     if ([mid isKindOfClass:[NSString class]]) [_searchResults addObject:mid];
                 }
-                [ec release]; [rc release];
                 [self performSelector:@selector(_presentQuickPickSheet)
                            withObject:nil
                            afterDelay:0.1];

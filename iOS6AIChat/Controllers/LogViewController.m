@@ -123,17 +123,18 @@
 - (void)_reloadLog
 {
     NSString *text = [[Logger sharedLogger] readAllLog];
-    // Cap at last 80KB so we don't choke the text view on huge logs.
-    if (text.length > 80000) {
+    // Cap at last 20KB so UITextView layout stays cheap on single-core A4.
+    if (text.length > 20000) {
         text = [NSString stringWithFormat:@"%@…\n(truncated — full log: %@)",
-                [text substringFromIndex:text.length - 80000],
+                [text substringFromIndex:text.length - 20000],
                 [[Logger sharedLogger] logFilePath]];
     }
-    _logView.text = text;
-    // Scroll to bottom so newest entries are visible.
-    NSRange rng = NSMakeRange(text.length - 1, 1);
-    if (text.length > 0 && [self.logView respondsToSelector:@selector(scrollRangeToVisible:)]) {
-        [self.logView scrollRangeToVisible:rng];
+    if (![_logView.text isEqualToString:text]) {
+        _logView.text = text;
+        if (text.length > 0 && [self.logView respondsToSelector:@selector(scrollRangeToVisible:)]) {
+            NSRange rng = NSMakeRange(text.length - 1, 1);
+            [self.logView scrollRangeToVisible:rng];
+        }
     }
 }
 

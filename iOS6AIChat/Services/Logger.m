@@ -52,6 +52,8 @@
 #import <stdint.h>
 #import <pthread.h>
 #import <sys/ucontext.h>
+#import <sys/time.h>
+#import <time.h>
 
 NSString *const iOS6LoggerDidWriteNotification = @"iOS6LoggerDidWrite";
 NSString *const SettingsKeyLoggingEnabled = @"loggingEnabled";
@@ -67,8 +69,66 @@ static const NSUInteger kLogMaxBytes = 1 * 1024 * 1024;
 // the process is dying.
 // ---------------------------------------------------------------------------
 static char gCrashLogPath[1024] = {0};   // filled once at Logger init
+static char gLogOldPath[1024] = {0};
 static volatile sig_atomic_t gInCrashHandler = 0;
 static pthread_t gMainThread;            // for crash-time thread labeling
+
+// Serial-queue-only file state (never touched from other threads).
+static int gLogFD = -1;
+static off_t gLogSize = 0;
+static double gLastNotifyTs = 0;
+
+static size_t iOS6LoggerWriteAll(int fd, const void *bytes, size_t len)
+{
+    const char *p = (const char *)bytes;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = write(fd, p + done, len - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
+        done += (size_t)w;
+    }
+    return done;
+}
+
+static NSData *iOS6LoggerReadTail(const char *path, off_t maxBytes)
+{
+    if (!path || maxBytes <= 0) return nil;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return nil;
+    off_t fsize = lseek(fd, 0, SEEK_END);
+    if (fsize <= 0) { close(fd); return nil; }
+    off_t start = (fsize > maxBytes) ? (fsize - maxBytes) : 0;
+    size_t toRead = (size_t)(fsize - start);
+    char *buf = (char *)malloc(toRead);
+    if (!buf) { close(fd); return nil; }
+    size_t got = 0;
+    while (got < toRead) {
+        ssize_t r = pread(fd, buf + got, toRead - got, start + (off_t)got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    size_t offset = 0;
+    if (start > 0) {
+        // Drop the first partial line so decoding always begins on a clean
+        // UTF-8 character boundary.
+        size_t scanLimit = got < 1024 ? got : 1024;
+        for (size_t i = 0; i < scanLimit; i++) {
+            if (buf[i] == '\n') { offset = i + 1; break; }
+        }
+    }
+    NSData *out = nil;
+    if (got > offset) {
+        out = [[[NSData alloc] initWithBytes:buf + offset length:got - offset] autorelease];
+    }
+    free(buf);
+    return out;
+}
 
 // Raw C append — the ONLY writer allowed on the crash path.
 // O_APPEND keeps concurrent appends from the async queue and the crash
@@ -188,14 +248,25 @@ static void iOS6AIChatUncaughtExceptionHandler(NSException *exception)
     const char *headUtf8 = [head UTF8String];
     if (headUtf8) iOS6LoggerWriteRaw(headUtf8, strlen(headUtf8));
 
-    NSString *stack = @"";
-    NSArray *symbols = [exception callStackSymbols];
-    if ([symbols isKindOfClass:[NSArray class]]) {
-        stack = [symbols componentsJoinedByString:@"\n"];
+    // Avoid callStackSymbols (malloc/dyld lock on a possibly corrupted heap).
+    // Write frames straight to fd via backtrace_symbols_fd like the signal path.
+    if (gCrashLogPath[0] != '\0') {
+        void *frames[32];
+        int nf = backtrace(frames, 32);
+        if (nf > 0) {
+            int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) {
+                const char *btHdr = "\ncallStack (raw):\n";
+                ssize_t w = write(fd, btHdr, sizeof(btHdr) - 1);
+                (void)w;
+                backtrace_symbols_fd(frames, nf, fd);
+                const char *btEnd = "\n==========================\n";
+                w = write(fd, btEnd, sizeof(btEnd) - 1);
+                (void)w;
+                close(fd);
+            }
+        }
     }
-    NSString *tail = [NSString stringWithFormat:@"\ncallStack:\n%@\n==========================", stack];
-    const char *tailUtf8 = [tail UTF8String];
-    if (tailUtf8) iOS6LoggerWriteRaw(tailUtf8, strlen(tailUtf8));
 
     // Leave the flag set — the runtime will call abort() right after
     // this handler returns; the SIGABRT handler will see the flag and
@@ -231,6 +302,7 @@ static void iOS6AIChatUncaughtExceptionHandler(NSException *exception)
         // dispatch_queue_create returns a queue we own (+1); we store it
         // directly in the ivar and dispatch_release it in dealloc.
         _queue = dispatch_queue_create("awa.qwq672.iosonlineai.logger", NULL);
+        dispatch_set_target_queue(_queue, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
         gMainThread = pthread_self();   // Logger init runs on main thread (AppDelegate)
 
         NSArray *dirs = NSSearchPathForDirectoriesInDomains(
@@ -242,6 +314,7 @@ static void iOS6AIChatUncaughtExceptionHandler(NSException *exception)
         const char *cpath = [_logPath UTF8String];
         if (cpath && strlen(cpath) < sizeof(gCrashLogPath)) {
             strlcpy(gCrashLogPath, cpath, sizeof(gCrashLogPath));
+            snprintf(gLogOldPath, sizeof(gLogOldPath), "%s.old", gCrashLogPath);
         }
 
         // Crash hooks. NSExceptions → handler above; hard signals →
@@ -285,82 +358,103 @@ static void iOS6AIChatUncaughtExceptionHandler(NSException *exception)
 - (void)logWithLevel:(LogLevel)level message:(NSString *)msg
 {
     if (![self isEnabled]) return;
-    if (!msg || msg.length == 0) return;
-    if (!_queue) return;
-    if (!_logPath || _logPath.length == 0) return;
+    if (!msg || ![msg isKindOfClass:[NSString class]] || msg.length == 0) return;
+    if (!_queue || gCrashLogPath[0] == '\0') return;
 
-    // Level tags — static storage. BUG A fix: the array MUST be
-    // explicitly retained; under MRC a bare assignment of an
-    // autoreleased object dangles after the first pool drain.
-    static NSArray *levelTags = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        levelTags = [NSArray arrayWithObjects:@"D", @"I", @"W", @"E", nil];
-        [levelTags retain];
-    });
-
-    NSDateFormatter *fmt = [[[NSDateFormatter alloc] init] autorelease];
-    [fmt setDateFormat:@"yyyy-MM-dd HH:mm:ss.SSS"];
-    NSString *ts = [fmt stringFromDate:[NSDate date]];
-    NSString *tag = ((NSUInteger)level < [levelTags count])
-        ? [levelTags objectAtIndex:(NSUInteger)level] : @"?";
-    NSString *line = [NSString stringWithFormat:@"%@ [%@] %@\n", ts, tag, msg];
-
-    // Capture into the block — under MRC the block copy retains both.
-    NSString *path = _logPath;
+    // Under MRC, Block_copy retains ordinary ObjC captures automatically and
+    // Block_dispose releases them once. Capture `msg` directly; do NO manual
+    // retain/release on it inside or outside the block. All timestamp and
+    // formatting work happens on the low-priority serial queue, never on the
+    // caller (usually main) thread.
     dispatch_async(_queue, ^{
         @autoreleasepool {
-            // NOTE: fileHandleForWritingAtPath: returns an AUTORELEASED
-            // (+0) object. Do NOT release it (that was BUG B). It lives
-            // until this pool pops, which is exactly as long as we need.
-            if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
-                [line writeToFile:path atomically:NO
-                          encoding:NSUTF8StringEncoding error:NULL];
-            } else {
-                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-                if (fh) {
-                    [fh seekToEndOfFile];
-                    [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-                    [fh closeFile];
+            char levelCh = 'I';
+            if (level == kLogLevelDebug) levelCh = 'D';
+            else if (level == kLogLevelInfo) levelCh = 'I';
+            else if (level == kLogLevelWarn) levelCh = 'W';
+            else if (level == kLogLevelError) levelCh = 'E';
+
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            time_t secs = (time_t)tv.tv_sec;
+            struct tm tmv;
+            memset(&tmv, 0, sizeof(tmv));
+            localtime_r(&secs, &tmv);
+            char tsBuf[32];
+            strftime(tsBuf, sizeof(tsBuf), "%Y-%m-%d %H:%M:%S", &tmv);
+            char prefix[64];
+            int pn = snprintf(prefix, sizeof(prefix), "%s.%03d [%c] ",
+                              tsBuf, (int)(tv.tv_usec / 1000), levelCh);
+            if (pn < 0) return;
+            if (pn >= (int)sizeof(prefix)) pn = (int)sizeof(prefix) - 1;
+
+            NSData *msgData = [msg dataUsingEncoding:NSUTF8StringEncoding];
+            if (!msgData) return;
+            NSUInteger msgLen = [msgData length];
+
+            if (gLogFD < 0) {
+                gLogFD = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+                gLogSize = 0;
+                if (gLogFD >= 0) {
+                    off_t endOff = lseek(gLogFD, 0, SEEK_END);
+                    if (endOff > 0) gLogSize = endOff;
+                }
+            }
+            if (gLogFD >= 0) {
+                size_t written = iOS6LoggerWriteAll(gLogFD, prefix, (size_t)pn);
+                written += iOS6LoggerWriteAll(gLogFD, [msgData bytes], msgLen);
+                written += iOS6LoggerWriteAll(gLogFD, "\n", 1);
+                gLogSize += (off_t)written;
+
+                if (gLogSize > (off_t)kLogMaxBytes) {
+                    close(gLogFD);
+                    gLogFD = -1;
+                    gLogSize = 0;
+                    if (gLogOldPath[0] != '\0') {
+                        rename(gCrashLogPath, gLogOldPath);
+                    }
                 }
             }
 
-            // Rotate when over the cap.
-            NSDictionary *attrs = [NSFileManager.defaultManager
-                attributesOfItemAtPath:path error:NULL];
-            NSNumber *sz = [attrs objectForKey:NSFileSize];
-            if (sz && [sz unsignedLongLongValue] > kLogMaxBytes) {
-                NSString *oldPath = [path stringByAppendingPathExtension:@"old"];
-                [NSFileManager.defaultManager removeItemAtPath:oldPath error:NULL];
-                [NSFileManager.defaultManager moveItemAtPath:path
-                                                      toPath:oldPath error:NULL];
+            // Throttle main-queue notifications: at most one every 0.5s during
+            // log bursts instead of flooding the main runloop per log line.
+            double now = (double)tv.tv_sec + (double)tv.tv_usec * 0.000001;
+            if (now - gLastNotifyTs >= 0.5 || gLastNotifyTs == 0) {
+                gLastNotifyTs = now;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[NSNotificationCenter defaultCenter]
+                        postNotificationName:iOS6LoggerDidWriteNotification object:nil];
+                });
             }
-
-            // Notify the LogViewController — ON THE MAIN QUEUE now.
-            // Posting from this GCD thread meant the LogVC observer ran
-            // here and performSelector:afterDelay: never fired (GCD
-            // threads don't run runloops) → the log page never refreshed.
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[NSNotificationCenter defaultCenter]
-                    postNotificationName:iOS6LoggerDidWriteNotification object:nil];
-            });
         }
     });
 }
 
 - (NSString *)readAllLog
 {
-    NSString *current = [NSString stringWithContentsOfFile:self.logPath
-                                                  encoding:NSUTF8StringEncoding
-                                                     error:NULL];
-    NSString *oldPath = [self.logPath stringByAppendingPathExtension:@"old"];
-    NSString *old = [NSString stringWithContentsOfFile:oldPath
-                                              encoding:NSUTF8StringEncoding
-                                                 error:NULL];
-    if (old.length > 0 && current.length > 0) {
-        return [NSString stringWithFormat:@"%@\n---- (rotated) ----\n%@", old, current];
+    // Read only the tail (~32KB max) instead of loading 2MB of text into memory
+    // and decoding it on the main thread.
+    if (gCrashLogPath[0] == '\0') return @"(no log yet)";
+    NSData *cur = iOS6LoggerReadTail(gCrashLogPath, 24 * 1024);
+    NSData *old = nil;
+    if ([cur length] < 8 * 1024 && gLogOldPath[0] != '\0') {
+        old = iOS6LoggerReadTail(gLogOldPath, 8 * 1024);
     }
-    return old.length > 0 ? old : (current ?: @"(no log yet)");
+    NSMutableData *combined = [NSMutableData data];
+    if (old) {
+        [combined appendData:old];
+        if (cur) {
+            const char *sep = "\n---- (rotated) ----\n";
+            [combined appendBytes:sep length:sizeof(sep) - 1];
+            [combined appendData:cur];
+        }
+    } else if (cur) {
+        [combined appendData:cur];
+    }
+    NSString *text = combined.length > 0
+        ? [[[NSString alloc] initWithData:combined encoding:NSUTF8StringEncoding] autorelease]
+        : nil;
+    return text ?: @"(no log yet)";
 }
 
 - (BOOL)clearLog
@@ -368,9 +462,13 @@ static void iOS6AIChatUncaughtExceptionHandler(NSException *exception)
     if (!_queue) return NO;
     __block BOOL ok = NO;
     dispatch_sync(_queue, ^{
-        [NSFileManager.defaultManager removeItemAtPath:_logPath error:NULL];
-        NSString *oldPath = [_logPath stringByAppendingPathExtension:@"old"];
-        [NSFileManager.defaultManager removeItemAtPath:oldPath error:NULL];
+        if (gLogFD >= 0) {
+            close(gLogFD);
+            gLogFD = -1;
+        }
+        gLogSize = 0;
+        if (gCrashLogPath[0] != '\0') unlink(gCrashLogPath);
+        if (gLogOldPath[0] != '\0') unlink(gLogOldPath);
         ok = YES;
     });
     return ok;
@@ -381,6 +479,9 @@ static void iOS6AIChatUncaughtExceptionHandler(NSException *exception)
 - (void)dealloc
 {
     if (_queue) {
+        dispatch_sync(_queue, ^{
+            if (gLogFD >= 0) { close(gLogFD); gLogFD = -1; }
+        });
         dispatch_sync(_queue, ^{});
         #if !__has_feature(objc_arc)
         dispatch_release(_queue);
