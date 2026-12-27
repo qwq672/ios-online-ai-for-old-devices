@@ -115,8 +115,8 @@ jobs:
           # 仅作幂等兜底确认。Do NOT pass TARGET here.
           echo "Building iOS5 variant with Makefile.ios5"
           make -f Makefile.ios5 clean || true
-          make -f Makefile.ios5 package 2>&1 | tail -80 || true
-          make -f Makefile.ios5 package
+          make -f Makefile.ios5 package FINALPACKAGE=1 2>&1 | tail -80 || true
+          make -f Makefile.ios5 package FINALPACKAGE=1
       - name: Pack IPA
         run: |
           BUILT_APP=$(find .theos/_ -name "iOS6AIChat.app" -type d | head -1)
@@ -236,8 +236,8 @@ jobs:
       - name: Build chat v2 iOS5 variant (compile + test ipa)
         run: |
           make -f Makefile.ios5 clean || true
-          make -f Makefile.ios5 package FLAT_REFACTOR=1 2>&1 | tail -80 || true
-          make -f Makefile.ios5 package FLAT_REFACTOR=1
+          make -f Makefile.ios5 package FINALPACKAGE=1 FLAT_REFACTOR=1 2>&1 | tail -80 || true
+          make -f Makefile.ios5 package FINALPACKAGE=1 FLAT_REFACTOR=1
           BUILT_APP=$(find .theos/_ -name "iOS6AIChat.app" -type d | head -1)
           if [ -z "$BUILT_APP" ]; then echo "No v2 iOS5 .app found"; exit 1; fi
           rm -rf Payload iOS6AIChat-ios5-flatrefactor-unsigned.ipa

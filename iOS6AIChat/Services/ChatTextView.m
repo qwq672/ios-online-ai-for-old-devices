@@ -12,6 +12,9 @@
 static NSString * const kChatBackgroundAttrName = @"ChatBackgroundColor";
 static NSString * const kChatLinkAttrName       = @"ChatLink";
 static NSString * const kChatAttachmentAttrName = @"NSAttachment";
+// v261227-1: 固定 CTFrame path 高度（2^17 = 131072pt，float32 ulp≈0.0078pt，
+// 可容纳约七千行），使 CTFrame 缓存只随 (range, width) 变化而命中，不随高度抖动。
+static CGFloat const kChatCTFramePathHeight = 131072.0f;
 
 #pragma mark - Paragraph style conversion
 
@@ -689,12 +692,14 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
     CGContextSaveGState(ctx);
     CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
     // UIKit 坐标（y 向下）→ CoreText 坐标（y 向上）。
-    CGContextTranslateCTM(ctx, 0, bounds.size.height);
+    // 平移距离与 path 高度同为 kChatCTFramePathHeight 时，CT 原点偏移恰好抵消：
+    // 每行在视图内的屏幕坐标与按 bounds.size.height 建立 frame 完全一致。
+    CGContextTranslateCTM(ctx, 0, kChatCTFramePathHeight);
     CGContextScaleCTM(ctx, 1, -1);
 
     CTFrameRef frame = [self _retainFrameForRange:range
                                            width:bounds.size.width
-                                          height:bounds.size.height];
+                                          height:kChatCTFramePathHeight];
     if (frame) {
         if (_hasBackground) {
             ChatDrawBackgrounds(_ctAttr, frame, ctx, bounds);
@@ -721,11 +726,11 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
         range.length = _length - range.location;
     }
     // UIKit point (origin top-left) -> CoreText point (origin bottom-left).
-    CGPoint p = CGPointMake(point.x, bounds.size.height - point.y);
+    CGPoint p = CGPointMake(point.x, kChatCTFramePathHeight - point.y);
 
     CTFrameRef frame = [self _retainFrameForRange:range
                                            width:bounds.size.width
-                                          height:bounds.size.height];
+                                          height:kChatCTFramePathHeight];
     if (!frame) return nil;
 
     NSString *result = nil;
@@ -833,7 +838,8 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
     if (self) {
         self.backgroundColor = [UIColor clearColor];
         self.opaque = NO;
-        self.contentMode = UIViewContentModeRedraw;
+        // v261227-1: TopLeft + 尺寸变化显式重绘：纯 origin 移动不重画，尺寸变化命中 CTFrame 缓存。
+        self.contentMode = UIViewContentModeTopLeft;
         self.userInteractionEnabled = YES;
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
             initWithTarget:self action:@selector(_handleTap:)];
@@ -851,6 +857,24 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
     _ctText = nil;
     _delegate = nil;
     [super dealloc];
+}
+
+- (void)setFrame:(CGRect)frame
+{
+    CGSize oldSize = self.bounds.size;
+    [super setFrame:frame];
+    if (!CGSizeEqualToSize(oldSize, self.bounds.size)) {
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)setBounds:(CGRect)bounds
+{
+    CGSize oldSize = self.bounds.size;
+    [super setBounds:bounds];
+    if (!CGSizeEqualToSize(oldSize, bounds.size)) {
+        [self setNeedsDisplay];
+    }
 }
 
 - (void)setCtText:(ChatCTText *)ctText

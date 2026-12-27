@@ -2490,12 +2490,28 @@ didFailForConversationID:(NSString *)conversationID
     // v261225-1: iPod touch 4 单核 A4 上 10~50ms 刷新只会把主线程打满造成卡死。
     // 节流下限 150ms（≈6~7 次/秒视觉依然连贯），并按实测刷新耗时动态退让。
     NSTimeInterval throttleInterval = 0.25;
-    BOOL userSetInterval = [[NSUserDefaults standardUserDefaults] objectForKey:@"streamingInterval"] != nil;
+    // v261227-1: 流式期间每 150ms 都会走到这里，设置项不需要每次都查 NSUserDefaults；
+    // 2 秒缓存一次（设置页改动最多 2s 生效），保持原 nil 判定与 [150,1000] clamp 规则。
+    static NSTimeInterval sStreamIntCacheAt = 0;
+    static NSTimeInterval sStreamIntCacheVal = 0.25;
+    static BOOL sStreamIntHasUser = NO;
+    NSTimeInterval nowForSetting = [NSDate timeIntervalSinceReferenceDate];
+    if (sStreamIntCacheAt == 0 || nowForSetting - sStreamIntCacheAt >= 2.0) {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        sStreamIntHasUser = ([ud objectForKey:@"streamingInterval"] != nil);
+        if (sStreamIntHasUser) {
+            NSInteger ms = [ud integerForKey:@"streamingInterval"];
+            if (ms < 150) ms = 150;
+            if (ms > 1000) ms = 1000;
+            sStreamIntCacheVal = (NSTimeInterval)ms / 1000.0;
+        } else {
+            sStreamIntCacheVal = 0.25;
+        }
+        sStreamIntCacheAt = nowForSetting;
+    }
+    BOOL userSetInterval = sStreamIntHasUser;
     if (userSetInterval) {
-        NSInteger ms = [[NSUserDefaults standardUserDefaults] integerForKey:@"streamingInterval"];
-        if (ms < 150) ms = 150;
-        if (ms > 1000) ms = 1000;
-        throttleInterval = (NSTimeInterval)ms / 1000.0;
+        throttleInterval = sStreamIntCacheVal;
     }
     throttleInterval = MAX(throttleInterval, 0.15);
     // 成本退让：让单次刷新耗时约占周期 40% 以下（单核设备留足触摸/滚动/绘制时间片），

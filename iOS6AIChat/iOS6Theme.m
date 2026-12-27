@@ -550,9 +550,6 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
 + (UIColor *)colorWithHex:(NSString *)hex
 {
     if (!hex || hex.length == 0) return [UIColor blackColor];
-    NSString *s = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if ([s hasPrefix:@"#"]) s = [s substringFromIndex:1];
-    if (s.length != 6) return [UIColor blackColor];
 
     // Cached so callers can safely keep the CGColor (e.g. layer.borderColor):
     // previously each call returned a new autoreleased UIColor and its
@@ -565,9 +562,24 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
     dispatch_once(&onceToken, ^{
         cache = [[NSMutableDictionary alloc] init];
     });
+
+    // v261227-1: 先用原始 hex 查缓存命中即返回，避免每次绘制调用都为 "#RRGGBB"
+    // 常量分配 substringFromIndex:1 新字符串；miss 后再按原规则 trim/去 # 解析。
+    @synchronized(cache) {
+        UIColor *rawCached = [cache objectForKey:hex];
+        if (rawCached) return rawCached;
+    }
+
+    NSString *s = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([s hasPrefix:@"#"]) s = [s substringFromIndex:1];
+    if (s.length != 6) return [UIColor blackColor];
+
     @synchronized(cache) {
         UIColor *cached = [cache objectForKey:s];
-        if (cached) return cached;
+        if (cached) {
+            if (cache.count < 512) [cache setObject:cached forKey:hex];
+            return cached;
+        }
     }
 
     unsigned rgb = 0;
@@ -581,6 +593,7 @@ static NSString * const kTokAluBorderDark   = @"#12161B";
     if (color) {
         @synchronized(cache) {
             [cache setObject:color forKey:s];
+            if (cache.count < 512) [cache setObject:color forKey:hex];
         }
     }
     return color;

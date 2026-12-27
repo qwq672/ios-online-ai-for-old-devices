@@ -43,9 +43,30 @@
         self.backgroundColor = [UIColor clearColor];
         self.opaque = NO;
         self.userInteractionEnabled = NO;
-        self.contentMode = UIViewContentModeRedraw;
+        // v261227-1: 拟物高光/压暗渐层内容与外观完全不变；气泡流式撑高时底部压暗条
+        // 仅 origin.y 下移，TopLeft 模式直接复用 backing store 不再重画渐变，
+        // 尺寸变化由 setFrame:/setBounds: 显式触发重绘。
+        self.contentMode = UIViewContentModeTopLeft;
     }
     return self;
+}
+
+- (void)setFrame:(CGRect)frame
+{
+    CGSize oldSize = self.bounds.size;
+    [super setFrame:frame];
+    if (!CGSizeEqualToSize(oldSize, self.bounds.size)) {
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)setBounds:(CGRect)bounds
+{
+    CGSize oldSize = self.bounds.size;
+    [super setBounds:bounds];
+    if (!CGSizeEqualToSize(oldSize, bounds.size)) {
+        [self setNeedsDisplay];
+    }
 }
 
 - (void)setBottom:(BOOL)bottom
@@ -149,6 +170,7 @@
     UIView *_panelTopLine;
     ChatPanelSheenView *_panelGloss;
     ChatPanelSheenView *_panelBottomShade;
+    CGFloat _lastShadowW, _lastShadowH, _lastShadowR;
     BOOL _layerPanelMode;
 }
 @property (nonatomic, retain) UIColor *fillColor;
@@ -265,9 +287,17 @@
             _panelBottomShade.cornerRadius = r;
         }
         if (self.layer.shadowOpacity > 0.0f && w > 1.0f && h > 1.0f) {
-            UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:self.bounds
-                                                              cornerRadius:r];
-            self.layer.shadowPath = bp.CGPath;
+            // v261227-1: 尺寸/圆角未变时复用已有 shadowPath，避免流式每次 layout 都
+            // 分配 UIBezierPath + CGPath 并触发 layer 阴影重栅格化；形状参数完全不变。
+            if (fabsf(w - _lastShadowW) > 0.01f || fabsf(h - _lastShadowH) > 0.01f ||
+                fabsf(r - _lastShadowR) > 0.01f || self.layer.shadowPath == NULL) {
+                UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:self.bounds
+                                                                  cornerRadius:r];
+                self.layer.shadowPath = bp.CGPath;
+                _lastShadowW = w;
+                _lastShadowH = h;
+                _lastShadowR = r;
+            }
         }
     }
 }
@@ -326,6 +356,9 @@
             _panelBottomShade.hidden = NO;
             _panelGloss.cornerRadius = r;
             _panelBottomShade.cornerRadius = r;
+            // TopLeft contentMode 下主题/深浅色切换仍主动刷新拟物渐层颜色
+            [_panelGloss setNeedsDisplay];
+            [_panelBottomShade setNeedsDisplay];
         }
         [self setNeedsLayout];
     } else {

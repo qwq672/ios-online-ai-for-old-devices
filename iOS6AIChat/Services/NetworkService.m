@@ -601,6 +601,11 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
 // didFinish 一定发送最终全文，保证最终一致性。
 @property (nonatomic, assign) NSTimeInterval lastChunkEmitTs;
 @property (nonatomic, assign) NSTimeInterval lastThinkEmitTs;
+// v261227-1: [DONE] / message_stop 到达即完成（不再苦等服务端关 keep-alive 连接），
+// 并用三个标志保证完成/失败回调严格只投递一次。
+@property (nonatomic, assign) BOOL finishCallbackDelivered;
+@property (nonatomic, assign) BOOL completingStreamNow;
+@property (nonatomic, assign) BOOL streamSawTerminalMarker;
 // v261025-13: segmented thinking — when YES, _launchStreamWithMessages
 // preserves _accumulated (pre-tool-call text + markers) instead of
 // clearing it. Set by _runPendingToolCalls before the re-launch.
@@ -640,6 +645,9 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
             contextRecentUserImages=_contextRecentUserImages,
             streamStartTs=_streamStartTs, httpFallbackTried=_httpFallbackTried,
             lastChunkEmitTs=_lastChunkEmitTs, lastThinkEmitTs=_lastThinkEmitTs,
+            finishCallbackDelivered=_finishCallbackDelivered,
+            completingStreamNow=_completingStreamNow,
+            streamSawTerminalMarker=_streamSawTerminalMarker,
             toolCallRelaunch=_toolCallRelaunch,
             autonomousWebSearch=_autonomousWebSearch,
             autonomousURLRead=_autonomousURLRead,
@@ -906,6 +914,9 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     // v261126-3: 新请求重置流式回调节流时间戳。
     self.lastChunkEmitTs = 0;
     self.lastThinkEmitTs = 0;
+    self.finishCallbackDelivered = NO;
+    self.completingStreamNow = NO;
+    self.streamSawTerminalMarker = NO;
     [[Logger sharedLogger] info:[NSString stringWithFormat:
         @"NET → POST %@ | provider=%@ model=%@ stream=%d format=%@ msgs=%lu bytes=%lu",
         url.absoluteString ?: @"?",
@@ -1581,6 +1592,9 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     [_toolCallAccumulators removeAllObjects];
     self.toolCallPending = NO;
     self.toolCallRelaunch = NO;
+    self.streamSawTerminalMarker = NO;
+    self.completingStreamNow = NO;
+    self.finishCallbackDelivered = YES;
 
     NSError *err = error ?: [NSError errorWithDomain:@"iOS6AIChat" code:-1
                                         userInfo:@{NSLocalizedDescriptionKey: @"请求失败"}];
@@ -1612,6 +1626,9 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     [_thinkingAccumulated setString:@""];
     [_toolCallAccumulators removeAllObjects];
     self.toolCallPending = NO;
+    self.streamSawTerminalMarker = NO;
+    self.completingStreamNow = NO;
+    self.finishCallbackDelivered = YES;
 }
 
 // v261025-3: Stop the in-flight stream but PRESERVE the accumulated text.
@@ -1659,6 +1676,9 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     // 正解：无在途 transport 时也要同步投递 didFinish（带上已累积的部分文本），
     // 让 VC 解锁；代次已递增，工具回调自然作废。
     if (!_connection && !_dataTask && !_cfReadStream && !_mbedtlsClient) {
+        self.streamSawTerminalMarker = NO;
+        self.completingStreamNow = NO;
+        self.finishCallbackDelivered = YES;
         [[Logger sharedLogger] info:@"NET ⊘ stop during tool window — delivering partial to unlock composer"];
         if ([_delegate respondsToSelector:@selector(networkService:didFinishForConversationID:fullText:)]) {
             [_delegate networkService:self
@@ -1682,6 +1702,9 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     // the didFinish delegate callback. Clear it AFTER delivery.
     [_accumulated setString:@""];
     [_thinkingAccumulated setString:@""];
+    self.streamSawTerminalMarker = NO;
+    self.completingStreamNow = NO;
+    self.finishCallbackDelivered = YES;
 
     [[Logger sharedLogger] info:[NSString stringWithFormat:
         @"NET ⊘ user stopped — delivering %lu chars of partial text",
@@ -1725,7 +1748,7 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
 {
     // v261024-19: NO @try — nil-guards.
     if (!data) return;
-    if (!_rawBuffer) return;
+    if (self.finishCallbackDelivered || !_rawBuffer) return;
     [_rawBuffer appendData:data];
     [self _parseBufferedChunks];
 }
@@ -1739,6 +1762,15 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         [[Logger sharedLogger] info:@"NET ⊘ didFinish 丢弃（流代次已变）"];
         return;
     }
+    if (self.finishCallbackDelivered || self.completingStreamNow) return;
+    self.completingStreamNow = YES;
+    [self _runStreamCompletionBody];
+}
+
+// 私有收尾主体：调用方须已置 completingStreamNow=YES 并校验代次。
+// 供连接 EOF（connectionDidFinishLoading）与 [DONE]/message_stop 即时完成共用。
+- (void)_runStreamCompletionBody
+{
     NSTimeInterval dur = [NSDate timeIntervalSinceReferenceDate] - self.streamStartTs;
     // Non-2xx HTTP status → surface the REAL error instead of an empty
     // reply. Extract the upstream error message from the JSON body when
@@ -1759,6 +1791,7 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         NSError *err = [NSError errorWithDomain:@"iOS6AIChat"
                                            code:(NSInteger)self.httpStatus
                                        userInfo:@{NSLocalizedDescriptionKey: msg}];
+        self.completingStreamNow = NO;
         [self _abortStreamWithError:err];
         return;
     }
@@ -1766,7 +1799,14 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     // v261223-1: _parseBufferedChunksForce:YES consumes/clears _rawBuffer.
     // Keep an immutable copy first so non-stream JSON fallback still has body.
     NSData *rawCopy = [[_rawBuffer copy] autorelease];
+    self.streamSawTerminalMarker = NO;
     [self _parseBufferedChunksForce:YES];
+    self.streamSawTerminalMarker = NO;
+    if (_connectionGeneration != _streamGeneration || self.finishCallbackDelivered) {
+        // force 解析内若遇 SSE error 事件，_abortStreamWithError 已递增代次并投递失败
+        self.completingStreamNow = NO;
+        return;
+    }
 
     // v261025-8 BUG FIX: 流式输出关闭 (stream:false) 或响应被代理去掉 SSE 框架时，
     // 整个响应是一个纯 JSON body —— SSE 解析器只认 "data:" 行，什么都不 accumulate，
@@ -1788,6 +1828,8 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         [[Logger sharedLogger] info:[NSString stringWithFormat:
             @"NET ⟳ tool-call turn %ld/%ld (%lu calls) — executing",
             (long)_toolCallTurn, (long)maxToolTurnsEff, (unsigned long)[_toolCallAccumulators count]]];
+        self.finishCallbackDelivered = YES;
+        self.completingStreamNow = NO;
         [self _runPendingToolCalls];
         return;
     } else if ([_toolCallAccumulators count] > 0) {
@@ -1804,7 +1846,7 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     // something the parser didn't understand (this is the "空回复"
     // diagnostic the user asked for).
     if (_accumulated.length == 0) {
-        NSString *bodyHead = [[[NSString alloc] initWithData:_rawBuffer
+        NSString *bodyHead = [[[NSString alloc] initWithData:rawCopy
                                                     encoding:NSUTF8StringEncoding] autorelease];
         if (bodyHead.length > 200) bodyHead = [bodyHead substringToIndex:200];
         [[Logger sharedLogger] error:[NSString stringWithFormat:
@@ -1820,11 +1862,48 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
     }
 
     // Normal completion.
+    self.finishCallbackDelivered = YES;
+    self.completingStreamNow = NO;
     if ([_delegate respondsToSelector:@selector(networkService:didFinishForConversationID:fullText:)]) {
         [_delegate networkService:self
              didFinishForConversationID:_conversationID
                              fullText:_accumulated];
     }
+}
+
+// 主动终止所有传输但保留已接收的 _rawBuffer / _accumulated / _conversationID，
+// 供 [DONE] / message_stop 到达后立即收尾使用（取消后台 socket 读挂起与 idle 超时）。
+- (void)_closeTransportsWithoutClearingBuffers
+{
+    if (_mbedtlsClient) {
+        _mbedtlsClient.delegate = nil;
+        [_mbedtlsClient cancel];
+        self.mbedtlsClient = nil;
+    }
+    [_connection cancel];
+    self.connection = nil;
+    if (_dataTask) { [_dataTask cancel]; self.dataTask = nil; }
+    if (_urlSession) { [_urlSession invalidateAndCancel]; self.urlSession = nil; }
+    [self _cleanupCFStream];
+}
+
+- (void)_finishStreamOnTerminalMarker
+{
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self _finishStreamOnTerminalMarker];
+        });
+        return;
+    }
+    self.streamSawTerminalMarker = NO;
+    if (self.finishCallbackDelivered || self.completingStreamNow) return;
+    if (!_conversationID || _connectionGeneration != _streamGeneration) return;
+    if (self.httpStatus != 0 && (self.httpStatus < 200 || self.httpStatus >= 300)) return;
+
+    [[Logger sharedLogger] info:@"NET ✓ terminal marker received — closing transport & finishing now"];
+    self.completingStreamNow = YES;
+    [self _closeTransportsWithoutClearingBuffers];
+    [self _runStreamCompletionBody];
 }
 
 - (void)connection:(NSURLConnection *)connection didFailWithError:(NSError *)error
@@ -1835,6 +1914,7 @@ static CFHTTPMessageSetHeaderFieldFunc _getCFHTTPMessageSetHeaderField(void) {
         [[Logger sharedLogger] info:@"NET ⊘ didFail 丢弃（流代次已变）"];
         return;
     }
+    if (self.finishCallbackDelivered || self.completingStreamNow) return;
     // v261103-2: removed the transit TLS fallback (https → http retry).
     // Chat no longer goes through a transit proxy, so there's no transit
     // URL to downgrade. Direct connections stay https — if iOS 6 TLS
@@ -2167,7 +2247,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         return;
     }
     // v261103-31: 检查 client 身份 — 防止旧请求残留回调污染新请求
-    if (client != self.mbedtlsClient || _connectionGeneration != _streamGeneration) return;
+    if (client != self.mbedtlsClient || _connectionGeneration != _streamGeneration || self.finishCallbackDelivered) return;
     if (!data || !_rawBuffer) return;
     [_rawBuffer appendData:data];
     [self _parseBufferedChunks];
@@ -2175,7 +2255,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 
 - (void)httpClientDidFinish:(MbedTLSHTTPClient *)client
 {
-    if (client != self.mbedtlsClient || !_conversationID || _connectionGeneration != _streamGeneration) return;
+    if (client != self.mbedtlsClient || !_conversationID || _connectionGeneration != _streamGeneration || self.finishCallbackDelivered) return;
     NSTimeInterval dur = [NSDate timeIntervalSinceReferenceDate] - self.streamStartTs;
     [[Logger sharedLogger] info:[NSString stringWithFormat:
         @"NET ✓ (mbedTLS) done in %.1fs", dur]];
@@ -2188,7 +2268,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 
 - (void)httpClient:(MbedTLSHTTPClient *)client didFailWithError:(NSError *)error
 {
-    if (client != self.mbedtlsClient || !_conversationID || _connectionGeneration != _streamGeneration) return;
+    if (client != self.mbedtlsClient || !_conversationID || _connectionGeneration != _streamGeneration || self.finishCallbackDelivered) return;
     NSTimeInterval dur = [NSDate timeIntervalSinceReferenceDate] - self.streamStartTs;
     [[Logger sharedLogger] error:[NSString stringWithFormat:
         @"NET ✗ (mbedTLS) failed after %.1fs — %@",
@@ -3359,6 +3439,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 
 - (void)_parseBufferedChunksForce:(BOOL)force
 {
+    if (self.finishCallbackDelivered && !force) return;
     if ([_rawBuffer length] == 0) return;
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -3403,6 +3484,15 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                     // Aborted mid-parse (e.g. SSE error event): state already cleaned.
                     return;
                 }
+                if (self.streamSawTerminalMarker) {
+                    // [DONE] / message_stop 所在事件已消费：先裁掉已解析字节（bytes/len 此后不再使用），
+                    // 再立即关闭传输并完成，不继续扫描剩余字节，也不等服务端关 keep-alive 连接。
+                    if (eventStart > 0) {
+                        [_rawBuffer replaceBytesInRange:NSMakeRange(0, eventStart) withBytes:NULL length:0];
+                    }
+                    [self _finishStreamOnTerminalMarker];
+                    return;
+                }
             } else {
                 lineStart = i + eolLen;
             }
@@ -3439,6 +3529,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
 
 - (void)_processEventBlock:(NSString *)eventBlock
 {
+    if (self.finishCallbackDelivered || self.streamSawTerminalMarker) return;
     if (!eventBlock || [eventBlock length] == 0) return;
     if ([eventBlock rangeOfString:@"\r"].location != NSNotFound) {
         eventBlock = [eventBlock stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
@@ -3447,7 +3538,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     NSUInteger genAtBlockStart = _streamGeneration;
     NSArray *lines = [eventBlock componentsSeparatedByString:@"\n"];
     for (NSString *rawLine in lines) {
-        if (_streamGeneration != genAtBlockStart) return;
+        if (_streamGeneration != genAtBlockStart || self.streamSawTerminalMarker) return;
         NSString *line = [rawLine stringByTrimmingCharactersInSet:
                           [NSCharacterSet whitespaceCharacterSet]];
         if (![line hasPrefix:@"data:"]) continue;
@@ -3456,6 +3547,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         payload = [payload stringByTrimmingCharactersInSet:
                    [NSCharacterSet whitespaceCharacterSet]];
         if ([payload isEqualToString:@"[DONE]"]) {
+            self.streamSawTerminalMarker = YES;
             return;
         }
         if (payload.length == 0) continue;
@@ -3523,10 +3615,10 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         if (_requestThinkingAllowed &&
             [reasoning isKindOfClass:[NSString class]] && reasoning.length > 0) {
             [_thinkingAccumulated appendString:reasoning];
-            // v261126-3 / b82: 节流 thinking 全文拷贝+回调（50ms，配合下游匀速出字）。完整思考
+            // v261126-3 / b82: 节流 thinking 全文拷贝+回调（120ms，配合下游 ≥150ms 刷新节流）。完整思考
             // 由 didFinish 从 accumulatedThinking 读取并附上，最终一致。
             NSTimeInterval thinkNow = [NSDate timeIntervalSinceReferenceDate];
-            if (thinkNow - self.lastThinkEmitTs >= 0.05) {
+            if (thinkNow - self.lastThinkEmitTs >= 0.12) {
                 self.lastThinkEmitTs = thinkNow;
                 if ([_delegate respondsToSelector:@selector(networkService:didReceiveThinkingForConversationID:thinkingText:)]) {
                     NSString *thinkCopy = [NSString stringWithString:_thinkingAccumulated];
@@ -3591,12 +3683,12 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             }
         }
 
-        // Push incremental content update to delegate (v261126-3 / b82: 节流 50ms)。
+        // Push incremental content update to delegate (v261126-3 / b82: 节流 120ms，对齐下游刷新节流)。
         // 每个 SSE event 都全量拷贝 _accumulated 是 O(n²) 主线程开销；下游
-        // 已有 300ms 刷新节流，中间的全文拷贝大部分被浪费。didFinish 会
+        // 已有 ≥150ms 刷新节流，更密的中间全文拷贝大部分被浪费。didFinish 会
         // 用 _accumulated 发送最终全文，故节流不影响最终内容。
         NSTimeInterval chunkNow = [NSDate timeIntervalSinceReferenceDate];
-        if (chunkNow - self.lastChunkEmitTs >= 0.05) {
+        if (chunkNow - self.lastChunkEmitTs >= 0.12) {
             self.lastChunkEmitTs = chunkNow;
             if ([_delegate respondsToSelector:@selector(networkService:didReceiveChunkForConversationID:fullText:)]) {
                 NSString *copy = [NSString stringWithString:_accumulated];
@@ -3718,7 +3810,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                 [_accumulated appendString:text];
                 // v261126-3: 节流（同 OpenAI 路径）——避免每 delta 全文 O(n) 拷贝。
                 NSTimeInterval chunkNow = [NSDate timeIntervalSinceReferenceDate];
-                if (chunkNow - self.lastChunkEmitTs >= 0.05) {
+                if (chunkNow - self.lastChunkEmitTs >= 0.12) {
                     self.lastChunkEmitTs = chunkNow;
                     if ([_delegate respondsToSelector:@selector(networkService:didReceiveChunkForConversationID:fullText:)]) {
                         NSString *copy = [NSString stringWithString:_accumulated];
@@ -3736,7 +3828,7 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
                 [_thinkingAccumulated appendString:think];
                 // v261126-3: 节流 thinking 全文拷贝（finish 保证最终一致）。
                 NSTimeInterval thinkNow = [NSDate timeIntervalSinceReferenceDate];
-                if (thinkNow - self.lastThinkEmitTs >= 0.05) {
+                if (thinkNow - self.lastThinkEmitTs >= 0.12) {
                     self.lastThinkEmitTs = thinkNow;
                     if ([_delegate respondsToSelector:@selector(networkService:didReceiveThinkingForConversationID:thinkingText:)]) {
                         NSString *thinkCopy = [NSString stringWithString:_thinkingAccumulated];
@@ -3764,8 +3856,9 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     }
 
     if ([evtType isEqualToString:@"message_stop"]) {
-        // Like [DONE] — connectionDidFinishLoading fires the normal
-        // completion path right after the stream ends.
+        // Like [DONE] — 置终端标记，由 _parseBufferedChunksForce 主循环立即走完成路径，
+        // 不再继续解析后续事件，也不等服务端关闭 keep-alive 连接。
+        self.streamSawTerminalMarker = YES;
         return;
     }
 

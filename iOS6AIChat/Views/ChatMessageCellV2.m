@@ -225,27 +225,26 @@ static NSDateFormatter *gTimeFormatter = nil;
         : [iOS6Theme codeTerminalBgColor];
     self.frame = CGRectMake(self.frame.origin.x, self.frame.origin.y,
                             viewportSize.width, viewportSize.height);
-    BOOL contentChanged = (_contentView.ctText != ct);
+    // v261227-1: 流式代码块每轮 chunk 会重建 ChatBlock/ctText，原实现据此把 contentOffset
+    // 归零导致用户横滑看代码时不断被拽回最左。改为始终保留并 clamp 偏移；
+    // 真正清空（复用/切消息）由 clearContent 归零，切消息 key 变化由 _setCurrentMessageKey: 归零。
     _contentView.frame = textFrame;
     _contentView.ctText = ct;
     _contentView.delegate = delegate;
     self.contentSize = contentSize;
-    if (contentChanged) {
-        self.contentOffset = CGPointZero;
-    } else {
-        CGPoint co = self.contentOffset;
-        CGFloat maxX = MAX(0.0f, contentSize.width - self.bounds.size.width);
-        CGFloat maxY = MAX(0.0f, contentSize.height - self.bounds.size.height);
-        if (co.x < 0) co.x = 0; else if (co.x > maxX) co.x = maxX;
-        if (co.y < 0) co.y = 0; else if (co.y > maxY) co.y = maxY;
-        if (!CGPointEqualToPoint(co, self.contentOffset)) self.contentOffset = co;
-    }
+    CGPoint co = self.contentOffset;
+    CGFloat maxX = MAX(0.0f, contentSize.width - self.bounds.size.width);
+    CGFloat maxY = MAX(0.0f, contentSize.height - self.bounds.size.height);
+    if (co.x < 0) co.x = 0; else if (co.x > maxX) co.x = maxX;
+    if (co.y < 0) co.y = 0; else if (co.y > maxY) co.y = maxY;
+    if (!CGPointEqualToPoint(co, self.contentOffset)) self.contentOffset = co;
 }
 
 - (void)clearContent
 {
     _contentView.ctText = nil;
     _contentView.delegate = nil;
+    self.contentOffset = CGPointZero;
     self.hidden = YES;
 }
 
@@ -706,8 +705,14 @@ static NSDateFormatter *gTimeFormatter = nil;
 - (void)_setCurrentMessageKey:(NSString *)key
 {
     if (_currentMessageKey != key) {
+        BOOL hadOldKey = (_currentMessageKey != nil);
         [_currentMessageKey release];
         _currentMessageKey = [key copy];
+        if (hadOldKey) {
+            for (ChatScrollCardView *sv in _scrollPool) {
+                sv.contentOffset = CGPointZero;
+            }
+        }
     }
 }
 
@@ -958,7 +963,8 @@ static NSDateFormatter *gTimeFormatter = nil;
         [(ChatThinkingCardView *)[_thinkingPool objectAtIndex:i] clearContent];
     }
     for (NSUInteger i = scrollIdx; i < [_scrollPool count]; i++) {
-        [(ChatScrollCardView *)[_scrollPool objectAtIndex:i] clearContent];
+        // 仅隐藏闲置池槽、保留其 ctText 与 contentOffset：避免池槽暂时闲置后再显示时丢横向滚动位置
+        [(ChatScrollCardView *)[_scrollPool objectAtIndex:i] setHidden:YES];
     }
 
     // 收缩闲置池：保留少量余量，超出硬顶/冗余部分移出 superview 并释放，

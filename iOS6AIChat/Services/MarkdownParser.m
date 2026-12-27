@@ -38,6 +38,7 @@
 //
 
 #import "MarkdownParser.h"
+#import <CoreFoundation/CFString.h>
 #import "iOS6Theme.h"
 #import "NSDataBase64.h"   // v261103-42: markdown 图片 base64 解码
 #import "ChatImageSupport.h"
@@ -59,6 +60,60 @@ static void MDImageCacheInit(void) {
     });
 }
 
+// v261227-1: 属性字典小缓存。正文行内样式组合有限，原实现每次 AppendAttrString
+// 都新建 NSMutableDictionary（每行/每样式片段一次堆分配 + 哈希插入）。
+// 32 槽 round-robin 缓存持有 dict（dict 同时强引用 font/fg/bg，故指针键永不悬垂），
+// 命中返回 retain 后的不可变 NSDictionary，调用方负责 release（返回 +1）。
+typedef struct {
+    void *font;
+    void *fg;
+    void *bg;
+    NSInteger ul;
+    NSDictionary *dict;
+} MDAttrDictSlot;
+
+static MDAttrDictSlot gMDAttrSlots[32];
+static NSUInteger gMDAttrSlotNext = 0;
+static NSObject *gMDAttrLock = nil;
+
+static NSDictionary *MDCachedAttrDict(UIFont *font, UIColor *fg, UIColor *bg, NSInteger underline)
+{
+    static dispatch_once_t onceToken = 0;
+    dispatch_once(&onceToken, ^{
+        gMDAttrLock = [[NSObject alloc] init];
+    });
+    @synchronized(gMDAttrLock) {
+        for (NSUInteger i = 0; i < 32; i++) {
+            if (gMDAttrSlots[i].dict &&
+                gMDAttrSlots[i].font == (void *)font &&
+                gMDAttrSlots[i].fg == (void *)fg &&
+                gMDAttrSlots[i].bg == (void *)bg &&
+                gMDAttrSlots[i].ul == underline) {
+                return [gMDAttrSlots[i].dict retain];
+            }
+        }
+        NSMutableDictionary *m = [NSMutableDictionary dictionaryWithCapacity:4];
+        if (font) [m setObject:font forKey:NSFontAttributeName];
+        if (fg) [m setObject:fg forKey:NSForegroundColorAttributeName];
+        if (bg) [m setObject:bg forKey:NSBackgroundColorAttributeName];
+        if (underline > 0) {
+            [m setObject:[NSNumber numberWithInteger:underline] forKey:NSUnderlineStyleAttributeName];
+        }
+        NSDictionary *dict = [m copy];  // +1，所有权交给缓存槽
+        MDAttrDictSlot *slot = &gMDAttrSlots[gMDAttrSlotNext % 32];
+        gMDAttrSlotNext++;
+        NSDictionary *oldDict = slot->dict;
+        slot->dict = nil;
+        slot->font = (void *)font;
+        slot->fg = (void *)fg;
+        slot->bg = (void *)bg;
+        slot->ul = underline;
+        [oldDict release];
+        slot->dict = dict;
+        return [dict retain];  // 调用方 +1
+    }
+}
+
 // Helper macro: append a string with given attributes.
 static void AppendAttrString(NSMutableAttributedString *out,
                               NSString *text,
@@ -69,30 +124,83 @@ static void AppendAttrString(NSMutableAttributedString *out,
                               NSInteger strikethrough)
 {
     if (!text || text.length == 0) return;
-    NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
-    if (font) [attrs setObject:font forKey:NSFontAttributeName];
-    if (fg) [attrs setObject:fg forKey:NSForegroundColorAttributeName];
-    if (bg) [attrs setObject:bg forKey:NSBackgroundColorAttributeName];
-    if (underline > 0) [attrs setObject:@(underline) forKey:NSUnderlineStyleAttributeName];
     if (strikethrough > 0) {
         // NSStrikethroughStyleAttributeName is iOS 7+ — NOT declared in the
         // iOS 6 SDK headers. Instead, we prepend U+0336 (combining long
         // stroke overlay) before each character. This produces a visible
         // strikethrough that works on iOS 6 as well as iOS 7+.
-        NSMutableString *st = [NSMutableString string];
-        for (NSUInteger k = 0; k < text.length; k++) {
-            unichar ch = [text characterAtIndex:k];
-            // Skip combining chars / whitespace (don't strike through them).
-            if (ch == ' ' || ch == '\t' || ch == '\n') {
-                [st appendFormat:@"%C", ch];
-            } else {
-                [st appendFormat:@"%@%C", [NSString stringWithCharacters:(const unichar[]){0x0336} length:1], ch];
+        // v261227-1: 原实现每字符两次 appendFormat + 两次临时 NSString 创建，
+        // 长删除线行呈 O(n) 次 ObjC 消息/格式化开销；改为一次 C 缓冲填充，UTF-16 序列完全一致。
+        NSUInteger n = [text length];
+        const unichar *cp = CFStringGetCharactersPtr((CFStringRef)text);
+        unichar *srcBuf = NULL;
+        unichar *outBuf = NULL;
+        if (n > 0 && n < 16 * 1024 * 1024) {
+            if (!cp) {
+                srcBuf = (unichar *)malloc(n * sizeof(unichar));
+                if (srcBuf) {
+                    [text getCharacters:srcBuf range:NSMakeRange(0, n)];
+                    cp = srcBuf;
+                }
             }
+            outBuf = (unichar *)malloc(n * 2 * sizeof(unichar));
         }
-        text = st;
+        if (cp && outBuf) {
+            NSUInteger w = 0;
+            for (NSUInteger k = 0; k < n; k++) {
+                unichar ch = cp[k];
+                // Skip combining chars / whitespace (don't strike through them).
+                if (ch == ' ' || ch == '\t' || ch == '\n') {
+                    outBuf[w++] = ch;
+                } else {
+                    outBuf[w++] = 0x0336;
+                    outBuf[w++] = ch;
+                }
+            }
+            text = [NSString stringWithCharacters:outBuf length:w];
+            free(outBuf);
+            if (srcBuf) free(srcBuf);
+        } else {
+            if (outBuf) free(outBuf);
+            if (srcBuf) free(srcBuf);
+            NSMutableString *st = [NSMutableString string];
+            for (NSUInteger k = 0; k < n; k++) {
+                unichar ch = [text characterAtIndex:k];
+                if (ch == ' ' || ch == '\t' || ch == '\n') {
+                    [st appendFormat:@"%C", ch];
+                } else {
+                    [st appendFormat:@"%@%C", [NSString stringWithCharacters:(const unichar[]){0x0336} length:1], ch];
+                }
+            }
+            text = st;
+        }
     }
+    NSDictionary *attrs = MDCachedAttrDict(font, fg, bg, underline);
     [out appendAttributedString:[[[NSAttributedString alloc]
                                     initWithString:text attributes:attrs] autorelease]];
+    [attrs release];
+}
+
+// v261227-1: 行内解析快速通道判定 —— 覆盖 _appendInlineMarkup: 内全部分支触发字符。
+// 不含任一字符（也无反斜杠）时，_MDMathToUnicode(line, NO) 原样返回、逐字符循环
+// 只做纯文本拼接，直接一次性 AppendAttrString 输出完全相同的结果。
+static BOOL MDLineHasInlineMarkupChars(NSString *line)
+{
+    if (!line) return NO;
+    NSUInteger n = [line length];
+    if (n == 0) return NO;
+    const unichar *cp = CFStringGetCharactersPtr((CFStringRef)line);
+    for (NSUInteger i = 0; i < n; i++) {
+        unichar c = cp ? cp[i] : [line characterAtIndex:i];
+        switch (c) {
+            case '\\': case '*': case '=': case '_': case '~':
+            case '$': case '`': case '<': case '!': case '[':
+                return YES;
+            default:
+                break;
+        }
+    }
+    return NO;
 }
 
 // v261207-FIX (反馈 #[AICHAT] 2026.12.07 22:55): iOS 6 把零宽/格式类字符
@@ -1446,6 +1554,10 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
         AppendAttrString(out, @"\n", baseFont, baseText, nil, 0, 0);
         return;
     }
+    if (!MDLineHasInlineMarkupChars(line)) {
+        AppendAttrString(out, line, baseFont, baseText, nil, 0, 0);
+        return;
+    }
 
     // v261207-FIX: 普通正文里散落的裸 LaTeX 命令（如「单位向量 (\tfrac13,
     // \tfrac23)」「乘以 \tfrac3√5」）此前直接显示成未渲染字符。只替换已知
@@ -1658,7 +1770,7 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
         }
 
         // === Underline <u>text</u> =======================================
-        if (i + 3 <= len && [[line substringWithRange:NSMakeRange(i, 3)] isEqualToString:@"<u>"]) {
+        if (c == '<' && i + 3 <= len && [[line substringWithRange:NSMakeRange(i, 3)] isEqualToString:@"<u>"]) {
             NSRange search = NSMakeRange(i + 3, MIN(len - (i + 3), (NSUInteger)8192));
             NSRange close = [line rangeOfString:@"</u>" options:0 range:search];
             if (close.location != NSNotFound) {

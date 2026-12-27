@@ -6,9 +6,11 @@
 //
 
 #import "ChatDocument.h"
+#import <CoreFoundation/CFString.h>
 #import "ChatTextView.h"
 #import "MarkdownParser.h"
 #import "iOS6Theme.h"
+#include <string.h>
 
 static NSString * const kChatScrollCardAttributeName = @"ScrollCard";
 static NSString * const kChatThinkStartTag = @"\x00THINK\x00";
@@ -103,27 +105,44 @@ static NSRange ChatTrimBlockRange(NSAttributedString *attr, NSRange r)
     return NSMakeRange(start, end - start);
 }
 
-static ChatBlock *ChatFindReusableBlock(NSArray *prevBlocks, NSUInteger *cursor,
-                                        ChatBlockType type, NSAttributedString *slice)
+// v261227-1: 直接在原 attr 的 [r] 区间与 prevSlice（上次复用块独立拷贝）间做
+// 字符串 + 属性 run 等值比较，语义与 isEqualToAttributedString: 一致，
+// 但省去流式每次全量解析为每个文本块创建 attributedSubstringFromRange: 的开销。
+// 未命中复用时才创建 slice，且 b.sourceSlice 仍为独立不可变拷贝。
+static BOOL ChatSliceEqualsRange(NSAttributedString *prevSlice, NSAttributedString *attr, NSRange r)
 {
-    if (!prevBlocks || !cursor) return nil;
-    NSUInteger count = prevBlocks.count;
-    if (*cursor >= count) return nil;
-    NSUInteger limit = MIN(count, *cursor + 96);
-    for (NSUInteger i = *cursor; i < limit; i++) {
-        ChatBlock *cand = [prevBlocks objectAtIndex:i];
-        if (![cand isKindOfClass:[ChatBlock class]] || cand.type != type) continue;
-        if (slice) {
-            if (cand.sourceSlice && [cand.sourceSlice isEqualToAttributedString:slice]) {
-                *cursor = i + 1;
-                return cand;
-            }
-        } else {
-            // scroll card：无 sourceSlice 时由调用方自行比对 cardRows/cardType
-            return nil;
-        }
+    if (!prevSlice || !attr || r.length == 0 || [prevSlice length] != r.length) return NO;
+    NSString *s1 = [prevSlice string];
+    NSString *s2 = [attr string];
+    const unichar *p1 = CFStringGetCharactersPtr((CFStringRef)s1);
+    const unichar *p2 = CFStringGetCharactersPtr((CFStringRef)s2);
+    if (p1 && p2) {
+        if (memcmp(p1, p2 + r.location, r.length * sizeof(unichar)) != 0) return NO;
+    } else {
+        if (![s1 isEqualToString:[s2 substringWithRange:r]]) return NO;
     }
-    return nil;
+
+    NSUInteger len = r.length;
+    NSUInteger pos = 0;
+    while (pos < len) {
+        NSRange eff1 = NSMakeRange(0, 0), eff2 = NSMakeRange(0, 0);
+        NSDictionary *a1 = [prevSlice attributesAtIndex:pos
+                                     longestEffectiveRange:&eff1
+                                                   inRange:NSMakeRange(pos, len - pos)];
+        NSDictionary *a2 = [attr attributesAtIndex:r.location + pos
+                              longestEffectiveRange:&eff2
+                                            inRange:NSMakeRange(r.location + pos, len - pos)];
+        NSUInteger e1 = NSMaxRange(eff1);
+        if (e1 > len) e1 = len;
+        NSUInteger end2 = NSMaxRange(eff2);
+        NSUInteger rEnd = r.location + r.length;
+        if (end2 > rEnd) end2 = rEnd;
+        NSUInteger relE2 = end2 - r.location;
+        if (relE2 != e1 || e1 <= pos) return NO;
+        if (a1 != a2 && ![a1 isEqualToDictionary:a2]) return NO;
+        pos = e1;
+    }
+    return YES;
 }
 
 static void ChatAddTextBlock(NSMutableArray *blocks, NSAttributedString *attr, NSRange range,
@@ -131,14 +150,25 @@ static void ChatAddTextBlock(NSMutableArray *blocks, NSAttributedString *attr, N
 {
     NSRange r = ChatTrimBlockRange(attr, range);
     if (r.length == 0) return;
+
+    if (prevBlocks && prevCursor) {
+        NSUInteger count = [prevBlocks count];
+        if (*prevCursor < count) {
+            NSUInteger limit = MIN(count, *prevCursor + 96);
+            for (NSUInteger i = *prevCursor; i < limit; i++) {
+                ChatBlock *cand = [prevBlocks objectAtIndex:i];
+                if (![cand isKindOfClass:[ChatBlock class]] || cand.type != ChatBlockTypeText) continue;
+                if (ChatSliceEqualsRange(cand.sourceSlice, attr, r)) {
+                    *prevCursor = i + 1;
+                    [blocks addObject:cand];
+                    return;
+                }
+            }
+        }
+    }
+
     NSAttributedString *slice = [attr attributedSubstringFromRange:r];
     if (!slice || slice.length == 0) return;
-
-    ChatBlock *reused = ChatFindReusableBlock(prevBlocks, prevCursor, ChatBlockTypeText, slice);
-    if (reused) {
-        [blocks addObject:reused];
-        return;
-    }
 
     ChatBlock *b = [[ChatBlock alloc] init];
     b.type = ChatBlockTypeText;

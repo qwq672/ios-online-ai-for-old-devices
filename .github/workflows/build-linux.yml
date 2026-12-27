@@ -118,8 +118,8 @@ jobs:
           # check). IsIOS7OrLater() guards prevent iOS 7+ API calls on iOS 6.
           BUILD_TARGET="iphone:clang:7.1:6.0"
           echo "Building with TARGET=$BUILD_TARGET"
-          make package TARGET="$BUILD_TARGET" 2>&1 | tail -80 || true
-          make package TARGET="$BUILD_TARGET"
+          make package FINALPACKAGE=1 TARGET="$BUILD_TARGET" 2>&1 | tail -80 || true
+          make package FINALPACKAGE=1 TARGET="$BUILD_TARGET"
       - name: Pack IPA
         run: |
           BUILT_APP=$(find .theos/_ -name "iOS6AIChat.app" -type d | head -1)
@@ -187,8 +187,8 @@ jobs:
       - name: Build chat v2 variant (compile + test ipa)
         run: |
           make clean || true
-          make package FLAT_REFACTOR=1 TARGET="iphone:clang:7.1:6.0" 2>&1 | tail -80 || true
-          make package FLAT_REFACTOR=1 TARGET="iphone:clang:7.1:6.0"
+          make package FINALPACKAGE=1 FLAT_REFACTOR=1 TARGET="iphone:clang:7.1:6.0" 2>&1 | tail -80 || true
+          make package FINALPACKAGE=1 FLAT_REFACTOR=1 TARGET="iphone:clang:7.1:6.0"
           BUILT_APP=$(find .theos/_ -name "iOS6AIChat.app" -type d | head -1)
           if [ -z "$BUILT_APP" ]; then echo "No v2 .app found"; exit 1; fi
           rm -rf Payload iOS6AIChat-flatrefactor-unsigned.ipa
