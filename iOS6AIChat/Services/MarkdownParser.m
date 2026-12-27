@@ -681,12 +681,13 @@ static void AppendScrollMarker(NSMutableAttributedString *out,
                                UIFont *baseFont)
 {
     if (!lines || [lines count] == 0) return;
+    if (!baseFont) baseFont = [UIFont systemFontOfSize:15.0f];
     // v261217-FIX: 必须存不可变拷贝。调用方传进来的 fencedLines 在闭合围栏后
     // 紧接着就被 removeAllObjects（开新围栏时也会清空），原先直接存引用会导致
     // 完成态 ChatDocument 拿到空数组 → 卡片整块消失（"代码块回复完毕后消失"）。
     NSArray *linesCopy = [NSArray arrayWithArray:lines];
     NSDictionary *card = [NSDictionary dictionaryWithObjectsAndKeys:
-        type ?: @"T", @"type",
+        ([type isKindOfClass:[NSString class]] ? type : @"T"), @"type",
         linesCopy, @"lines",
         nil];
     // 用换行符做占位：既是段落分隔，又天然只占一行高度（cell 端建卡片高度时
@@ -1044,9 +1045,10 @@ static BOOL _MDIsTableSeparatorRow(NSString *raw)
                                              width:(CGFloat)width
                                              fast:(BOOL)fast
 {
-    if (!markdown || markdown.length == 0) {
+    if (![markdown isKindOfClass:[NSString class]] || markdown.length == 0) {
         return [[[NSAttributedString alloc] initWithString:@""] autorelease];
     }
+    if (!baseFont) baseFont = [UIFont systemFontOfSize:15.0f];
     // v261207-FIX (反馈 #[AICHAT] 2026.12.07 22:55): 改用手工 UTF-16 扫描
     // 剥离所有零宽/格式字符（原 NSCharacterSet 方案在 iOS 6 上剥离不彻底，
     // emoji 后残留变体选择符 → 渲染成 □ 并压住后一个字符）。
@@ -2360,7 +2362,9 @@ static UIColor *_MDTableHeaderColor(void)
     if (emitScroll) {
         NSMutableArray *cleanRows = [NSMutableArray arrayWithCapacity:[rows count]];
         for (NSString *row in rows) {
-            [cleanRows addObject:_MDCleanCellMarkup(row) ?: row];
+            if (![row isKindOfClass:[NSString class]]) continue;
+            NSString *cleanRow = _MDCleanCellMarkup(row);
+            [cleanRows addObject:[cleanRow isKindOfClass:[NSString class]] ? cleanRow : row];
         }
         AppendScrollMarker(out, @"T", cleanRows, baseFont);
         return;
@@ -2376,16 +2380,19 @@ static UIColor *_MDTableHeaderColor(void)
     NSMutableArray *table = [NSMutableArray arrayWithCapacity:[rows count]];
     NSUInteger maxCols = 0;
     for (NSString *row in rows) {
+        if (![row isKindOfClass:[NSString class]]) continue;
         NSString *body = row;
         if ([body hasPrefix:@"|"]) body = [body substringFromIndex:1];
-        if ([body hasSuffix:@"|"]) body = [body substringToIndex:body.length - 1];
+        if ([body hasSuffix:@"|"] && body.length > 0) body = [body substringToIndex:body.length - 1];
         NSArray *cells = [body componentsSeparatedByString:@"|"];
         NSMutableArray *trimmed = [NSMutableArray arrayWithCapacity:[cells count]];
         for (NSString *c in cells) {
+            if (![c isKindOfClass:[NSString class]]) continue;
             // v261210: 剥掉单元格内 markdown 内联标记，列宽计算与渲染同源。
             NSString *clean = _MDCleanCellMarkup(c);
-            [trimmed addObject:[clean stringByTrimmingCharactersInSet:
-                                [NSCharacterSet whitespaceCharacterSet]]];
+            NSString *trimmedCell = [clean stringByTrimmingCharactersInSet:
+                                     [NSCharacterSet whitespaceCharacterSet]];
+            [trimmed addObject:trimmedCell ?: @""];
         }
         [table addObject:trimmed];
         if ([trimmed count] > maxCols) maxCols = [trimmed count];
@@ -2512,7 +2519,7 @@ static UIColor *_MDTableHeaderColor(void)
 {
     if (!out || out.length == 0) return;
     UIFont *emojiFont = [UIFont fontWithName:@"AppleColorEmoji"
-                                        size:baseFont.pointSize];
+                                        size:(baseFont ? baseFont.pointSize : 15.0f)];
 
     // v261207-FIX: 二次兜底 —— 删除残留零宽/格式字符。先合并相邻删除区间，
     // 从后往前一次性删除，避免逐字符 deleteCharactersInRange 造成 O(n^2)。
@@ -2525,15 +2532,28 @@ static UIColor *_MDTableHeaderColor(void)
     while (k >= 0) {
         unichar u = cbuf ? cbuf[k] : [check characterAtIndex:(NSUInteger)k];
         NSUInteger delStart = NSNotFound, delLen = 0;
-        if (u >= 0xDC00 && u <= 0xDFFF && k - 1 >= 0) {
-            unichar hi = cbuf ? cbuf[k - 1] : [check characterAtIndex:(NSUInteger)(k - 1)];
+        if (u >= 0xDC00 && u <= 0xDFFF) {
+            unichar hi = (k - 1 >= 0)
+                ? (cbuf ? cbuf[k - 1] : [check characterAtIndex:(NSUInteger)(k - 1)])
+                : 0;
             if (hi >= 0xD800 && hi <= 0xDBFF) {
                 uint32_t cp = ((uint32_t)(hi - 0xD800) << 10) + (u - 0xDC00) + 0x10000;
                 if (cp >= 0xE0000 && cp <= 0xE01FF) {
                     delStart = (NSUInteger)(k - 1);
                     delLen = 2;
                     k -= 2;
+                } else {
+                    // v261227-2: 正常代理对（如普通 emoji）必须整对保留并推进 k。
+                    // 旧代码此处既不删也不推进 k，while(k>=0) 在同一位置死循环，
+                    // 主线程卡死被 watchdog 强杀（0x8badf00d，表现为闪退）。
+                    k -= 2;
+                    continue;
                 }
+            } else {
+                // 孤立低代理（与 _MDSanitizeInvisibles 一致直接删除），必须推进 k。
+                delStart = (NSUInteger)k;
+                delLen = 1;
+                k--;
             }
         } else if (u >= 0xD800 && u <= 0xDBFF) {
             // 孤立高代理项（前向扫描不落在低代理上时）
@@ -2552,7 +2572,10 @@ static UIColor *_MDTableHeaderColor(void)
             if (delRanges.count > 0) {
                 NSRange last = [[delRanges lastObject] rangeValue];
                 if (last.location == delStart + delLen) {
-                    delRanges[delRanges.count - 1] = [NSValue valueWithRange:NSMakeRange(last.location, last.length + delLen)];
+                    // v261227-2: 倒序遍历时 last 在 delRange 右侧（last.location == delStart + delLen），
+                    // 合并区间应从 delStart 起、长度为两者之和。旧写法用 last.location 向右扩，
+                    // 会吞掉正常字符，末尾连续不可见字符时还会合并出超串长的 range 触发 NSRangeException。
+                    delRanges[delRanges.count - 1] = [NSValue valueWithRange:NSMakeRange(delStart, last.length + delLen)];
                     continue;
                 }
             }
@@ -2623,9 +2646,11 @@ static NSArray *MDBuildScrollTableRows(NSArray *rows)
         NSArray *cells = [body componentsSeparatedByString:@"|"];
         NSMutableArray *trimmed = [NSMutableArray arrayWithCapacity:[cells count]];
         for (NSString *c in cells) {
+            if (![c isKindOfClass:[NSString class]]) continue;
             NSString *clean = _MDCleanCellMarkup(c);
-            [trimmed addObject:[clean stringByTrimmingCharactersInSet:
-                                [NSCharacterSet whitespaceCharacterSet]]];
+            NSString *trimmedCell = [clean stringByTrimmingCharactersInSet:
+                                     [NSCharacterSet whitespaceCharacterSet]];
+            [trimmed addObject:trimmedCell ?: @""];
         }
         BOOL isSeparator = YES;
         for (NSString *c in trimmed) {

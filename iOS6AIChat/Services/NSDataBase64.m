@@ -13,7 +13,7 @@ static const char base64Chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrs
 @implementation NSData (Base64)
 
 + (NSData *)dataFromBase64String:(NSString *)string {
-    if (!string || string.length == 0) return nil;
+    if (![string isKindOfClass:[NSString class]] || string.length == 0) return nil;
     
 static const signed char kB64DecodeTable[256] = {
      -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
@@ -40,7 +40,9 @@ static const signed char kB64DecodeTable[256] = {
     
     // Strip non-base64 characters (whitespace, newlines, etc).
     // v261205: 多留 4 字节余量，供 unpadded base64 补 '=' 用
+    if (srcLen > (NSUInteger)-1 - 8) return nil;
     char *clean = (char *)malloc(srcLen + 5);
+    if (!clean) return nil;
     NSUInteger cleanLen = 0;
     for (NSUInteger i = 0; i < srcLen; i++) {
         unsigned char c = src[i];
@@ -126,8 +128,10 @@ static const signed char kB64DecodeTable[256] = {
     
     if (srcLen == 0) return @"";
     
+    if (srcLen > ((NSUInteger)0x3FFFFFFFu * 3u)) return nil;  // 防 (srcLen+2)/3*4+1 溢出与超大分配
     NSUInteger outLen = ((srcLen + 2) / 3) * 4;
     char *out = (char *)malloc(outLen + 1);
+    if (!out) return nil;
     NSUInteger outIdx = 0;
     
     for (NSUInteger i = 0; i < srcLen; i += 3) {

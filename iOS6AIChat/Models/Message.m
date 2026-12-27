@@ -17,15 +17,17 @@
 {
     Message *m = [[[Message alloc] init] autorelease];
     m.role = role;
-    m.content = content;
+    m.content = [content isKindOfClass:[NSString class]] ? content : @"";
     m.createdAt = [NSDate date];
     // v261204: NSUUID 是 iOS6+ 类，iOS5 验证版首次发消息即崩溃。CFUUIDCreate 全版本可用。
     CFUUIDRef _uuid = CFUUIDCreate(kCFAllocatorDefault);
-    CFStringRef _uuidStr = CFUUIDCreateString(kCFAllocatorDefault, _uuid);
+    CFStringRef _uuidStr = _uuid ? CFUUIDCreateString(kCFAllocatorDefault, _uuid) : NULL;
     if (_uuid) CFRelease(_uuid);
     if (_uuidStr) {
         m.messageID = (NSString *)_uuidStr;
         CFRelease(_uuidStr);
+    } else {
+        m.messageID = [[NSProcessInfo processInfo] globallyUniqueString];
     }
     // v261025-6: default — no variants, live (currentVariantIndex = -1).
     m.variants = @[];
@@ -198,11 +200,14 @@
                                          content:(NSString *)content
                                         thinking:(NSString *)thinking
 {
+    NSString *body = [content isKindOfClass:[NSString class]] ? content : @"";
+    NSString *think = [thinking isKindOfClass:[NSString class]] ? thinking : @"";
     NSDictionary *snapshot = @{
-        @"content":  content  ?: @"",
-        @"thinking": thinking ?: @""
+        @"content":  body,
+        @"thinking": think
     };
-    NSMutableArray *out = [NSMutableArray arrayWithArray:existingVariants ?: @[]];
+    NSArray *base = [existingVariants isKindOfClass:[NSArray class]] ? existingVariants : @[];
+    NSMutableArray *out = [NSMutableArray arrayWithArray:base];
     [out addObject:snapshot];
     return out;
 }

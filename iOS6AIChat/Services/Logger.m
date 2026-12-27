@@ -341,7 +341,7 @@ static void iOS6AIChatUncaughtExceptionHandler(NSException *exception)
     // Default ON unless explicitly disabled.
     NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:SettingsKeyLoggingEnabled];
     if (!v) return YES;
-    return [v boolValue];
+    return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : YES;
 }
 
 - (void)setEnabled:(BOOL)enabled

@@ -16,9 +16,13 @@
     // v261204: NSUUID 是 iOS6+ 类，iOS5 验证版首次建会话即 unrecognized selector 崩溃。
     // CFUUIDCreate 是 iOS2.0+ API，生成的字符串格式与 NSUUID.UUIDString 一致。
     CFUUIDRef _uuid = CFUUIDCreate(kCFAllocatorDefault);
-    CFStringRef _uuidStr = CFUUIDCreateString(kCFAllocatorDefault, _uuid);
-    CFRelease(_uuid);
-    c.conversationID = [(NSString *)_uuidStr autorelease];
+    CFStringRef _uuidStr = _uuid ? CFUUIDCreateString(kCFAllocatorDefault, _uuid) : NULL;
+    if (_uuid) CFRelease(_uuid);
+    if (_uuidStr) {
+        c.conversationID = [(NSString *)_uuidStr autorelease];
+    } else {
+        c.conversationID = [[NSProcessInfo processInfo] globallyUniqueString];
+    }
     c.title = NSLocalizedString(@"New Chat", nil);
     c.messages = [NSMutableArray array];
     c.createdAt = [NSDate date];
@@ -60,10 +64,13 @@
 - (void)updateLastAssistantMessageContent:(NSString *)content
 {
     // For streaming — find the last assistant message and replace its content.
+    if (![_messages isKindOfClass:[NSArray class]]) return;
     for (NSInteger i = (NSInteger)[_messages count] - 1; i >= 0; i--) {
-        Message *m = [_messages objectAtIndex:i];
+        id obj = [_messages objectAtIndex:i];
+        if (![obj isKindOfClass:[Message class]]) continue;
+        Message *m = (Message *)obj;
         if (m.isAssistant) {
-            m.content = content;
+            m.content = [content isKindOfClass:[NSString class]] ? content : @"";
             self.updatedAt = [NSDate date];
             return;
         }
@@ -81,12 +88,15 @@
 {
     // OpenAI wants plain text content per message, drop HTML cache.
     NSMutableArray *arr = [NSMutableArray arrayWithCapacity:[_messages count]];
-    for (Message *m in _messages) {
+    for (id obj in _messages) {
+        if (![obj isKindOfClass:[Message class]]) continue;
+        Message *m = (Message *)obj;
         NSString *role = m.isUser      ? @"user" :
                          m.isAssistant ? @"assistant" : @"system";
+        NSString *body = [m.content isKindOfClass:[NSString class]] ? m.content : @"";
         NSDictionary *dict = [NSDictionary dictionaryWithObjectsAndKeys:
-                              role,           @"role",
-                              m.content ?: @"", @"content",
+                              role, @"role",
+                              body, @"content",
                               nil];
         [arr addObject:dict];
     }
@@ -108,9 +118,12 @@
         v = [coder decodeObjectForKey:@"title"];
         _title = [v isKindOfClass:[NSString class]] ? [v copy] : nil;
         id decoded = [coder decodeObjectForKey:@"messages"];
-        _messages = [decoded isKindOfClass:[NSArray class]]
-                    ? [[NSMutableArray alloc] initWithArray:decoded]
-                    : [[NSMutableArray alloc] init];
+        _messages = [[NSMutableArray alloc] init];
+        if ([decoded isKindOfClass:[NSArray class]]) {
+            for (id obj in (NSArray *)decoded) {
+                if ([obj isKindOfClass:[Message class]]) [_messages addObject:obj];
+            }
+        }
         v = [coder decodeObjectForKey:@"createdAt"];
         _createdAt = [v isKindOfClass:[NSDate class]] ? [v copy] : nil;
         v = [coder decodeObjectForKey:@"updatedAt"];

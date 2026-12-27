@@ -3589,7 +3589,9 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
             }
             continue;
         }
-        NSDictionary *choice0 = [choices objectAtIndex:0];
+        id choice0Obj = [choices objectAtIndex:0];
+        if (![choice0Obj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *choice0 = (NSDictionary *)choice0Obj;
         NSDictionary *delta    = [choice0 objectForKey:@"delta"];
         if (![delta isKindOfClass:[NSDictionary class]]) continue;
 
@@ -3803,7 +3805,8 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     if ([evtType isEqualToString:@"content_block_delta"]) {
         NSDictionary *delta = [obj objectForKey:@"delta"];
         if (![delta isKindOfClass:[NSDictionary class]]) return;
-        NSString *deltaType = [delta objectForKey:@"type"];
+        id deltaTypeObj = [delta objectForKey:@"type"];
+        NSString *deltaType = [deltaTypeObj isKindOfClass:[NSString class]] ? (NSString *)deltaTypeObj : nil;
         if ([deltaType isEqualToString:@"text_delta"]) {
             NSString *text = [delta objectForKey:@"text"];
             if ([text isKindOfClass:[NSString class]] && text.length > 0) {
@@ -4000,7 +4003,8 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         for (id blockObj in contentArr) {
             if (![blockObj isKindOfClass:[NSDictionary class]]) continue;
             NSDictionary *block = (NSDictionary *)blockObj;
-            NSString *type = [block objectForKey:@"type"];
+            id typeObj = [block objectForKey:@"type"];
+            NSString *type = [typeObj isKindOfClass:[NSString class]] ? (NSString *)typeObj : nil;
             if ([type isEqualToString:@"text"]) {
                 NSString *t = [block objectForKey:@"text"];
                 if ([t isKindOfClass:[NSString class]]) [_accumulated appendString:t];
@@ -4272,9 +4276,11 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     for (NSDictionary *r in results) {
         if (![r isKindOfClass:[NSDictionary class]]) continue;
         id c = [r objectForKey:@"content"];
+        id t = [r objectForKey:@"title"];
+        id u = [r objectForKey:@"url"];
         NSDictionary *clean = @{
-            @"title":   [r objectForKey:@"title"] ?: @"",
-            @"url":     [r objectForKey:@"url"] ?: @"",
+            @"title":   [t isKindOfClass:[NSString class]] ? t : @"",
+            @"url":     [u isKindOfClass:[NSString class]] ? u : @"",
             @"content": [c isKindOfClass:[NSString class]] ? c : @""
         };
         [out addObject:clean];
@@ -4883,18 +4889,26 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
     NSInteger i = 1;
     for (NSDictionary *r in results) {
         if (![r isKindOfClass:[NSDictionary class]]) continue;
-        NSString *title = [r objectForKey:@"title"] ?: @"";
-        NSString *link  = [r objectForKey:@"link"] ?: @"";
-        if (link.length == 0) link = [r objectForKey:@"url"] ?: @"";
+        id titleObj = [r objectForKey:@"title"];
+        id linkObj = [r objectForKey:@"link"];
+        id urlObj = [r objectForKey:@"url"];
+        id snippetObj = [r objectForKey:@"snippet"];
+        id contentObj = [r objectForKey:@"content"];
+        NSString *title = [titleObj isKindOfClass:[NSString class]] ? (NSString *)titleObj : @"";
+        NSString *link  = [linkObj isKindOfClass:[NSString class]] ? (NSString *)linkObj : @"";
+        if (link.length == 0 && [urlObj isKindOfClass:[NSString class]]) link = (NSString *)urlObj;
         // v261103-10: Kimi uses 'snippet' for summary, 'chunks' for content
-        NSString *snippet = [r objectForKey:@"snippet"] ?: @"";
-        if (snippet.length == 0) snippet = [r objectForKey:@"content"] ?: @"";
+        NSString *snippet = [snippetObj isKindOfClass:[NSString class]] ? (NSString *)snippetObj : @"";
+        if (snippet.length == 0 && [contentObj isKindOfClass:[NSString class]]) snippet = (NSString *)contentObj;
         // Also check Kimi's chunks array for content fragments
         if (snippet.length == 0) {
             NSArray *chunks = [r objectForKey:@"chunks"];
             if ([chunks isKindOfClass:[NSArray class]] && [chunks count] > 0) {
-                NSDictionary *firstChunk = [chunks objectAtIndex:0];
-                snippet = [firstChunk objectForKey:@"text"] ?: @"";
+                id firstChunk = [chunks objectAtIndex:0];
+                if ([firstChunk isKindOfClass:[NSDictionary class]]) {
+                    id txt = [(NSDictionary *)firstChunk objectForKey:@"text"];
+                    if ([txt isKindOfClass:[NSString class]]) snippet = (NSString *)txt;
+                }
             }
         }
         if (snippet.length > 300) snippet = [NSString stringWithFormat:@"%@…", [snippet substringToIndex:300]];
@@ -4979,10 +4993,14 @@ static void _cfReadStreamCallback(CFReadStreamRef stream, CFStreamEventType even
         if (raw.length > 8000) raw = [NSString stringWithFormat:@"%@…", [raw substringToIndex:8000]];
         return raw ?: @"(fetch returned non-JSON)";
     }
-    NSString *title = [json objectForKey:@"title"] ?: @"";
-    NSString *content = [json objectForKey:@"content"] ?: @"";
-    if (content.length == 0) content = [json objectForKey:@"markdown"] ?: @"";
-    if (content.length == 0) content = [json objectForKey:@"text"] ?: @"";
+    id titleObj = [json objectForKey:@"title"];
+    id contentObj = [json objectForKey:@"content"];
+    id mdObj = [json objectForKey:@"markdown"];
+    id textObj = [json objectForKey:@"text"];
+    NSString *title = [titleObj isKindOfClass:[NSString class]] ? (NSString *)titleObj : @"";
+    NSString *content = [contentObj isKindOfClass:[NSString class]] ? (NSString *)contentObj : @"";
+    if (content.length == 0 && [mdObj isKindOfClass:[NSString class]]) content = (NSString *)mdObj;
+    if (content.length == 0 && [textObj isKindOfClass:[NSString class]]) content = (NSString *)textObj;
     if (content.length > 8000) content = [NSString stringWithFormat:@"%@…", [content substringToIndex:8000]];
     NSMutableString *out = [NSMutableString string];
     if (title.length > 0) [out appendFormat:@"Title: %@\n\n", title];

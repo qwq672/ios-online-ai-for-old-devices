@@ -474,7 +474,11 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 // Returns +1 CTFrameRef owned by caller (cache keeps its own +1).
 - (CTFrameRef)_retainFrameForRange:(NSRange)range width:(CGFloat)w height:(CGFloat)h
 {
-    if (!_ctFramesetter) return NULL;
+    if (!_ctFramesetter || !(w > 0.0f) || !(h > 0.0f)) return NULL;
+    if (_length == 0 || range.length == 0 || range.location >= _length) return NULL;
+    if (range.location + range.length > _length || range.location + range.length < range.location) {
+        range.length = _length - range.location;
+    }
     @synchronized(self) {
         NSUInteger slot = 0;
         NSUInteger oldestTick = 0xFFFFFFFFu;
@@ -522,11 +526,11 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
 - (CGSize)measureSizeForRange:(NSRange)range width:(CGFloat)width
 {
-    if (!_ctFramesetter || _length == 0 || width <= 0.0f || range.length == 0) {
+    if (!_ctFramesetter || _length == 0 || !(width > 0.0f) || range.length == 0) {
         return CGSizeZero;
     }
     if (range.location >= _length) return CGSizeZero;
-    if (range.location + range.length > _length) {
+    if (range.location + range.length > _length || range.location + range.length < range.location) {
         range.length = _length - range.location;
     }
     @synchronized(self) {
@@ -567,7 +571,7 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
 - (CGFloat)_maxLineWidthUncachedForWidth:(CGFloat)width
 {
-    if (!_ctAttr || _length == 0) return 0.0f;
+    if (!_ctAttr || _length == 0 || !(width > 0.0f)) return 0.0f;
     CTTypesetterRef ts = CTTypesetterCreateWithAttributedString(_ctAttr);
     if (!ts) return 0.0f;
     CFIndex start = 0;
@@ -576,6 +580,7 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
     while (start < len) {
         CFIndex count = CTTypesetterSuggestLineBreak(ts, start, (double)width);
         if (count <= 0) count = 1;
+        if (start + count > len) count = len - start;
         CTLineRef line = CTTypesetterCreateLine(ts, CFRangeMake(start, count));
         if (line) {
             CGFloat w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
@@ -590,7 +595,7 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
 - (CGFloat)maxLineWidthForWidth:(CGFloat)width
 {
-    if (!_ctAttr || _length == 0 || width <= 0.0f) return 0.0f;
+    if (!_ctAttr || _length == 0 || !(width > 0.0f)) return 0.0f;
     @synchronized(self) {
         for (int i = 0; i < 4; i++) {
             if (_maxLineWidthValid[i] && _maxLineWidthW[i] == width) {
@@ -612,8 +617,8 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 - (NSArray *)tileRangesForWidth:(CGFloat)width maxHeight:(CGFloat)maxHeight
 {
     if (!_ctAttr || _length == 0) return [NSArray array];
-    if (width <= 0.0f) width = 320.0f;
-    if (maxHeight < 120.0f) maxHeight = 480.0f;
+    if (!(width > 0.0f)) width = 320.0f;
+    if (!(maxHeight >= 120.0f)) maxHeight = 480.0f;
     @synchronized(self) {
         for (int i = 0; i < 2; i++) {
             if (_tileRangesCache[i] && _tileWidthCache[i] == width &&
@@ -681,12 +686,11 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 
 - (void)drawRange:(NSRange)range inContext:(CGContextRef)ctx bounds:(CGRect)bounds
 {
-    if (!_ctFramesetter || !ctx || bounds.size.width <= 0.0f || bounds.size.height <= 0.0f) {
+    if (!_ctFramesetter || !ctx || !(bounds.size.width > 0.0f) || !(bounds.size.height > 0.0f)) {
         return;
     }
-    if (_length == 0 || range.length == 0) return;
-    if (range.location >= _length) return;
-    if (range.location + range.length > _length) {
+    if (_length == 0 || range.length == 0 || range.location >= _length) return;
+    if (range.location + range.length > _length || range.location + range.length < range.location) {
         range.length = _length - range.location;
     }
     CGContextSaveGState(ctx);
@@ -718,11 +722,11 @@ static void ChatDrawBackgrounds(CFAttributedStringRef attr,
 - (NSString *)urlAtPoint:(CGPoint)point inBounds:(CGRect)bounds range:(NSRange)range
 {
     if (!_ctFramesetter || _length == 0 || range.length == 0 ||
-        bounds.size.width <= 0.0f || bounds.size.height <= 0.0f) {
+        !(bounds.size.width > 0.0f) || !(bounds.size.height > 0.0f)) {
         return nil;
     }
     if (range.location >= _length) return nil;
-    if (range.location + range.length > _length) {
+    if (range.location + range.length > _length || range.location + range.length < range.location) {
         range.length = _length - range.location;
     }
     // UIKit point (origin top-left) -> CoreText point (origin bottom-left).

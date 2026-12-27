@@ -57,8 +57,9 @@ enum {
 + (NSString *)newProviderUUID
 {
     CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
-    CFStringRef s = CFUUIDCreateString(kCFAllocatorDefault, uuid);
-    CFRelease(uuid);
+    CFStringRef s = uuid ? CFUUIDCreateString(kCFAllocatorDefault, uuid) : NULL;
+    if (uuid) CFRelease(uuid);
+    if (!s) return [[NSProcessInfo processInfo] globallyUniqueString];
     NSString *nsStr = (NSString *)s;   // toll-free bridged
     // s is a +1 retain (CFCreate); we want an autorelease return.
     return [nsStr autorelease];
@@ -82,7 +83,9 @@ enum {
         NSArray *models = [p objectForKey:@"models"];
         if (![models isKindOfClass:[NSArray class]]) continue;
         for (NSDictionary *m in models) {
-            if (![[m objectForKey:@"starred"] boolValue]) continue;
+            if (![m isKindOfClass:[NSDictionary class]]) continue;
+            id stObj = [m objectForKey:@"starred"];
+            if (![stObj respondsToSelector:@selector(boolValue)] || ![stObj boolValue]) continue;
             NSString *mkind = [m objectForKey:@"kind"];
             BOOL isImage = [mkind isKindOfClass:[NSString class]] && [mkind isEqualToString:@"image"];
             if ([kind isEqualToString:@"image"]) {
@@ -109,6 +112,125 @@ enum {
 + (NSArray *)starredChatModels  { return [self _starredModelsOfKind:@"chat"]; }
 + (NSArray *)starredImageModels { return [self _starredModelsOfKind:@"image"]; }
 
++ (id)_jsonSafeValue:(id)v
+{
+    if (!v || [v isKindOfClass:[NSNull class]]) return nil;
+    if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) return v;
+    if ([v isKindOfClass:[NSArray class]]) {
+        NSMutableArray *a = [NSMutableArray arrayWithCapacity:[(NSArray *)v count]];
+        for (id item in (NSArray *)v) {
+            id safe = [self _jsonSafeValue:item];
+            if (safe) [a addObject:safe];
+        }
+        return a;
+    }
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *d = [NSMutableDictionary dictionaryWithCapacity:[(NSDictionary *)v count]];
+        for (id key in (NSDictionary *)v) {
+            if (![key isKindOfClass:[NSString class]]) continue;
+            id safe = [self _jsonSafeValue:[(NSDictionary *)v objectForKey:key]];
+            if (safe) [d setObject:safe forKey:key];
+        }
+        return d;
+    }
+    return nil;
+}
+
+// v261227-2: 集中清洗 provider/model 字典，确保不含 NSNull 或非预期类型。
+// savedProviders 直接返回 NSJSONSerialization 的原始数组时，若 JSON 含 null、
+// 非字典元素或字段类型被改坏（如 format: null、models: [null]、starred: "x"），
+// 下游大量 [[p objectForKey:@"..."] boolValue] / isEqualToString: / mutableCopy 会
+// 直接 unrecognized selector / NSInvalidArgumentException 闪退。读写共用本规范化逻辑。
++ (NSArray *)_sanitizedProvidersFromArray:(NSArray *)input
+{
+    if (![input isKindOfClass:[NSArray class]]) return [NSArray array];
+    NSMutableArray *seen = [NSMutableArray array];
+    NSMutableArray *clean = [NSMutableArray arrayWithCapacity:[input count]];
+    for (id p in input) {
+        if (![p isKindOfClass:[NSDictionary class]]) continue;
+        NSString *pid = [p objectForKey:@"id"];
+        if (![pid isKindOfClass:[NSString class]] || pid.length == 0) {
+            pid = [self newProviderUUID];
+        }
+        if ([seen containsObject:pid]) continue;
+        [seen addObject:pid];
+
+        id safeP = [self _jsonSafeValue:p];
+        NSMutableDictionary *e = [safeP isKindOfClass:[NSDictionary class]]
+            ? [safeP mutableCopy] : [[NSMutableDictionary alloc] init];
+        [e setObject:pid forKey:@"id"];
+
+        NSString *fmt = [e objectForKey:@"format"];
+        if (![fmt isKindOfClass:[NSString class]] || fmt.length == 0) fmt = ProviderFormatOpenAI;
+        [e setObject:fmt forKey:@"format"];
+
+        NSString *tpl = [e objectForKey:@"template"];
+        if (![tpl isKindOfClass:[NSString class]] || tpl.length == 0) tpl = ProviderTemplateCustom;
+        [e setObject:tpl forKey:@"template"];
+
+        NSString *dn = [e objectForKey:@"displayName"];
+        if (![dn isKindOfClass:[NSString class]] || dn.length == 0) {
+            dn = [SettingsViewController displayNameForTemplate:tpl];
+        }
+        if (![dn isKindOfClass:[NSString class]] || dn.length == 0) dn = tpl;
+        [e setObject:dn forKey:@"displayName"];
+
+        NSString *b = [e objectForKey:@"baseURL"];
+        [e setObject:[b isKindOfClass:[NSString class]] ? b : @"" forKey:@"baseURL"];
+        NSString *k = [e objectForKey:@"apiKey"];
+        [e setObject:[k isKindOfClass:[NSString class]] ? k : @"" forKey:@"apiKey"];
+
+        id collapsedVal = [e objectForKey:@"collapsed"];
+        BOOL collapsed = [collapsedVal respondsToSelector:@selector(boolValue)] ? [collapsedVal boolValue] : NO;
+        [e setObject:[NSNumber numberWithBool:collapsed] forKey:@"collapsed"];
+
+        for (NSString *flagKey in @[@"autonomousWebSearch", @"autonomousURLRead"]) {
+            id fv = [e objectForKey:flagKey];
+            if (fv) {
+                BOOL fb = [fv respondsToSelector:@selector(boolValue)] ? [fv boolValue] : NO;
+                [e setObject:[NSNumber numberWithBool:fb] forKey:flagKey];
+            }
+        }
+
+        id mObj = [p objectForKey:@"models"];
+        NSMutableArray *cleanModels = [NSMutableArray array];
+        if ([mObj isKindOfClass:[NSArray class]]) {
+            NSMutableArray *seenMIDs = [NSMutableArray array];
+            for (id m in (NSArray *)mObj) {
+                if (![m isKindOfClass:[NSDictionary class]]) continue;
+                NSString *mid = [m objectForKey:@"id"];
+                if (![mid isKindOfClass:[NSString class]] || mid.length == 0) continue;
+                if ([seenMIDs containsObject:mid]) continue;
+                [seenMIDs addObject:mid];
+
+                id safeM = [self _jsonSafeValue:m];
+                NSMutableDictionary *mc = [safeM isKindOfClass:[NSDictionary class]]
+                    ? [safeM mutableCopy] : [[NSMutableDictionary alloc] init];
+                [mc setObject:mid forKey:@"id"];
+
+                id stVal = [mc objectForKey:@"starred"];
+                BOOL st = [stVal respondsToSelector:@selector(boolValue)] ? [stVal boolValue] : NO;
+                [mc setObject:[NSNumber numberWithBool:st] forKey:@"starred"];
+
+                NSString *kind = [mc objectForKey:@"kind"];
+                if (![kind isKindOfClass:[NSString class]] || kind.length == 0) kind = @"chat";
+                [mc setObject:kind forKey:@"kind"];
+
+                id dnM = [mc objectForKey:@"displayName"];
+                if (![dnM isKindOfClass:[NSString class]] || [(NSString *)dnM length] == 0) {
+                    [mc removeObjectForKey:@"displayName"];
+                }
+                [cleanModels addObject:mc];
+                [mc release];
+            }
+        }
+        [e setObject:cleanModels forKey:@"models"];
+        [clean addObject:e];
+        [e release];
+    }
+    return clean;
+}
+
 // Read the new two-tier structure from NSUserDefaults. Auto-migrates the
 // legacy flat SettingsKeyModelList when the new key is empty.
 + (NSArray *)savedProviders
@@ -118,7 +240,7 @@ enum {
     if (json.length == 0) {
         // Try the legacy flat list and migrate it.
         NSArray *migrated = [self _migrateLegacyFlatEntries];
-        if (migrated) return migrated;
+        if (migrated) return [self _sanitizedProvidersFromArray:migrated];
         // Nothing to migrate from either - seed an empty array.
         return [NSArray array];
     }
@@ -128,95 +250,16 @@ enum {
     if (err || ![parsed isKindOfClass:[NSArray class]]) {
         // Corrupt new key - try migrating the legacy list as a fallback.
         NSArray *migrated = [self _migrateLegacyFlatEntries];
-        if (migrated) return migrated;
+        if (migrated) return [self _sanitizedProvidersFromArray:migrated];
         return [NSArray array];
     }
-    return parsed;
+    return [self _sanitizedProvidersFromArray:parsed];
 }
 
 // Persist the new two-tier structure.
 + (void)saveProviders:(NSArray *)providers
 {
-    // De-duplicate by id (keep first occurrence); sanitize each entry.
-    NSMutableArray *seen = [NSMutableArray array];
-    NSMutableArray *clean = [NSMutableArray arrayWithCapacity:[providers count]];
-    for (id p in providers) {
-        if (![p isKindOfClass:[NSDictionary class]]) continue;
-        NSString *pid = [p objectForKey:@"id"];
-        if (![pid isKindOfClass:[NSString class]] || pid.length == 0) {
-            // Assign a fresh UUID if missing.
-            pid = [self newProviderUUID];
-        }
-        if ([seen containsObject:pid]) continue;
-        [seen addObject:pid];
-        NSMutableDictionary *e = [NSMutableDictionary dictionaryWithDictionary:p];
-        [e setObject:pid forKey:@"id"];
-        // Sanitize format / template / displayName / baseURL / apiKey.
-        NSString *fmt = [e objectForKey:@"format"];
-        if (![fmt isKindOfClass:[NSString class]] || fmt.length == 0) {
-            fmt = ProviderFormatOpenAI;
-        }
-        [e setObject:fmt forKey:@"format"];
-        NSString *tpl = [e objectForKey:@"template"];
-        if (![tpl isKindOfClass:[NSString class]] || tpl.length == 0) {
-            tpl = ProviderTemplateCustom;
-        }
-        [e setObject:tpl forKey:@"template"];
-        NSString *dn = [e objectForKey:@"displayName"];
-        if (![dn isKindOfClass:[NSString class]] || dn.length == 0) {
-            dn = [SettingsViewController displayNameForTemplate:tpl];
-        }
-        [e setObject:dn forKey:@"displayName"];
-        NSString *b = [e objectForKey:@"baseURL"];
-        if (![b isKindOfClass:[NSString class]]) {
-            [e setObject:@"" forKey:@"baseURL"];
-        } else {
-            [e setObject:b forKey:@"baseURL"];
-        }
-        NSString *k = [e objectForKey:@"apiKey"];
-        if (![k isKindOfClass:[NSString class]]) {
-            [e setObject:@"" forKey:@"apiKey"];
-        } else {
-            [e setObject:k forKey:@"apiKey"];
-        }
-        NSNumber *collapsed = [e objectForKey:@"collapsed"];
-        if (![collapsed isKindOfClass:[NSNumber class]]) {
-            [e setObject:[NSNumber numberWithBool:NO] forKey:@"collapsed"];
-        }
-        // Sanitize models array.
-        id mObj = [e objectForKey:@"models"];
-        if (![mObj isKindOfClass:[NSArray class]]) {
-            [e setObject:[NSArray array] forKey:@"models"];
-        } else {
-            NSMutableArray *cleanModels = [NSMutableArray array];
-            NSMutableArray *seenMIDs = [NSMutableArray array];
-            for (id m in (NSArray *)mObj) {
-                if (![m isKindOfClass:[NSDictionary class]]) continue;
-                NSString *mid = [m objectForKey:@"id"];
-                if (![mid isKindOfClass:[NSString class]] || mid.length == 0) continue;
-                if ([seenMIDs containsObject:mid]) continue;
-                [seenMIDs addObject:mid];
-                NSMutableDictionary *mc = [NSMutableDictionary dictionaryWithDictionary:m];
-                [mc setObject:mid forKey:@"id"];
-                NSNumber *st = [mc objectForKey:@"starred"];
-                if (![st isKindOfClass:[NSNumber class]]) {
-                    [mc setObject:[NSNumber numberWithBool:NO] forKey:@"starred"];
-                }
-                NSString *kind = [mc objectForKey:@"kind"];
-                if (![kind isKindOfClass:[NSString class]] || kind.length == 0) {
-                    [mc setObject:@"chat" forKey:@"kind"];
-                }
-                // displayName optional - drop if not a string.
-                id dnM = [mc objectForKey:@"displayName"];
-                if (![dnM isKindOfClass:[NSString class]] || [(NSString *)dnM length] == 0) {
-                    [mc removeObjectForKey:@"displayName"];
-                }
-                [cleanModels addObject:mc];
-            }
-            [e setObject:[NSArray arrayWithArray:cleanModels] forKey:@"models"];
-        }
-        [clean addObject:e];
-    }
+    NSArray *clean = [self _sanitizedProvidersFromArray:providers];
     NSError *err = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:clean options:0 error:&err];
     if (data) {
@@ -614,7 +657,9 @@ enum {
     // merge them into the existing provider list. Existing models inside
     // each provider are preserved; supplied entries are added if missing.
     NSMutableArray *existing = [[self savedProviders] mutableCopy];
-    for (NSDictionary *e in entries) {
+    for (id eObj in entries) {
+        if (![eObj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *e = (NSDictionary *)eObj;
         NSString *mid = [e objectForKey:@"id"];
         if (![mid isKindOfClass:[NSString class]] || mid.length == 0) continue;
         NSString *provider = [e objectForKey:@"provider"];
@@ -628,7 +673,8 @@ enum {
         NSString *kind = [e objectForKey:@"kind"];
         if (![kind isKindOfClass:[NSString class]] || kind.length == 0) kind = @"chat";
         NSString *displayName = [e objectForKey:@"displayName"];
-        BOOL starred = [[e objectForKey:@"starred"] boolValue];
+        id starredObj = [e objectForKey:@"starred"];
+        BOOL starred = [starredObj respondsToSelector:@selector(boolValue)] ? [starredObj boolValue] : NO;
         // Find a matching provider entry.
         NSMutableDictionary *g = nil;
         for (NSMutableDictionary *gg in existing) {
@@ -655,10 +701,13 @@ enum {
             [existing addObject:g];
         }
         NSMutableArray *models = [[g objectForKey:@"models"] mutableCopy];
+        if (!models) models = [[NSMutableArray alloc] init];
         // Skip if the model already exists; otherwise append.
         BOOL exists = NO;
         for (NSDictionary *m in models) {
-            if ([[m objectForKey:@"id"] isEqualToString:mid]) { exists = YES; break; }
+            if (![m isKindOfClass:[NSDictionary class]]) continue;
+            id mId = [m objectForKey:@"id"];
+            if ([mId isKindOfClass:[NSString class]] && [mId isEqualToString:mid]) { exists = YES; break; }
         }
         if (!exists) {
             NSMutableDictionary *mc = [NSMutableDictionary dictionary];
@@ -822,7 +871,8 @@ enum {
 + (NSDictionary *)resolvedConnectionForChat
 {
     NSDictionary *settings = [SettingsViewController loadSettings];
-    NSString *model = [settings objectForKey:SettingsKeyModel];
+    id rawModel = [settings objectForKey:SettingsKeyModel];
+    NSString *model = [rawModel isKindOfClass:[NSString class]] ? (NSString *)rawModel : nil;
     NSDictionary *provider = nil;
     if (model.length > 0) {
         provider = [self providerEntryContainingModel:model];
